@@ -1,0 +1,364 @@
+import { useEffect, useRef, useState } from 'react'
+
+import {
+  ApiError,
+  describeApiError,
+  proofreadDocument,
+  retryUtterance,
+} from '../api'
+import {
+  ScribeSocket,
+  withDocumentMutation,
+  type ScribeSocketSnapshot,
+} from '../audio/scribeSocket'
+import {
+  describeProofreadError,
+  isProofreadInFlight,
+} from '../lib/proofread'
+import {
+  currentDocument,
+  selectUtterance,
+  setConnectionState,
+  setCurrentDocument,
+  type ConnectionState,
+} from '../store'
+import type { DocumentDetailOut, UtteranceOut } from '../types'
+import { RecordControls } from './RecordControls'
+import { ReplicaItem } from './ReplicaItem'
+
+export interface ReplicaPaneProps {
+  document: DocumentDetailOut | null
+  utterances: UtteranceOut[]
+  selectedUtteranceId: number | null
+  onSelectUtterance?: (id: number | null) => void
+  connectionState?: ConnectionState
+}
+
+export interface ProofreadActionProps {
+  disabled: boolean
+  pending: boolean
+  error: string | null
+  onProofread: () => void
+}
+
+export function ProofreadAction({
+  disabled,
+  pending,
+  error,
+  onProofread,
+}: ProofreadActionProps) {
+  return (
+    <div className="proofread-action">
+      <button
+        type="button"
+        className="btn proofread-action__button"
+        disabled={disabled}
+        aria-busy={pending || undefined}
+        onClick={onProofread}
+      >
+        Вычитать документ
+      </button>
+      {error && (
+        <div className="error-text proofread-action__error" role="alert">
+          {error}
+        </div>
+      )}
+    </div>
+  )
+}
+
+function describeProofreadRequestError(err: unknown): string {
+  if (err instanceof ApiError) {
+    if (
+      err.code === 'proofread_in_progress' ||
+      err.code === 'document_empty' ||
+      err.code === 'doc_too_large'
+    ) {
+      return describeProofreadError(err.code)
+    }
+    return describeApiError(err)
+  }
+  return describeProofreadError(null)
+}
+
+function fallbackSnapshot(connection: ConnectionState): ScribeSocketSnapshot {
+  return {
+    connection,
+    ready: false,
+    recording: false,
+    documentRecording: false,
+    documentPaused: false,
+    ownedRecording: false,
+    paused: false,
+    desiredRecording: false,
+    desiredPaused: false,
+    starting: false,
+    speech: false,
+    lostBytes: 0,
+    lostSeconds: 0,
+    error: null,
+    errorCode: null,
+  }
+}
+
+export function ReplicaPane({
+  document,
+  utterances,
+  selectedUtteranceId,
+  onSelectUtterance,
+  connectionState = 'disconnected',
+}: ReplicaPaneProps) {
+  const documentId = document?.id ?? null
+  const managerRef = useRef<ScribeSocket | null>(null)
+  const mountedRef = useRef(true)
+  const listRef = useRef<HTMLDivElement>(null)
+  const nearBottomRef = useRef(true)
+  const lastItemKeyRef = useRef('')
+  const [snapshot, setSnapshot] = useState<ScribeSocketSnapshot | null>(null)
+  const [retryingIds, setRetryingIds] = useState<Set<number>>(() => new Set())
+  const [retryErrors, setRetryErrors] = useState<Record<number, string>>({})
+  const proofreadLockRef = useRef(false)
+  const proofreadRequestRef = useRef(0)
+  const [proofreadPending, setProofreadPending] = useState(false)
+  const [proofreadError, setProofreadError] = useState<string | null>(null)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+
+  useEffect(() => {
+    setRetryingIds(new Set())
+    setRetryErrors({})
+    proofreadRequestRef.current += 1
+    proofreadLockRef.current = false
+    setProofreadPending(false)
+    setProofreadError(null)
+    nearBottomRef.current = true
+    lastItemKeyRef.current = ''
+  }, [documentId])
+
+  useEffect(() => {
+    if (documentId === null) {
+      setSnapshot(null)
+      setConnectionState('disconnected')
+      return
+    }
+    setSnapshot(null)
+    const manager = new ScribeSocket(documentId, {
+      heartbeatMs: 25_000,
+    })
+    managerRef.current = manager
+    const unsubscribe = manager.subscribe((next) => {
+      setSnapshot(next)
+      setConnectionState(next.connection)
+    })
+    manager.connect()
+    return () => {
+      unsubscribe()
+      manager.dispose()
+      if (managerRef.current === manager) {
+        managerRef.current = null
+        setConnectionState('disconnected')
+      }
+    }
+  }, [documentId])
+
+  const sortedUtterances = [...utterances].sort((a, b) => a.seq - b.seq)
+  const lastUtterance =
+    sortedUtterances.length > 0
+      ? sortedUtterances[sortedUtterances.length - 1]
+      : null
+  const lastItemKey = lastUtterance
+    ? `${lastUtterance.id}:${lastUtterance.seq}`
+    : ''
+
+  useEffect(() => {
+    const el = listRef.current
+    if (!el) {
+      return
+    }
+    if (lastItemKey === lastItemKeyRef.current) {
+      return
+    }
+    const hadPrevious = lastItemKeyRef.current !== ''
+    lastItemKeyRef.current = lastItemKey
+    if (!lastItemKey) {
+      return
+    }
+    if (!hadPrevious || nearBottomRef.current) {
+      el.scrollTop = el.scrollHeight
+      nearBottomRef.current = true
+    }
+  }, [lastItemKey])
+
+  function handleListScroll(): void {
+    const el = listRef.current
+    if (!el) {
+      return
+    }
+    const distance = el.scrollHeight - el.scrollTop - el.clientHeight
+    nearBottomRef.current = distance <= 80
+  }
+
+  function handleSelect(id: number): void {
+    const next = selectedUtteranceId === id ? null : id
+    if (onSelectUtterance) {
+      onSelectUtterance(next)
+    } else {
+      selectUtterance(next)
+    }
+  }
+
+  async function handleProofread(): Promise<void> {
+    if (
+      documentId === null ||
+      proofreadLockRef.current ||
+      isProofreadInFlight(utterances)
+    ) {
+      return
+    }
+    const targetDocumentId = documentId
+    const requestId = proofreadRequestRef.current + 1
+    proofreadRequestRef.current = requestId
+    proofreadLockRef.current = true
+    setProofreadPending(true)
+    setProofreadError(null)
+    try {
+      const updated = await withDocumentMutation(targetDocumentId, () =>
+        proofreadDocument(targetDocumentId),
+      )
+      if (currentDocument.get()?.id === targetDocumentId) {
+        setCurrentDocument(updated)
+      }
+    } catch (err) {
+      if (
+        mountedRef.current &&
+        currentDocument.get()?.id === targetDocumentId
+      ) {
+        setProofreadError(describeProofreadRequestError(err))
+      }
+    } finally {
+      if (proofreadRequestRef.current === requestId) {
+        proofreadLockRef.current = false
+        if (mountedRef.current) {
+          setProofreadPending(false)
+        }
+      }
+    }
+  }
+
+  async function handleRetry(utterance: UtteranceOut): Promise<void> {
+    if (documentId === null || retryingIds.has(utterance.id)) {
+      return
+    }
+    const targetDocumentId = documentId
+    setRetryingIds((previous) => {
+      const next = new Set(previous)
+      next.add(utterance.id)
+      return next
+    })
+    setRetryErrors((previous) => {
+      if (!(utterance.id in previous)) {
+        return previous
+      }
+      const next = { ...previous }
+      delete next[utterance.id]
+      return next
+    })
+    try {
+      const updated = await withDocumentMutation(targetDocumentId, () =>
+        retryUtterance(targetDocumentId, utterance.id),
+      )
+      if (
+        currentDocument.get()?.id === targetDocumentId
+      ) {
+        setCurrentDocument(updated)
+      }
+    } catch (err) {
+      if (
+        mountedRef.current &&
+        currentDocument.get()?.id === targetDocumentId
+      ) {
+        setRetryErrors((previous) => ({
+          ...previous,
+          [utterance.id]: describeApiError(err),
+        }))
+      }
+    } finally {
+      if (mountedRef.current) {
+        setRetryingIds((previous) => {
+          const next = new Set(previous)
+          next.delete(utterance.id)
+          return next
+        })
+      }
+    }
+  }
+
+  if (!document || documentId === null) {
+    return (
+      <div className="pane-placeholder pane-placeholder--replica">
+        <div className="placeholder-header">
+          <h2>Реплики</h2>
+          <span className="badge badge--muted">Нет документа</span>
+        </div>
+        <p>Выберите документ, чтобы увидеть журнал реплик и запись микрофона.</p>
+      </div>
+    )
+  }
+
+  const currentSnapshot = snapshot ?? fallbackSnapshot(connectionState)
+
+  return (
+    <div className="replica-pane">
+      <RecordControls
+        snapshot={currentSnapshot}
+        onStart={() => {
+          void managerRef.current?.start()
+        }}
+        onPause={() => managerRef.current?.pause()}
+        onResume={() => managerRef.current?.resume()}
+        onStop={() => managerRef.current?.stop()}
+      />
+      <ProofreadAction
+        disabled={proofreadPending || isProofreadInFlight(utterances)}
+        pending={proofreadPending}
+        error={proofreadError}
+        onProofread={() => {
+          void handleProofread()
+        }}
+      />
+      <div
+        className="replica-list"
+        ref={listRef}
+        onScroll={handleListScroll}
+        aria-label="Журнал реплик"
+      >
+        {sortedUtterances.length === 0 ? (
+          <div className="empty-state replica-list__empty">
+            Реплик пока нет. Нажмите «Начать запись», чтобы добавить первую.
+          </div>
+        ) : (
+          <ul className="replica-list__items">
+            {sortedUtterances.map((utterance) => (
+              <ReplicaItem
+                key={utterance.id}
+                utterance={utterance}
+                selected={utterance.id === selectedUtteranceId}
+                retrying={retryingIds.has(utterance.id)}
+                retryError={retryErrors[utterance.id] ?? null}
+                onSelect={handleSelect}
+                onRetry={(item) => {
+                  void handleRetry(item)
+                }}
+              />
+            ))}
+          </ul>
+        )}
+      </div>
+    </div>
+  )
+}

@@ -1,0 +1,964 @@
+"""Document CRUD, imports, version commits, manual edits, and edit leases."""
+
+from __future__ import annotations
+
+import logging
+import time
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Annotated, Any, Literal, cast
+
+from pydantic import BaseModel, ConfigDict, Field, RootModel, field_validator
+from sqlalchemy import CursorResult, delete, select, update
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from scribe.db import utcnow
+from scribe.doc.blocks import (
+    Block,
+    BlockDocument,
+    export_markdown,
+    parse_markdown,
+    parse_text,
+    reconcile,
+    validate_document_text,
+)
+from scribe.doc.ops import (
+    DeleteOp,
+    Operation,
+    ReplaceOp,
+    apply_ops,
+)
+from scribe.models import Document, Edit, Utterance, Version
+from scribe.text import contains_surrogate
+
+logger = logging.getLogger(__name__)
+
+EDIT_LEASE_TTL_SECONDS = 30.0
+MAX_TITLE_LENGTH = 200
+
+
+class DocumentNotFoundError(LookupError):
+    """The requested document does not exist."""
+
+
+class VersionNotFoundError(LookupError):
+    """The requested version does not exist for this document."""
+
+
+class UtteranceNotFoundError(LookupError):
+    """The requested utterance does not exist for this document."""
+
+
+class HeadMovedError(Exception):
+    """A version commit lost the compare-and-swap on the document head."""
+
+
+class DocumentValidationError(ValueError):
+    """Validation failure carrying a safe, client-facing error code."""
+
+    def __init__(self, code: str) -> None:
+        self.code = code
+        super().__init__(code)
+
+
+def _check_controls(value: str, code: str) -> None:
+    if contains_surrogate(value):
+        raise DocumentValidationError(code)
+    for char in value:
+        char_code = ord(char)
+        if char_code < 0x20 or char_code == 0x7F or 0x80 <= char_code <= 0x9F:
+            raise DocumentValidationError(code)
+
+
+def validate_title(title: str) -> str:
+    if len(title) > MAX_TITLE_LENGTH:
+        raise DocumentValidationError("title_too_long")
+    _check_controls(title, "invalid_title")
+    return title
+
+
+def validate_filename(filename: str) -> str:
+    if not filename.strip():
+        raise DocumentValidationError("filename_required")
+    _check_controls(filename, "invalid_filename")
+    return filename
+
+
+def title_from_filename(filename: str) -> str:
+    validate_filename(filename)
+    base = filename.replace("\\", "/").rsplit("/", 1)[-1].strip()
+    if not base:
+        raise DocumentValidationError("filename_required")
+    if "." in base:
+        stem = base.rsplit(".", 1)[0].strip()
+        if stem:
+            base = stem
+    return validate_title(base[:MAX_TITLE_LENGTH])
+
+
+def _text_validation_error(exc: ValueError) -> DocumentValidationError:
+    message = str(exc)
+    if message.startswith("document_too_large"):
+        return DocumentValidationError("document_too_large")
+    if message.startswith("block_too_large"):
+        return DocumentValidationError("block_too_large")
+    return DocumentValidationError("invalid_document_text")
+
+
+def serialize_blocks(blocks: Sequence[Block]) -> dict[str, Any]:
+    return BlockDocument(blocks=list(blocks)).model_dump(by_alias=True, exclude_none=True)
+
+
+def parse_blocks(content: Mapping[str, Any] | BlockDocument) -> list[Block]:
+    if isinstance(content, BlockDocument):
+        document = content
+    else:
+        document = BlockDocument.model_validate(content)
+    return list(document.blocks)
+
+
+def serialize_content(content: Mapping[str, Any] | BlockDocument) -> dict[str, Any]:
+    if isinstance(content, BlockDocument):
+        document = content
+    elif isinstance(content, Mapping):
+        document = BlockDocument.model_validate(content)
+    else:
+        raise DocumentValidationError("invalid_content")
+    return document.model_dump(by_alias=True, exclude_none=True)
+
+
+class DocumentCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    title: str | None = None
+
+    @field_validator("title")
+    @classmethod
+    def _validate_title(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return validate_title(value)
+
+
+class DocumentPatchRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    title: str | None
+
+    @field_validator("title")
+    @classmethod
+    def _validate_title(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return validate_title(value)
+
+
+class DocumentImportRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    filename: str
+    content: str
+    title: str | None = None
+
+    @field_validator("filename")
+    @classmethod
+    def _validate_filename(cls, value: str) -> str:
+        return validate_filename(value)
+
+    @field_validator("title")
+    @classmethod
+    def _validate_title(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return validate_title(value)
+
+
+class ManualReplaceRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    op: Literal["replace"] = "replace"
+    id: str
+    md: str
+    base_version_id: int = Field(ge=1)
+
+
+class ManualDeleteRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    op: Literal["delete"] = "delete"
+    id: str
+    base_version_id: int = Field(ge=1)
+
+
+ManualOperation = Annotated[
+    ManualReplaceRequest | ManualDeleteRequest, Field(discriminator="op")
+]
+
+
+class ManualOpRequest(RootModel[ManualOperation]):
+    pass
+
+
+class ContentUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    markdown: str
+    base_version_id: int = Field(ge=1)
+
+
+class RestoreRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    base_version_id: int | None = Field(default=None, ge=1)
+
+
+class DocumentOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    title: str | None
+    head_version_id: int | None
+    created_at: datetime
+    updated_at: datetime
+
+
+class VersionOut(BaseModel):
+    id: int
+    document_id: int
+    seq: int
+    parent_id: int | None
+    utterance_id: int | None
+    content: dict[str, Any]
+    created_at: datetime
+
+
+class EditOut(BaseModel):
+    ord: int
+    op: dict[str, Any]
+
+
+class UtteranceOut(BaseModel):
+    id: int
+    document_id: int
+    seq: int
+    kind: str
+    status: str
+    text: str
+    started_at: datetime | None
+    ended_at: datetime | None
+    understanding: str | None
+    reasoning: str | None
+    error_code: str | None
+    error_detail: str | None
+    version_id: int | None
+    created_at: datetime
+    edits: list[EditOut]
+
+
+class DocumentDetailOut(DocumentOut):
+    head_version: VersionOut | None
+    versions: list[VersionOut]
+    utterances: list[UtteranceOut]
+
+
+class LeaseOut(BaseModel):
+    document_id: int
+    active: bool
+    ttl_seconds: float
+
+
+def document_out(doc: Document) -> DocumentOut:
+    return DocumentOut.model_validate(doc)
+
+
+def version_out(version: Version) -> VersionOut:
+    return VersionOut(
+        id=version.id,
+        document_id=version.document_id,
+        seq=version.seq,
+        parent_id=version.parent_id,
+        utterance_id=version.utterance_id,
+        content=serialize_content(version.content),
+        created_at=version.created_at,
+    )
+
+
+def _edit_out(edit: Edit) -> EditOut:
+    op = edit.op if isinstance(edit.op, dict) else {}
+    return EditOut(ord=edit.ord, op=op)
+
+
+def _utterance_out(utterance: Utterance, edits: list[Edit]) -> UtteranceOut:
+    return UtteranceOut(
+        id=utterance.id,
+        document_id=utterance.document_id,
+        seq=utterance.seq,
+        kind=utterance.kind,
+        status=utterance.status,
+        text=utterance.text,
+        started_at=utterance.started_at,
+        ended_at=utterance.ended_at,
+        understanding=utterance.understanding,
+        reasoning=utterance.reasoning,
+        error_code=utterance.error_code,
+        error_detail=utterance.error_detail,
+        version_id=utterance.version_id,
+        created_at=utterance.created_at,
+        edits=[_edit_out(edit) for edit in edits],
+    )
+
+
+@dataclass(slots=True)
+class DocumentDetailData:
+    document: Document
+    head_version: Version | None
+    versions: list[Version]
+    utterances: list[Utterance]
+    edits_by_utterance: dict[int, list[Edit]]
+
+
+async def list_documents(session: AsyncSession) -> list[Document]:
+    result = await session.execute(
+        select(Document).order_by(Document.created_at.desc(), Document.id.desc())
+    )
+    return list(result.scalars().all())
+
+
+async def ensure_document_exists(session: AsyncSession, doc_id: int) -> None:
+    doc_id_value = await session.scalar(select(Document.id).where(Document.id == doc_id))
+    if doc_id_value is None:
+        raise DocumentNotFoundError(doc_id)
+
+
+async def get_document(session: AsyncSession, doc_id: int) -> Document:
+    doc = await session.get(Document, doc_id)
+    if doc is None:
+        raise DocumentNotFoundError(doc_id)
+    return doc
+
+
+async def _get_head_version(session: AsyncSession, doc: Document) -> Version | None:
+    if doc.head_version_id is None:
+        return None
+    version = await session.get(Version, doc.head_version_id)
+    if version is None or version.document_id != doc.id:
+        raise VersionNotFoundError(doc.head_version_id)
+    return version
+
+
+async def create_document(session: AsyncSession, title: str | None) -> Document:
+    if title is not None:
+        validate_title(title)
+    doc = Document(title=title)
+    session.add(doc)
+    await session.flush()
+    version = Version(
+        document_id=doc.id,
+        seq=0,
+        parent_id=None,
+        utterance_id=None,
+        content=serialize_blocks([]),
+    )
+    session.add(version)
+    await session.flush()
+    doc.head_version_id = version.id
+    await session.commit()
+    logger.info("document_created id=%s", doc.id)
+    return doc
+
+
+async def update_document_title(
+    session: AsyncSession, doc_id: int, title: str | None
+) -> Document:
+    if title is not None:
+        validate_title(title)
+    doc = await get_document(session, doc_id)
+    doc.title = title
+    doc.updated_at = utcnow()
+    await session.commit()
+    logger.info("document_title_updated id=%s", doc_id)
+    return doc
+
+
+async def delete_document(session: AsyncSession, doc_id: int) -> None:
+    await get_document(session, doc_id)
+    await session.execute(
+        update(Document)
+        .where(Document.id == doc_id)
+        .values(head_version_id=None)
+        .execution_options(synchronize_session=False)
+    )
+    await session.execute(
+        update(Utterance)
+        .where(Utterance.document_id == doc_id)
+        .values(version_id=None)
+        .execution_options(synchronize_session=False)
+    )
+    await session.execute(
+        update(Version)
+        .where(Version.document_id == doc_id)
+        .values(utterance_id=None)
+        .execution_options(synchronize_session=False)
+    )
+    await session.execute(
+        delete(Edit)
+        .where(
+            Edit.version_id.in_(
+                select(Version.id).where(Version.document_id == doc_id)
+            )
+        )
+        .execution_options(synchronize_session=False)
+    )
+    await session.execute(
+        delete(Edit)
+        .where(
+            Edit.utterance_id.in_(
+                select(Utterance.id).where(Utterance.document_id == doc_id)
+            )
+        )
+        .execution_options(synchronize_session=False)
+    )
+    await session.execute(
+        delete(Version)
+        .where(Version.document_id == doc_id)
+        .execution_options(synchronize_session=False)
+    )
+    await session.execute(
+        delete(Utterance)
+        .where(Utterance.document_id == doc_id)
+        .execution_options(synchronize_session=False)
+    )
+    await session.execute(
+        delete(Document)
+        .where(Document.id == doc_id)
+        .execution_options(synchronize_session=False)
+    )
+    await session.commit()
+    release_edit_lease(doc_id)
+    logger.info("document_deleted id=%s", doc_id)
+
+
+async def allocate_utterance_seq(session: AsyncSession, doc_id: int) -> int:
+    result = await session.execute(
+        update(Document)
+        .where(Document.id == doc_id)
+        .values(next_seq=Document.next_seq + 1)
+        .returning(Document.next_seq)
+        .execution_options(synchronize_session=False)
+    )
+    seq = result.scalar_one_or_none()
+    if seq is None:
+        raise DocumentNotFoundError(doc_id)
+    return int(seq)
+
+
+async def _create_utterance(
+    session: AsyncSession,
+    doc_id: int,
+    *,
+    kind: str,
+    text: str,
+    status: str = "pending",
+    version_id: int | None = None,
+) -> Utterance:
+    seq = await allocate_utterance_seq(session, doc_id)
+    now = utcnow()
+    utterance = Utterance(
+        document_id=doc_id,
+        seq=seq,
+        kind=kind,
+        status=status,
+        text=text,
+        started_at=now,
+        ended_at=now if status == "applied" else None,
+        version_id=version_id,
+    )
+    session.add(utterance)
+    await session.flush()
+    return utterance
+
+
+def _parse_import(filename: str, content: str) -> list[Block]:
+    try:
+        normalized = validate_document_text(content)
+        if filename.lower().endswith(".txt"):
+            return parse_text(normalized)
+        return parse_markdown(normalized)
+    except ValueError as exc:
+        if isinstance(exc, DocumentValidationError):
+            raise
+        raise _text_validation_error(exc) from exc
+
+
+async def import_document(
+    session: AsyncSession,
+    *,
+    filename: str,
+    content: str,
+    title: str | None = None,
+) -> Document:
+    validate_filename(filename)
+    effective_title = title if title is not None else title_from_filename(filename)
+    if effective_title is not None:
+        validate_title(effective_title)
+    blocks = _parse_import(filename, content)
+
+    doc = Document(title=effective_title)
+    session.add(doc)
+    await session.flush()
+
+    utterance = await _create_utterance(
+        session,
+        doc.id,
+        kind="import",
+        status="pending",
+        text=f"Импорт: {filename}",
+    )
+    version = Version(
+        document_id=doc.id,
+        seq=0,
+        parent_id=None,
+        utterance_id=utterance.id,
+        content=serialize_blocks(blocks),
+    )
+    session.add(version)
+    await session.flush()
+
+    utterance.status = "applied"
+    utterance.version_id = version.id
+    utterance.ended_at = utterance.started_at
+    doc.head_version_id = version.id
+    await session.commit()
+    logger.info(
+        "document_imported id=%s chars=%s blocks=%s",
+        doc.id,
+        len(content),
+        len(blocks),
+    )
+    return doc
+
+
+def _op_name(op: Operation | Mapping[str, Any]) -> str:
+    if isinstance(op, Mapping):
+        return str(op.get("op", ""))
+    return str(op.op)
+
+
+def _op_dict(op: Operation | Mapping[str, Any]) -> dict[str, Any]:
+    if isinstance(op, Mapping):
+        return dict(op)
+    return op.model_dump(exclude_none=True)
+
+
+def summarize_manual_ops(ops: Sequence[Operation | Mapping[str, Any]]) -> str:
+    changed = 0
+    added = 0
+    deleted = 0
+    for op in ops:
+        name = _op_name(op)
+        if name in {"replace", "merge", "split", "move"}:
+            changed += 1
+        elif name in {"append", "insert_before"}:
+            added += 1
+        elif name == "delete":
+            deleted += 1
+    return (
+        "Ручное редактирование: "
+        f"изменено {changed}, добавлено {added}, удалено {deleted}"
+    )
+
+
+async def commit_version(
+    session: AsyncSession,
+    doc_id: int,
+    expected_head: int | None,
+    content: Mapping[str, Any] | BlockDocument,
+    utterance_id: int,
+    ops: Sequence[Operation | Mapping[str, Any]],
+) -> Version:
+    """Atomically insert a version, edits, utterance update, and CAS head move."""
+    serialized_content = serialize_content(content)
+
+    result = await session.execute(
+        select(Document)
+        .where(Document.id == doc_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    doc = result.scalar_one_or_none()
+    if doc is None:
+        raise DocumentNotFoundError(doc_id)
+
+    current_head_id = doc.head_version_id
+    parent: Version | None = None
+    if current_head_id is not None:
+        parent = await session.get(Version, current_head_id)
+        if parent is None or parent.document_id != doc_id:
+            raise VersionNotFoundError(current_head_id)
+
+    utterance = await session.get(Utterance, utterance_id)
+    if utterance is None or utterance.document_id != doc_id:
+        raise UtteranceNotFoundError(utterance_id)
+
+    version = Version(
+        document_id=doc_id,
+        seq=(parent.seq + 1) if parent is not None else 0,
+        parent_id=parent.id if parent is not None else None,
+        utterance_id=utterance_id,
+        content=serialized_content,
+    )
+    try:
+        session.add(version)
+        await session.flush()
+
+        for ord_index, operation in enumerate(ops):
+            session.add(
+                Edit(
+                    version_id=version.id,
+                    utterance_id=utterance_id,
+                    ord=ord_index,
+                    op=_op_dict(operation),
+                )
+            )
+
+        utterance.status = "applied"
+        utterance.version_id = version.id
+        utterance.ended_at = utcnow()
+        await session.flush()
+    except IntegrityError:
+        await session.rollback()
+        current_head = await session.scalar(
+            select(Document.head_version_id).where(Document.id == doc_id)
+        )
+        await session.rollback()
+        if current_head != expected_head:
+            raise HeadMovedError from None
+        raise
+
+    cas = cast(
+        CursorResult[Any],
+        await session.execute(
+            update(Document)
+            .where(
+                Document.id == doc_id,
+                Document.head_version_id.is_not_distinct_from(expected_head),
+            )
+            .values(head_version_id=version.id, updated_at=utcnow())
+            .execution_options(synchronize_session=False)
+        ),
+    )
+    if cas.rowcount != 1:
+        await session.rollback()
+        logger.info("version_commit_conflict doc_id=%s", doc_id)
+        raise HeadMovedError
+
+    await session.commit()
+    logger.info(
+        "version_committed doc_id=%s version_id=%s seq=%s ops=%s",
+        doc_id,
+        version.id,
+        version.seq,
+        len(ops),
+    )
+    return version
+
+
+async def apply_manual_op(
+    session: AsyncSession, doc_id: int, payload: ManualOpRequest
+) -> Version:
+    request = payload.root
+    doc = await get_document(session, doc_id)
+    head = await _get_head_version(session, doc)
+    if head is None or doc.head_version_id != request.base_version_id:
+        raise HeadMovedError
+
+    old_blocks = parse_blocks(head.content)
+    if isinstance(request, ManualReplaceRequest):
+        operation: Operation = ReplaceOp(id=request.id, md=request.md)
+    else:
+        operation = DeleteOp(id=request.id)
+    new_blocks = apply_ops(old_blocks, [operation])
+    summary = summarize_manual_ops([operation])
+    utterance = await _create_utterance(
+        session,
+        doc_id,
+        kind="manual",
+        status="pending",
+        text=summary,
+    )
+    return await commit_version(
+        session,
+        doc_id,
+        request.base_version_id,
+        serialize_blocks(new_blocks),
+        utterance.id,
+        [operation],
+    )
+
+
+async def update_document_content(
+    session: AsyncSession,
+    doc_id: int,
+    markdown: str,
+    base_version_id: int,
+) -> Version:
+    doc = await get_document(session, doc_id)
+    head = await _get_head_version(session, doc)
+    if head is None or doc.head_version_id != base_version_id:
+        raise HeadMovedError
+
+    old_blocks = parse_blocks(head.content)
+    try:
+        new_blocks, derived_ops = reconcile(old_blocks, markdown)
+    except ValueError as exc:
+        if isinstance(exc, DocumentValidationError):
+            raise
+        raise _text_validation_error(exc) from exc
+
+    summary = summarize_manual_ops(derived_ops)
+    utterance = await _create_utterance(
+        session,
+        doc_id,
+        kind="manual",
+        status="pending",
+        text=summary,
+    )
+    return await commit_version(
+        session,
+        doc_id,
+        base_version_id,
+        serialize_blocks(new_blocks),
+        utterance.id,
+        derived_ops,
+    )
+
+
+async def get_document_version(
+    session: AsyncSession, doc_id: int, version_id: int
+) -> Version:
+    result = await session.execute(
+        select(Version).where(
+            Version.id == version_id,
+            Version.document_id == doc_id,
+        )
+    )
+    version = result.scalar_one_or_none()
+    if version is None:
+        raise VersionNotFoundError(version_id)
+    return version
+
+
+async def restore_document_version(
+    session: AsyncSession,
+    doc_id: int,
+    version_id: int,
+    base_version_id: int | None,
+) -> Version:
+    doc = await get_document(session, doc_id)
+    selected = await get_document_version(session, doc_id, version_id)
+    expected_head = base_version_id if base_version_id is not None else doc.head_version_id
+    if base_version_id is not None and doc.head_version_id != base_version_id:
+        raise HeadMovedError
+
+    content = version_out(selected).content
+    utterance = await _create_utterance(
+        session,
+        doc_id,
+        kind="restore",
+        status="pending",
+        text=f"Восстановление версии {selected.seq}",
+    )
+    return await commit_version(
+        session,
+        doc_id,
+        expected_head,
+        content,
+        utterance.id,
+        [],
+    )
+
+
+async def export_document_markdown(
+    session: AsyncSession, doc_id: int, version_id: int | None = None
+) -> str:
+    doc = await get_document(session, doc_id)
+    if version_id is None:
+        version = await _get_head_version(session, doc)
+        if version is None:
+            raise VersionNotFoundError(doc.head_version_id or 0)
+    else:
+        version = await get_document_version(session, doc_id, version_id)
+    blocks = parse_blocks(version.content)
+    return export_markdown(blocks)
+
+
+async def load_document_detail(session: AsyncSession, doc_id: int) -> DocumentDetailData:
+    doc = await get_document(session, doc_id)
+    version_result = await session.execute(
+        select(Version).where(Version.document_id == doc_id).order_by(Version.seq.asc())
+    )
+    versions = list(version_result.scalars().all())
+    utterance_result = await session.execute(
+        select(Utterance)
+        .where(Utterance.document_id == doc_id)
+        .order_by(Utterance.seq.asc())
+    )
+    utterances = list(utterance_result.scalars().all())
+    edit_result = await session.execute(
+        select(Edit)
+        .join(Version, Edit.version_id == Version.id)
+        .where(Version.document_id == doc_id)
+        .order_by(Edit.utterance_id.asc(), Edit.ord.asc())
+    )
+    edits_by_utterance: dict[int, list[Edit]] = {}
+    for edit in edit_result.scalars().all():
+        edits_by_utterance.setdefault(edit.utterance_id, []).append(edit)
+
+    head_version = next(
+        (version for version in versions if version.id == doc.head_version_id), None
+    )
+    return DocumentDetailData(
+        document=doc,
+        head_version=head_version,
+        versions=versions,
+        utterances=utterances,
+        edits_by_utterance=edits_by_utterance,
+    )
+
+
+def document_detail_out(data: DocumentDetailData) -> DocumentDetailOut:
+    doc = data.document
+    return DocumentDetailOut(
+        id=doc.id,
+        title=doc.title,
+        head_version_id=doc.head_version_id,
+        created_at=doc.created_at,
+        updated_at=doc.updated_at,
+        head_version=version_out(data.head_version) if data.head_version else None,
+        versions=[version_out(version) for version in data.versions],
+        utterances=[
+            _utterance_out(utterance, data.edits_by_utterance.get(utterance.id, []))
+            for utterance in data.utterances
+        ],
+    )
+
+
+async def get_document_detail_response(
+    session: AsyncSession, doc_id: int
+) -> DocumentDetailOut:
+    return document_detail_out(await load_document_detail(session, doc_id))
+
+
+class EditLease:
+    """In-memory per-document edit lease with an injectable monotonic clock."""
+
+    def __init__(
+        self,
+        ttl_seconds: float = EDIT_LEASE_TTL_SECONDS,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.ttl_seconds = ttl_seconds
+        self.clock = clock
+        self._expires_at: dict[int, float] = {}
+
+    def acquire(self, doc_id: int) -> float:
+        self._expires_at[doc_id] = self.clock() + self.ttl_seconds
+        return self.ttl_seconds
+
+    def heartbeat(self, doc_id: int) -> float:
+        return self.acquire(doc_id)
+
+    def is_active(self, doc_id: int) -> bool:
+        expires_at = self._expires_at.get(doc_id)
+        if expires_at is None:
+            return False
+        if self.clock() >= expires_at:
+            self._expires_at.pop(doc_id, None)
+            return False
+        return True
+
+    def remaining_seconds(self, doc_id: int) -> float:
+        if not self.is_active(doc_id):
+            return 0.0
+        return max(0.0, self._expires_at[doc_id] - self.clock())
+
+    def release(self, doc_id: int) -> bool:
+        return self._expires_at.pop(doc_id, None) is not None
+
+    def clear(self) -> None:
+        self._expires_at.clear()
+
+
+edit_leases = EditLease()
+
+
+def acquire_edit_lease(doc_id: int) -> float:
+    return edit_leases.acquire(doc_id)
+
+
+def heartbeat_edit_lease(doc_id: int) -> float:
+    return edit_leases.heartbeat(doc_id)
+
+
+def release_edit_lease(doc_id: int) -> bool:
+    return edit_leases.release(doc_id)
+
+
+def is_edit_lease_active(doc_id: int) -> bool:
+    return edit_leases.is_active(doc_id)
+
+
+__all__ = [
+    "EDIT_LEASE_TTL_SECONDS",
+    "ContentUpdateRequest",
+    "DocumentCreateRequest",
+    "DocumentDetailData",
+    "DocumentDetailOut",
+    "DocumentImportRequest",
+    "DocumentNotFoundError",
+    "DocumentOut",
+    "DocumentPatchRequest",
+    "DocumentValidationError",
+    "EditLease",
+    "EditOut",
+    "HeadMovedError",
+    "LeaseOut",
+    "ManualDeleteRequest",
+    "ManualOpRequest",
+    "ManualReplaceRequest",
+    "RestoreRequest",
+    "UtteranceNotFoundError",
+    "UtteranceOut",
+    "VersionNotFoundError",
+    "VersionOut",
+    "acquire_edit_lease",
+    "allocate_utterance_seq",
+    "apply_manual_op",
+    "commit_version",
+    "create_document",
+    "delete_document",
+    "document_detail_out",
+    "document_out",
+    "edit_leases",
+    "ensure_document_exists",
+    "export_document_markdown",
+    "get_document",
+    "get_document_detail_response",
+    "get_document_version",
+    "heartbeat_edit_lease",
+    "import_document",
+    "is_edit_lease_active",
+    "list_documents",
+    "load_document_detail",
+    "parse_blocks",
+    "release_edit_lease",
+    "restore_document_version",
+    "serialize_blocks",
+    "serialize_content",
+    "summarize_manual_ops",
+    "update_document_content",
+    "update_document_title",
+    "version_out",
+]

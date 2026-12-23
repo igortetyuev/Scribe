@@ -1,0 +1,19 @@
+[Unit]
+Description=Scribe server
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=scribe
+Group=scribe
+WorkingDirectory=__SCRIBE_DEST__/server
+EnvironmentFile=/etc/scribe/.env
+ExecStart=__SCRIBE_DEST__/server/.venv/bin/scribe
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=15
+MemoryMax=1G
+
+[Install]
+WantedBy=multi-user.target

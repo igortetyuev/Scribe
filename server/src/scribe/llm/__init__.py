@@ -1,0 +1,53 @@
+"""LLM chat client and strict block-editor contract."""
+
+from scribe.llm.client import (
+    CHAT_COMPLETIONS_PATH,
+    DEFAULT_MAX_TOKENS,
+    DEFAULT_MODEL,
+    DEFAULT_TEMPERATURE,
+    DEFAULT_TIMEOUT_S,
+    MAX_RESPONSE_BYTES,
+    MAX_RETRIES,
+    MAX_RETRY_AFTER_S,
+    RETRY_DELAYS,
+    ChatResult,
+    LlmClient,
+    LlmError,
+)
+from scribe.llm.editor import (
+    MAX_ATTEMPT_CHARS,
+    MAX_CONTEXT_REPLICAS,
+    MAX_INPUT_DOC_CHARS,
+    MAX_UNDERSTANDING_CHARS,
+    PROTOCOL_SUFFIX,
+    Editor,
+    EditorOutcome,
+    EditorReply,
+    build_system_prompt,
+    build_user_payload,
+)
+
+__all__ = [
+    "CHAT_COMPLETIONS_PATH",
+    "DEFAULT_MAX_TOKENS",
+    "DEFAULT_MODEL",
+    "DEFAULT_TEMPERATURE",
+    "DEFAULT_TIMEOUT_S",
+    "MAX_ATTEMPT_CHARS",
+    "MAX_CONTEXT_REPLICAS",
+    "MAX_INPUT_DOC_CHARS",
+    "MAX_RESPONSE_BYTES",
+    "MAX_RETRIES",
+    "MAX_RETRY_AFTER_S",
+    "MAX_UNDERSTANDING_CHARS",
+    "PROTOCOL_SUFFIX",
+    "RETRY_DELAYS",
+    "ChatResult",
+    "Editor",
+    "EditorOutcome",
+    "EditorReply",
+    "LlmClient",
+    "LlmError",
+    "build_system_prompt",
+    "build_user_payload",
+]

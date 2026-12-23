@@ -1,0 +1,35 @@
+# Scribe route fragment. This is imported inside the existing primary HTTPS
+# site block by deploy.sh; it is not a standalone Caddy site block.
+
+# LAN-only: loopback plus SCRIBE_TRUSTED_SUBNETS substituted at deploy time.
+@scribe_outside not remote_ip __TRUSTED_SUBNETS__ 127.0.0.1/8 ::1/128
+
+@scribe_bare path /scribe
+handle @scribe_bare {
+	route {
+		abort @scribe_outside
+		redir * /scribe/ 308
+	}
+}
+
+handle_path /scribe/* {
+	abort @scribe_outside
+
+	@scribe_rootcert path /root.crt
+	header @scribe_rootcert >Content-Type application/x-x509-ca-cert
+	header @scribe_rootcert >Content-Disposition "attachment; filename=root.crt"
+
+	request_body {
+		max_size 5MB
+	}
+
+	header {
+		Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src * data: blob:; media-src 'self' blob:; connect-src 'self' ws: wss:; font-src 'self'; manifest-src 'self'; worker-src 'self' blob:"
+		X-Content-Type-Options nosniff
+		X-Frame-Options DENY
+		Referrer-Policy same-origin
+		-Server
+	}
+
+	reverse_proxy 127.0.0.1:8765
+}

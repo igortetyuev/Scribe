@@ -1,0 +1,59 @@
+from functools import lru_cache
+from pathlib import Path
+from typing import Any
+
+from pydantic import field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+_DEFAULT_WEB_DIST = _REPO_ROOT / "web" / "dist"
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_prefix="SCRIBE_",
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    database_url: str = "sqlite+aiosqlite:///./scribe.db"
+    host: str = "127.0.0.1"
+    port: int = 8765
+
+    # Fernet key for encrypting secrets stored in app_settings.
+    secret_key: str = ""
+
+    # Comma-separated TrustedHost allowlist (loopback by default).
+    allowed_hosts: str = "127.0.0.1,localhost,::1"
+
+    llm_api_key: str = ""
+    stt_api_key: str = ""
+
+    llm_base_url: str = "https://api.deepseek.com"
+    llm_model: str = "deepseek-v4-pro"
+    llm_timeout_s: int = 60
+
+    stt_base_url: str = "http://127.0.0.1:8300"
+    stt_model: str = "gigaam-v4"
+    stt_timeout_s: int = 60
+
+    web_dist: Path = _DEFAULT_WEB_DIST
+
+    @field_validator("web_dist", mode="before")
+    @classmethod
+    def _normalize_web_dist(cls, value: Any) -> Any:
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return _DEFAULT_WEB_DIST
+        if isinstance(value, str):
+            return Path(value).expanduser()
+        return value
+
+    @property
+    def allowed_host_list(self) -> list[str]:
+        return [item.strip() for item in self.allowed_hosts.split(",") if item.strip()]
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()

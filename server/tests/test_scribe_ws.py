@@ -1,0 +1,1285 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import math
+from collections.abc import AsyncIterator, Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+from httpx import ASGITransport, AsyncClient
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+
+from scribe import db
+from scribe.app import create_app
+from scribe.config import get_settings
+from scribe.db import Base
+from scribe.models import Utterance
+from scribe.services import documents as documents_service
+from scribe.services import scribing
+from scribe.services import settings as settings_service
+from scribe.services import worker as worker_service
+from scribe.services.events import Hub
+from scribe.services.scribing import ScribingService
+from scribe.services.settings import SettingsUpdate, SttSettings, VadSettings, VadUpdate
+from scribe.stt.client import (
+    SttAuthError,
+    SttFailedError,
+    SttStreamError,
+)
+
+
+def tone_pcm(duration_s: float, amplitude: int = 8000, freq: float = 440.0) -> bytes:
+    count = round(duration_s * 16000)
+    times = np.arange(count, dtype=np.float64) / 16000
+    samples = np.round(amplitude * np.sin(2.0 * math.pi * freq * times)).astype("<i2")
+    return samples.tobytes()
+
+
+def silence_pcm(duration_s: float) -> bytes:
+    return b"\x00\x00" * round(duration_s * 16000)
+
+
+async def send_audio(
+    client: WSClient, pcm: bytes, *, chunk_size: int = 32000
+) -> None:
+    for offset in range(0, len(pcm), chunk_size):
+        chunk = pcm[offset : offset + chunk_size]
+        if len(chunk) % 2:
+            chunk = chunk[:-1]
+        if chunk:
+            await client.send_bytes(chunk)
+
+
+@dataclass
+class FakeStream:
+    server: FakeSttServer
+    index: int
+    aborted: bool = False
+    finished: bool = False
+    pcm: bytearray = field(default_factory=bytearray)
+    send_error: BaseException | None = None
+    finish_error: BaseException | None = None
+    finish_gate: asyncio.Event | None = None
+
+    async def send_pcm(self, data: bytes) -> None:
+        if self.send_error is not None:
+            raise self.send_error
+        self.pcm.extend(data)
+
+    async def finish(self) -> str:
+        self.server.finish_started_indices.append(self.index)
+        self.server.finish_started_event.set()
+        if self.finish_gate is not None:
+            await self.finish_gate.wait()
+        self.server.finished_indices.append(self.index)
+        self.server.finished_event.set()
+        self.finished = True
+        if self.finish_error is not None:
+            raise self.finish_error
+        if self.index < len(self.server.stream_transcripts):
+            return self.server.stream_transcripts[self.index]
+        return self.server.default_stream_text
+
+    async def abort(self) -> None:
+        self.aborted = True
+
+
+class FakeSttClient:
+    def __init__(self, server: FakeSttServer) -> None:
+        self.server = server
+
+    async def probe_stream(self) -> bool:
+        self.server.probe_calls += 1
+        return self.server.probe_supported
+
+    def open_stream(self) -> FakeStream:
+        index = len(self.server.streams)
+        stream = FakeStream(server=self.server, index=index)
+        if index < len(self.server.stream_send_errors):
+            stream.send_error = self.server.stream_send_errors[index]
+        if index < len(self.server.stream_finish_errors):
+            stream.finish_error = self.server.stream_finish_errors[index]
+        if index < len(self.server.stream_gates):
+            stream.finish_gate = self.server.stream_gates[index]
+        self.server.streams.append(stream)
+        return stream
+
+    async def transcribe_batch(self, wav: bytes) -> str:
+        index = len(self.server.batch_calls)
+        self.server.batch_calls.append(wav)
+        if index < len(self.server.batch_errors):
+            error = self.server.batch_errors[index]
+            if error is not None:
+                raise error
+        if index < len(self.server.batch_transcripts):
+            return self.server.batch_transcripts[index]
+        return self.server.default_batch_text
+
+
+class FakeSttServer:
+    def __init__(self) -> None:
+        self.probe_supported = True
+        self.probe_calls = 0
+        self.streams: list[FakeStream] = []
+        self.batch_calls: list[bytes] = []
+        self.default_stream_text = "stream text"
+        self.default_batch_text = "batch text"
+        self.stream_transcripts: list[str] = []
+        self.stream_gates: list[asyncio.Event | None] = []
+        self.stream_finish_errors: list[BaseException | None] = []
+        self.stream_send_errors: list[BaseException | None] = []
+        self.batch_transcripts: list[str] = []
+        self.batch_errors: list[BaseException | None] = []
+        self.finish_started_indices: list[int] = []
+        self.finished_indices: list[int] = []
+        self.finish_started_event = asyncio.Event()
+        self.finished_event = asyncio.Event()
+        self.factory_calls: list[dict[str, Any]] = []
+
+    def factory(
+        self,
+        stt: SttSettings,
+        vad: VadSettings,
+        api_key: str | None,
+        timeout_s: float,
+    ) -> FakeSttClient:
+        self.factory_calls.append(
+            {
+                "stt": stt,
+                "vad": vad,
+                "api_key": api_key,
+                "timeout_s": timeout_s,
+            }
+        )
+        return FakeSttClient(self)
+
+
+@pytest.fixture
+async def engine(tmp_path: Path) -> AsyncIterator[AsyncEngine]:
+    eng = create_async_engine(
+        f"sqlite+aiosqlite:///{tmp_path / 'scribe_ws.sqlite'}",
+        connect_args={"timeout": 30},
+    )
+    async with eng.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    db.set_engine(eng)
+    try:
+        yield eng
+    finally:
+        await db.dispose_engine()
+
+
+@pytest.fixture(autouse=True)
+async def _use_test_engine(engine: Any) -> AsyncIterator[None]:
+    _ = engine
+    yield
+
+
+@pytest.fixture
+async def make_service(
+    monkeypatch: pytest.MonkeyPatch,
+) -> Any:
+    created: list[ScribingService] = []
+
+    def _make(
+        fake_stt: FakeSttServer, **kwargs: Any
+    ) -> ScribingService:
+        service = ScribingService(
+            stt_client_factory=fake_stt.factory,
+            **kwargs,
+        )
+        created.append(service)
+        monkeypatch.setattr(scribing, "scribing_service", service)
+        return service
+
+    yield _make
+    for service in created:
+        await service.shutdown()
+
+
+@pytest.fixture
+def fake_stt() -> FakeSttServer:
+    return FakeSttServer()
+
+
+@pytest.fixture
+def wake_spy(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    woke: list[int] = []
+
+    def _wake(doc_id: int) -> None:
+        woke.append(doc_id)
+
+    monkeypatch.setattr(worker_service, "wake_document", _wake)
+    return woke
+
+
+class WSClient:
+    """In-process ASGI WebSocket client (no network, single event loop)."""
+
+    def __init__(
+        self,
+        app: Any,
+        path: str,
+        *,
+        headers: dict[str, str] | None = None,
+    ) -> None:
+        self._app = app
+        self._to_app: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+        self._from_app: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+        self.send_gate: asyncio.Event | None = None
+        self._task = asyncio.create_task(self._run(path, headers or {}))
+
+    async def _run(self, path: str, headers: dict[str, str]) -> None:
+        raw_headers: list[tuple[bytes, bytes]] = []
+        normalized = {key.lower(): value for key, value in headers.items()}
+        normalized.setdefault("host", "127.0.0.1:8765")
+        for key, value in normalized.items():
+            raw_headers.append((key.encode("latin1"), value.encode("latin1")))
+        scope: dict[str, Any] = {
+            "type": "websocket",
+            "asgi": {"version": "3.0", "spec_version": "2.0"},
+            "http_version": "1.1",
+            "scheme": "ws",
+            "path": path,
+            "raw_path": path.encode("ascii"),
+            "query_string": b"",
+            "headers": raw_headers,
+            "client": ("127.0.0.1", 12345),
+            "server": ("127.0.0.1", 8765),
+            "subprotocols": [],
+            "root_path": "",
+            "state": {},
+        }
+
+        async def receive() -> dict[str, Any]:
+            return await self._to_app.get()
+
+        async def send(message: dict[str, Any]) -> None:
+            if (
+                self.send_gate is not None
+                and message.get("type") == "websocket.send"
+            ):
+                await self.send_gate.wait()
+            await self._from_app.put(message)
+
+        try:
+            await self._app(scope, receive, send)
+        except Exception as exc:  # pragma: no cover - surfaced to test
+            await self._from_app.put({"type": "client.error", "error": exc})
+
+    async def connect(self, timeout: float = 2.0) -> dict[str, Any]:
+        await self._to_app.put({"type": "websocket.connect"})
+        return await self.receive_message(timeout)
+
+    async def send_text(self, text: str) -> None:
+        await self._to_app.put({"type": "websocket.receive", "text": text})
+
+    async def send_json(self, data: dict[str, Any]) -> None:
+        await self.send_text(json.dumps(data))
+
+    async def send_bytes(self, data: bytes) -> None:
+        await self._to_app.put(
+            {"type": "websocket.receive", "bytes": data}
+        )
+
+    async def receive_message(self, timeout: float = 2.0) -> dict[str, Any]:
+        try:
+            message = await asyncio.wait_for(
+                self._from_app.get(), timeout=timeout
+            )
+        except TimeoutError as exc:
+            raise AssertionError("timed out waiting for websocket message") from exc
+        if message["type"] == "websocket.send":
+            if message.get("bytes") is not None:
+                return {"type": "bytes", "data": message["bytes"]}
+            raw_text = message.get("text") or ""
+            return {"type": "json", "data": json.loads(raw_text)}
+        if message["type"] == "websocket.close":
+            return {
+                "type": "close",
+                "code": message.get("code", 1000),
+                "reason": message.get("reason", ""),
+            }
+        if message["type"] == "websocket.accept":
+            return {"type": "accept"}
+        if message["type"] == "client.error":
+            raise message["error"]
+        return message
+
+    async def receive_json(self, timeout: float = 2.0) -> dict[str, Any]:
+        message = await self.receive_message(timeout)
+        assert message["type"] == "json", message
+        return message["data"]
+
+    async def receive_until(
+        self,
+        predicate: Callable[[dict[str, Any]], bool],
+        *,
+        timeout: float = 2.0,
+        seen: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        while True:
+            remaining = max(0.001, deadline - loop.time())
+            message = await self.receive_message(remaining)
+            assert message["type"] != "close", f"unexpected close: {message}"
+            if message["type"] == "json":
+                data = message["data"]
+                if seen is not None:
+                    seen.append(data)
+                if predicate(data):
+                    return data
+
+    async def expect_close(
+        self, timeout: float = 2.0, seen: list[dict[str, Any]] | None = None
+    ) -> int:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        while True:
+            remaining = max(0.001, deadline - loop.time())
+            message = await self.receive_message(remaining)
+            if message["type"] == "close":
+                return int(message["code"])
+            if message["type"] == "json" and seen is not None:
+                seen.append(message["data"])
+
+    async def disconnect(self, code: int = 1000, timeout: float = 3.0) -> None:
+        if self._task.done():
+            return
+        await self._to_app.put({"type": "websocket.disconnect", "code": code})
+        await asyncio.wait_for(self._task, timeout=timeout)
+
+    async def finish(self, timeout: float = 3.0) -> None:
+        await asyncio.wait_for(self._task, timeout=timeout)
+
+
+async def open_ws(
+    app: Any,
+    doc_id: int,
+    *,
+    headers: dict[str, str] | None = None,
+) -> tuple[WSClient, dict[str, Any]]:
+    client = WSClient(app, f"/api/documents/{doc_id}/ws", headers=headers)
+    message = await client.connect()
+    assert message["type"] == "accept", message
+    ready = await client.receive_json()
+    assert ready["type"] == "ready"
+    return client, ready
+
+
+async def start_recording(client: WSClient) -> dict[str, Any]:
+    await client.send_json(
+        {
+            "type": "start",
+            "encoding": "pcm_s16le",
+            "sample_rate": 16000,
+        }
+    )
+    return await client.receive_until(lambda event: event["type"] == "state")
+
+
+async def create_document(title: str = "Scribe WS") -> int:
+    async with db.get_sessionmaker()() as session:
+        doc = await documents_service.create_document(session, title)
+        return int(doc.id)
+
+
+async def load_utterances(doc_id: int) -> list[dict[str, Any]]:
+    async with db.get_sessionmaker()() as session:
+        rows = (
+            await session.execute(
+                select(Utterance)
+                .where(Utterance.document_id == doc_id)
+                .order_by(Utterance.seq.asc())
+            )
+        ).scalars()
+        return [
+            {
+                "id": row.id,
+                "seq": row.seq,
+                "kind": row.kind,
+                "status": row.status,
+                "text": row.text,
+                "started_at": row.started_at,
+                "ended_at": row.ended_at,
+            }
+            for row in rows
+        ]
+
+
+async def wait_for_utterances(
+    doc_id: int,
+    *,
+    status: str | None = None,
+    count: int = 1,
+    timeout: float = 2.0,
+) -> list[dict[str, Any]]:
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while True:
+        rows = await load_utterances(doc_id)
+        if status is not None:
+            rows = [row for row in rows if row["status"] == status]
+        if len(rows) >= count:
+            return rows
+        if loop.time() >= deadline:
+            raise AssertionError(f"utterances not ready: {await load_utterances(doc_id)}")
+        await asyncio.sleep(0.005)
+
+
+async def wait_until(
+    predicate: Callable[[], bool], *, timeout: float = 2.0
+) -> None:
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while not predicate():
+        if loop.time() >= deadline:
+            raise AssertionError("condition not reached in time")
+        await asyncio.sleep(0.005)
+
+
+async def set_vad_pause(pause_s: float) -> None:
+    async with db.get_sessionmaker()() as session:
+        await settings_service.update_settings(
+            session, SettingsUpdate(vad=VadUpdate(pause_s=pause_s))
+        )
+
+
+class FakeClock:
+    def __init__(self) -> None:
+        self.now = 100.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+    async def sleep(self, delay: float) -> None:
+        self.now += max(0.0, delay)
+        await asyncio.sleep(0)
+
+
+async def send_audio_timed(
+    client: WSClient, pcm: bytes, clock: FakeClock, *, chunk_size: int = 32000
+) -> None:
+    for offset in range(0, len(pcm), chunk_size):
+        chunk = pcm[offset : offset + chunk_size]
+        if len(chunk) % 2:
+            chunk = chunk[:-1]
+        if not chunk:
+            continue
+        clock.now += len(chunk) / 32000.0
+        await client.send_bytes(chunk)
+
+
+async def test_start_speech_silence_creates_pending_utterance_and_wakes_worker(
+    fake_stt: FakeSttServer,
+    make_service: Any,
+    wake_spy: list[int],
+) -> None:
+    fake_stt.default_stream_text = "hello ordered world"
+    clock = FakeClock()
+    make_service(fake_stt, monotonic_clock=clock.monotonic)
+    app = create_app()
+    doc_id = await create_document()
+
+    client, ready = await open_ws(app, doc_id)
+    assert ready == {"type": "ready", "recording": False}
+    state = await start_recording(client)
+    assert state == {"type": "state", "recording": True, "paused": False}
+
+    await send_audio_timed(
+        client, tone_pcm(1.0) + silence_pcm(5.0), clock
+    )
+    event = await client.receive_until(
+        lambda ev: ev["type"] == "utterance" and ev["status"] == "pending",
+        timeout=3.0,
+    )
+    assert event["kind"] == "speech"
+    assert event["text"] == "hello ordered world"
+    assert event["started_at"] is not None
+    assert event["ended_at"] is not None
+    rows = await wait_for_utterances(doc_id, status="pending")
+    assert len(rows) == 1
+    assert rows[0]["text"] == "hello ordered world"
+    assert rows[0]["started_at"] is not None
+    assert wake_spy == [doc_id]
+
+    await client.send_json({"type": "stop"})
+    await client.receive_until(
+        lambda ev: ev["type"] == "state" and ev["recording"] is False
+    )
+    await client.disconnect()
+
+
+async def test_pause_mid_speech_flushes_immediately_and_stays_open(
+    fake_stt: FakeSttServer,
+    make_service: Any,
+    wake_spy: list[int],
+) -> None:
+    fake_stt.default_stream_text = "mid speech text"
+    make_service(fake_stt)
+    app = create_app()
+    doc_id = await create_document()
+    client, _ = await open_ws(app, doc_id)
+    await start_recording(client)
+
+    await send_audio(client, tone_pcm(1.0))
+    await client.send_json({"type": "pause"})
+    seen: list[dict[str, Any]] = []
+    pending = await client.receive_until(
+        lambda ev: ev["type"] == "utterance" and ev["status"] == "pending",
+        seen=seen,
+    )
+    assert pending["text"] == "mid speech text"
+    assert any(
+        event["type"] == "state" and event["paused"] is True for event in seen
+    )
+    rows = await wait_for_utterances(doc_id, status="pending")
+    assert len(rows) == 1
+    assert wake_spy == [doc_id]
+
+    await client.send_bytes(b"\x00\x00" * 160)
+    error = await client.receive_until(lambda ev: ev["type"] == "error")
+    assert error["code"] == "not_recording"
+
+    await client.send_json({"type": "ping"})
+    assert await client.receive_until(lambda ev: ev["type"] == "pong") == {
+        "type": "pong"
+    }
+
+    await client.send_json({"type": "resume"})
+    resumed = await client.receive_until(
+        lambda ev: ev["type"] == "state" and ev["recording"] is True
+    )
+    assert resumed["paused"] is False
+    await client.disconnect()
+
+
+async def test_disconnect_flushes_active_utterance(
+    fake_stt: FakeSttServer,
+    make_service: Any,
+    wake_spy: list[int],
+) -> None:
+    fake_stt.default_stream_text = "disconnect text"
+    make_service(fake_stt)
+    app = create_app()
+    doc_id = await create_document()
+    client, _ = await open_ws(app, doc_id)
+    await start_recording(client)
+    await send_audio(client, tone_pcm(1.0))
+
+    await client.disconnect()
+    rows = await wait_for_utterances(doc_id, status="pending")
+    assert len(rows) == 1
+    assert rows[0]["text"] == "disconnect text"
+    assert wake_spy == [doc_id]
+
+
+async def test_binary_before_start_is_error_and_socket_remains_usable(
+    fake_stt: FakeSttServer,
+    make_service: Any,
+) -> None:
+    make_service(fake_stt)
+    app = create_app()
+    doc_id = await create_document()
+    client, _ = await open_ws(app, doc_id)
+
+    await client.send_bytes(b"\x00\x00" * 160)
+    error = await client.receive_until(lambda ev: ev["type"] == "error")
+    assert error["code"] == "not_recording"
+
+    await client.send_json({"type": "ping"})
+    assert await client.receive_until(lambda ev: ev["type"] == "pong") == {
+        "type": "pong"
+    }
+    await client.send_json({"type": "start", "encoding": "pcm_f32le", "sample_rate": 16000})
+    bad = await client.receive_until(lambda ev: ev["type"] == "error")
+    assert bad["code"] == "invalid_start"
+    await client.disconnect()
+    assert await load_utterances(doc_id) == []
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected_code"),
+    [
+        (b"\x00" * 3201, 1003),
+        (b"\x00" * (33 * 1024), 1009),
+    ],
+)
+async def test_binary_frame_validation_closes_with_expected_code(
+    payload: bytes,
+    expected_code: int,
+    fake_stt: FakeSttServer,
+    make_service: Any,
+) -> None:
+    make_service(fake_stt)
+    app = create_app()
+    doc_id = await create_document()
+    client, _ = await open_ws(app, doc_id)
+    await start_recording(client)
+
+    await client.send_bytes(payload)
+    assert await client.expect_close() == expected_code
+    await client.finish()
+
+
+async def test_audio_rate_guard_closes_1008(
+    fake_stt: FakeSttServer,
+    make_service: Any,
+) -> None:
+    make_service(fake_stt)
+    app = create_app()
+    doc_id = await create_document()
+    client, _ = await open_ws(app, doc_id)
+    await start_recording(client)
+
+    # 6 s of audio sent immediately; 10x-ish realtime exceeds wall*1.5 + 5s.
+    await send_audio(client, silence_pcm(6.0))
+    assert await client.expect_close() == 1008
+    await client.finish()
+
+
+async def test_origin_allows_matching_host_and_loopback_vite_but_rejects_foreign(
+    monkeypatch: pytest.MonkeyPatch,
+    fake_stt: FakeSttServer,
+    make_service: Any,
+) -> None:
+    monkeypatch.setenv("SCRIBE_ALLOWED_HOSTS", "scribe.test,127.0.0.1,localhost,::1")
+    get_settings.cache_clear()
+    make_service(fake_stt)
+    app = create_app()
+    doc_id = await create_document()
+
+    accepted = WSClient(
+        app,
+        f"/api/documents/{doc_id}/ws",
+        headers={"host": "scribe.test:9443", "origin": "https://scribe.test:9443"},
+    )
+    assert (await accepted.connect())["type"] == "accept"
+    assert (await accepted.receive_json())["type"] == "ready"
+    await accepted.disconnect()
+
+    for origin in (
+        "http://127.0.0.1:5173",
+        "https://localhost:5173",
+        "http://[::1]:5173",
+    ):
+        loopback = WSClient(
+            app,
+            f"/api/documents/{doc_id}/ws",
+            headers={"host": "127.0.0.1:8765", "origin": origin},
+        )
+        assert (await loopback.connect())["type"] == "accept", origin
+        assert (await loopback.receive_json())["type"] == "ready"
+        await loopback.disconnect()
+
+    for origin in (
+        "http://evil.com",
+        "http://localhost:5174",
+        "https://127.0.0.1:5173.evil.com",
+    ):
+        rejected = WSClient(
+            app,
+            f"/api/documents/{doc_id}/ws",
+            headers={"host": "scribe.test:9443", "origin": origin},
+        )
+        assert await rejected.expect_close() == 4403, origin
+        await rejected.finish()
+
+
+async def test_missing_document_closes_4404(
+    fake_stt: FakeSttServer,
+    make_service: Any,
+) -> None:
+    make_service(fake_stt)
+    app = create_app()
+    client = WSClient(app, "/api/documents/999999/ws")
+    assert await client.expect_close() == 4404
+    await client.finish()
+
+
+async def test_second_session_gets_busy_and_repeated_owner_start_is_explicit(
+    fake_stt: FakeSttServer,
+    make_service: Any,
+) -> None:
+    fake_stt.default_stream_text = "owner text"
+    make_service(fake_stt)
+    app = create_app()
+    doc_id = await create_document()
+    owner, _ = await open_ws(app, doc_id)
+    await start_recording(owner)
+
+    await owner.send_json(
+        {"type": "start", "encoding": "pcm_s16le", "sample_rate": 16000}
+    )
+    repeated = await owner.receive_until(lambda ev: ev["type"] == "error")
+    assert repeated["code"] == "already_recording"
+
+    second, ready = await open_ws(app, doc_id)
+    assert ready["type"] == "ready"
+    assert ready["recording"] is True
+    await second.send_json(
+        {"type": "start", "encoding": "pcm_s16le", "sample_rate": 16000}
+    )
+    busy = await second.receive_until(lambda ev: ev["type"] == "error")
+    assert busy["code"] == "busy"
+
+    await send_audio(owner, tone_pcm(1.0))
+    await owner.send_json({"type": "pause"})
+    pending = await owner.receive_until(
+        lambda ev: ev["type"] == "utterance" and ev["status"] == "pending"
+    )
+    assert pending["text"] == "owner text"
+
+    await second.send_json({"type": "ping"})
+    assert await second.receive_until(lambda ev: ev["type"] == "pong") == {
+        "type": "pong"
+    }
+    await second.disconnect()
+    await owner.disconnect()
+
+
+async def test_empty_stt_text_creates_no_utterance(
+    fake_stt: FakeSttServer,
+    make_service: Any,
+    wake_spy: list[int],
+) -> None:
+    fake_stt.default_stream_text = "   "
+    make_service(fake_stt)
+    app = create_app()
+    doc_id = await create_document()
+    client, _ = await open_ws(app, doc_id)
+    await start_recording(client)
+    await send_audio(client, tone_pcm(1.0))
+    await client.send_json({"type": "pause"})
+    await client.receive_until(
+        lambda ev: ev["type"] == "state" and ev["paused"] is True
+    )
+    await client.send_json({"type": "stop"})
+    await client.receive_until(
+        lambda ev: ev["type"] == "state" and ev["recording"] is False
+    )
+    await client.disconnect()
+    assert await load_utterances(doc_id) == []
+    assert wake_spy == []
+
+
+async def test_out_of_order_stt_completions_append_in_segment_order(
+    fake_stt: FakeSttServer,
+    make_service: Any,
+) -> None:
+    gate = asyncio.Event()
+    fake_stt.stream_transcripts = ["first", "second"]
+    fake_stt.stream_gates = [gate, None]
+    make_service(fake_stt)
+    app = create_app()
+    doc_id = await create_document()
+    client, _ = await open_ws(app, doc_id)
+    await start_recording(client)
+
+    pcm = tone_pcm(1.0) + silence_pcm(0.8) + tone_pcm(1.0)
+    await send_audio(client, pcm)
+    await client.send_json({"type": "pause"})
+
+    await wait_until(lambda: 1 in fake_stt.finished_indices)
+    assert await load_utterances(doc_id) == []
+
+    gate.set()
+    seen: list[dict[str, Any]] = []
+    pending = await client.receive_until(
+        lambda ev: ev["type"] == "utterance" and ev["status"] == "pending",
+        seen=seen,
+        timeout=3.0,
+    )
+    assert pending["text"] == "first second"
+    utterance_events = [event for event in seen if event["type"] == "utterance"]
+    texts = [event["text"] for event in utterance_events]
+    assert "first" in texts
+    assert texts.index("first") < texts.index("first second")
+    rows = await wait_for_utterances(doc_id, status="pending")
+    assert rows[0]["text"] == "first second"
+    await client.disconnect()
+
+
+async def test_stream_failure_falls_back_to_one_batch_call(
+    fake_stt: FakeSttServer,
+    make_service: Any,
+) -> None:
+    fake_stt.stream_finish_errors = [
+        SttStreamError("stream broken", fallback=True)
+    ]
+    fake_stt.batch_transcripts = ["fallback text"]
+    make_service(fake_stt)
+    app = create_app()
+    doc_id = await create_document()
+    client, _ = await open_ws(app, doc_id)
+    await start_recording(client)
+
+    await send_audio(client, tone_pcm(1.0))
+    await client.send_json({"type": "pause"})
+    pending = await client.receive_until(
+        lambda ev: ev["type"] == "utterance" and ev["status"] == "pending"
+    )
+    assert pending["text"] == "fallback text"
+    assert len(fake_stt.streams) == 1
+    assert len(fake_stt.batch_calls) == 1
+    assert fake_stt.streams[0].aborted is True
+    rows = await wait_for_utterances(doc_id, status="pending")
+    assert rows[0]["text"] == "fallback text"
+    await client.disconnect()
+
+
+async def test_stream_auth_failure_does_not_fall_back_and_keeps_socket(
+    fake_stt: FakeSttServer,
+    make_service: Any,
+) -> None:
+    fake_stt.stream_finish_errors = [
+        SttStreamError("http_401", status_code=401, fallback=False)
+    ]
+    make_service(fake_stt)
+    app = create_app()
+    doc_id = await create_document()
+    client, _ = await open_ws(app, doc_id)
+    await start_recording(client)
+
+    await send_audio(client, tone_pcm(1.0))
+    await client.send_json({"type": "pause"})
+    error = await client.receive_until(
+        lambda ev: ev["type"] == "error" and ev["code"] == "stt_auth"
+    )
+    assert error["detail"] == "stt_authentication_failed"
+    assert fake_stt.batch_calls == []
+    assert await load_utterances(doc_id) == []
+
+    await client.send_json({"type": "ping"})
+    assert await client.receive_until(lambda ev: ev["type"] == "pong") == {
+        "type": "pong"
+    }
+    await client.disconnect()
+
+
+@pytest.mark.parametrize(
+    ("batch_error", "expected_code"),
+    [
+        (SttFailedError("http_500"), "stt_failed"),
+        (SttAuthError("http_401"), "stt_auth"),
+    ],
+)
+async def test_stream_and_batch_failure_emits_safe_error(
+    batch_error: BaseException,
+    expected_code: str,
+    fake_stt: FakeSttServer,
+    make_service: Any,
+) -> None:
+    fake_stt.stream_finish_errors = [
+        SttStreamError("stream broken", fallback=True)
+    ]
+    fake_stt.batch_errors = [batch_error]
+    make_service(fake_stt)
+    app = create_app()
+    doc_id = await create_document()
+    client, _ = await open_ws(app, doc_id)
+    await start_recording(client)
+
+    await send_audio(client, tone_pcm(1.0))
+    await client.send_json({"type": "pause"})
+    error = await client.receive_until(
+        lambda ev: ev["type"] == "error" and ev["code"] == expected_code
+    )
+    assert error["detail"] in {
+        "transcription_failed",
+        "stt_authentication_failed",
+    }
+    assert len(fake_stt.batch_calls) == 1
+    assert await load_utterances(doc_id) == []
+    await client.send_json({"type": "ping"})
+    assert await client.receive_until(lambda ev: ev["type"] == "pong") == {
+        "type": "pong"
+    }
+    await client.disconnect()
+
+
+async def test_event_forwarding_subscriber_receives_utterance_and_version_not_audio(
+    fake_stt: FakeSttServer,
+    make_service: Any,
+) -> None:
+    fake_stt.default_stream_text = "shared utterance"
+    service = make_service(fake_stt)
+    app = create_app()
+    doc_id = await create_document()
+    owner, _ = await open_ws(app, doc_id)
+    subscriber, _ = await open_ws(app, doc_id)
+    await start_recording(owner)
+
+    await send_audio(owner, tone_pcm(1.0))
+    await owner.send_json({"type": "pause"})
+    utterance = await subscriber.receive_until(
+        lambda ev: ev["type"] == "utterance" and ev["status"] == "pending"
+    )
+    assert utterance["text"] == "shared utterance"
+
+    service.hub.publish(doc_id, {"type": "audio", "pcm": "never"})
+    version_payload = {
+        "type": "version",
+        "id": 77,
+        "seq": 4,
+        "utterance_id": utterance["id"],
+    }
+    service.hub.publish(doc_id, version_payload)
+    seen: list[dict[str, Any]] = []
+    version = await subscriber.receive_until(
+        lambda ev: ev["type"] == "version", seen=seen
+    )
+    assert version == version_payload
+    assert all(
+        event["type"] in {"utterance", "version", "document_state"}
+        for event in seen
+    )
+
+    await subscriber.disconnect()
+    await owner.disconnect()
+
+
+async def test_document_state_broadcast_does_not_grant_foreign_owner_pcm(
+    fake_stt: FakeSttServer,
+    make_service: Any,
+) -> None:
+    make_service(fake_stt)
+    app = create_app()
+    doc_id = await create_document()
+    owner, _ = await open_ws(app, doc_id)
+    subscriber, _ = await open_ws(app, doc_id)
+    await start_recording(owner)
+
+    seen: list[dict[str, Any]] = []
+    state = await subscriber.receive_until(
+        lambda event: event["type"] == "document_state",
+        seen=seen,
+    )
+    assert state == {
+        "type": "document_state",
+        "recording": True,
+        "paused": False,
+    }
+    assert all(event["type"] != "state" for event in seen)
+
+    await subscriber.send_bytes(b"\x00\x00" * 160)
+    error = await subscriber.receive_until(lambda event: event["type"] == "error")
+    assert error["code"] == "not_recording"
+
+    await subscriber.send_json(
+        {"type": "start", "encoding": "pcm_s16le", "sample_rate": 16000}
+    )
+    busy = await subscriber.receive_until(lambda event: event["type"] == "error")
+    assert busy["code"] == "busy"
+
+    await subscriber.disconnect()
+    await owner.disconnect()
+
+
+async def test_document_state_broadcast_tracks_pause_resume_stop(
+    fake_stt: FakeSttServer,
+    make_service: Any,
+) -> None:
+    make_service(fake_stt)
+    app = create_app()
+    doc_id = await create_document()
+    owner, _ = await open_ws(app, doc_id)
+    subscriber, _ = await open_ws(app, doc_id)
+    await start_recording(owner)
+
+    started = await subscriber.receive_until(
+        lambda event: event["type"] == "document_state"
+    )
+    assert started == {
+        "type": "document_state",
+        "recording": True,
+        "paused": False,
+    }
+
+    await owner.send_json({"type": "pause"})
+    await owner.receive_until(
+        lambda event: event["type"] == "state" and event["paused"] is True
+    )
+    paused = await subscriber.receive_until(
+        lambda event: event["type"] == "document_state"
+    )
+    assert paused == {
+        "type": "document_state",
+        "recording": True,
+        "paused": True,
+    }
+
+    await owner.send_json({"type": "resume"})
+    await owner.receive_until(
+        lambda event: event["type"] == "state"
+        and event["recording"] is True
+        and event["paused"] is False
+    )
+    resumed = await subscriber.receive_until(
+        lambda event: event["type"] == "document_state"
+    )
+    assert resumed == {
+        "type": "document_state",
+        "recording": True,
+        "paused": False,
+    }
+
+    await owner.send_json({"type": "stop"})
+    await owner.receive_until(
+        lambda event: event["type"] == "state"
+        and event["recording"] is False
+    )
+    stopped = await subscriber.receive_until(
+        lambda event: event["type"] == "document_state"
+    )
+    assert stopped == {
+        "type": "document_state",
+        "recording": False,
+        "paused": False,
+    }
+
+    await subscriber.disconnect()
+    await owner.disconnect()
+
+
+async def test_owner_disconnect_broadcasts_document_state_false(
+    fake_stt: FakeSttServer,
+    make_service: Any,
+) -> None:
+    make_service(fake_stt)
+    app = create_app()
+    doc_id = await create_document()
+    owner, _ = await open_ws(app, doc_id)
+    subscriber, _ = await open_ws(app, doc_id)
+    await start_recording(owner)
+    await subscriber.receive_until(
+        lambda event: event["type"] == "document_state"
+    )
+
+    await owner.disconnect()
+    stopped = await subscriber.receive_until(
+        lambda event: event["type"] == "document_state"
+    )
+    assert stopped == {
+        "type": "document_state",
+        "recording": False,
+        "paused": False,
+    }
+
+    observer, ready = await open_ws(app, doc_id)
+    assert ready["recording"] is False
+    await observer.disconnect()
+    await subscriber.disconnect()
+
+
+async def test_close_document_broadcasts_document_state_false(
+    fake_stt: FakeSttServer,
+    make_service: Any,
+) -> None:
+    service = make_service(fake_stt)
+    app = create_app()
+    doc_id = await create_document()
+    owner, _ = await open_ws(app, doc_id)
+    await start_recording(owner)
+    watcher = service.hub.subscribe(doc_id)
+    try:
+        await service.close_document(doc_id)
+        event = await asyncio.wait_for(watcher.get(), timeout=1.0)
+        while event.get("type") != "document_state":
+            event = await asyncio.wait_for(watcher.get(), timeout=1.0)
+        assert event == {
+            "type": "document_state",
+            "recording": False,
+            "paused": False,
+        }
+    finally:
+        watcher.close()
+    assert await owner.expect_close() == 4410
+    await owner.finish()
+
+
+async def test_slow_subscriber_isolation_remains_bounded(
+    fake_stt: FakeSttServer,
+    make_service: Any,
+) -> None:
+    hub = Hub(max_queue_size=2)
+    service = make_service(fake_stt, hub=hub)
+    app = create_app()
+    doc_id = await create_document()
+    slow, _ = await open_ws(app, doc_id)
+    fast, _ = await open_ws(app, doc_id)
+
+    gate = asyncio.Event()
+    slow.send_gate = gate
+    service.hub.publish(
+        doc_id, {"type": "version", "id": 0, "seq": 0, "utterance_id": None}
+    )
+    for _ in range(5):
+        await asyncio.sleep(0)
+    for index in range(1, 12):
+        service.hub.publish(
+            doc_id,
+            {"type": "version", "id": index, "seq": index, "utterance_id": None},
+        )
+        await asyncio.sleep(0)
+
+    subscriptions = [
+        connection.subscription for connection in service._connections[doc_id]
+    ]
+    assert all(sub.size <= hub.max_queue_size for sub in subscriptions)
+    assert any(sub.dropped > 0 for sub in subscriptions)
+
+    latest = await fast.receive_until(
+        lambda ev: ev["type"] == "version" and ev["id"] == 11
+    )
+    assert latest["id"] == 11
+
+    gate.set()
+    await slow.receive_until(lambda ev: ev["type"] == "version")
+    await fast.disconnect()
+    await slow.disconnect()
+
+
+async def test_document_delete_closes_socket_4410_and_contains_finalization(
+    fake_stt: FakeSttServer,
+    make_service: Any,
+    wake_spy: list[int],
+) -> None:
+    gate = asyncio.Event()
+    fake_stt.default_stream_text = "will be deleted"
+    fake_stt.stream_gates = [gate]
+    service = make_service(fake_stt)
+    app = create_app()
+    doc_id = await create_document()
+    client, _ = await open_ws(app, doc_id)
+    await start_recording(client)
+    await send_audio(client, tone_pcm(1.0) + silence_pcm(0.8))
+    await asyncio.wait_for(fake_stt.finish_started_event.wait(), timeout=2.0)
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(
+        transport=transport, base_url="http://127.0.0.1"
+    ) as http:
+        response = await http.delete(
+            f"/api/documents/{doc_id}", headers={"X-Scribe": "1"}
+        )
+    assert response.status_code == 204
+    assert await client.expect_close() == 4410
+    await client.finish()
+    await asyncio.sleep(0.02)
+    assert doc_id not in service._sessions
+    assert await load_utterances(doc_id) == []
+    assert wake_spy == []
+
+
+async def test_malformed_unknown_and_oversized_control_frames(
+    fake_stt: FakeSttServer,
+    make_service: Any,
+) -> None:
+    make_service(fake_stt)
+    app = create_app()
+    doc_id = await create_document()
+    client, _ = await open_ws(app, doc_id)
+
+    await client.send_text("{")
+    first = await client.receive_json()
+    assert first == {
+        "type": "error",
+        "code": "bad_message",
+        "detail": "invalid_json",
+    }
+
+    await client.send_json({"type": "mystery"})
+    second = await client.receive_until(lambda ev: ev["type"] == "error")
+    assert second["code"] == "bad_message"
+
+    await client.send_text("[]")
+    third = await client.receive_until(lambda ev: ev["type"] == "error")
+    assert third["code"] == "bad_message"
+
+    await client.send_json({"type": "ping"})
+    assert await client.receive_until(lambda ev: ev["type"] == "pong") == {
+        "type": "pong"
+    }
+
+    await client.send_text("x" * 4097)
+    assert await client.expect_close() == 1009
+    await client.finish()
+
+
+async def test_wall_clock_no_audio_backstop_flushes_with_injected_time(
+    fake_stt: FakeSttServer,
+    make_service: Any,
+    wake_spy: list[int],
+) -> None:
+    await set_vad_pause(1.0)
+    clock = FakeClock()
+    fake_stt.default_stream_text = "backstop text"
+    make_service(
+        fake_stt,
+        monotonic_clock=clock.monotonic,
+        sleep=clock.sleep,
+    )
+    app = create_app()
+    doc_id = await create_document()
+    client, _ = await open_ws(app, doc_id)
+    await start_recording(client)
+
+    await send_audio(client, tone_pcm(1.0))
+    pending = await client.receive_until(
+        lambda ev: ev["type"] == "utterance" and ev["status"] == "pending",
+        timeout=3.0,
+    )
+    assert pending["text"] == "backstop text"
+    rows = await wait_for_utterances(doc_id, status="pending")
+    assert rows[0]["text"] == "backstop text"
+    assert wake_spy == [doc_id]
+    await client.disconnect()
+
+
+async def test_utterance_character_cap_flushes_and_preserves_later_speech(
+    fake_stt: FakeSttServer,
+    make_service: Any,
+    wake_spy: list[int],
+) -> None:
+    first = "a" * 10_000
+    second = "b" * 10_000
+    fake_stt.stream_transcripts = [first, second]
+    make_service(fake_stt)
+    app = create_app()
+    doc_id = await create_document()
+    client, _ = await open_ws(app, doc_id)
+    await start_recording(client)
+
+    pcm = tone_pcm(1.0) + silence_pcm(0.8) + tone_pcm(1.0)
+    await send_audio(client, pcm)
+    await client.send_json({"type": "pause"})
+    await client.receive_until(
+        lambda ev: ev["type"] == "state" and ev["paused"] is True
+    )
+    await wait_for_utterances(doc_id, status="pending", count=2, timeout=3.0)
+    rows = await load_utterances(doc_id)
+    assert all(len(row["text"]) <= scribing.MAX_UTTERANCE_CHARS for row in rows)
+    assert rows[0]["status"] == "pending"
+    assert len(rows[0]["text"]) == scribing.MAX_UTTERANCE_CHARS
+    assert rows[1]["text"] == "b"
+    assert wake_spy.count(doc_id) >= 1
+    await client.disconnect()
+
+
+def test_origin_helper_matches_host_port_and_vite_rules() -> None:
+    assert scribing.origin_allowed(None, "127.0.0.1:8765") is True
+    assert scribing.origin_allowed("https://scribe.test:9443", "scribe.test:9443") is True
+    assert scribing.origin_allowed("http://scribe.test:9443", "scribe.test:9443") is True
+    assert scribing.origin_allowed("https://scribe.test", "scribe.test:443") is True
+    assert scribing.origin_allowed("http://127.0.0.1:5173", "scribe.test:9443") is True
+    assert scribing.origin_allowed("https://localhost:5173", "scribe.test:9443") is True
+    assert scribing.origin_allowed("http://[::1]:5173", "scribe.test:9443") is True
+    assert scribing.origin_allowed("http://evil.com", "scribe.test:9443") is False
+    assert scribing.origin_allowed("https://scribe.test:9444", "scribe.test:9443") is False

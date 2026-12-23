@@ -1,0 +1,143 @@
+import type { UtteranceOut } from '../types'
+import { ThoughtBlock } from './ThoughtBlock'
+
+export interface ReplicaItemProps {
+  utterance: UtteranceOut
+  selected: boolean
+  retrying?: boolean
+  retryError?: string | null
+  onSelect: (id: number) => void
+  onRetry?: (utterance: UtteranceOut) => void
+}
+
+const TIME_FORMATTER = new Intl.DateTimeFormat('ru', {
+  hour: '2-digit',
+  minute: '2-digit',
+  hour12: false,
+})
+
+const KIND_LABELS: Record<string, string> = {
+  manual: '✎ ручное',
+  import: '📄 импорт',
+  restore: '↺ восстановление',
+  proofread: '✓ вычитка',
+}
+
+const STATUS_LABELS: Record<string, string> = {
+  collecting: 'сбор…',
+  pending: 'ожидает',
+  processing: 'обработка…',
+  applied: 'применено',
+  noop: 'без изменений',
+  failed: 'ошибка',
+}
+
+const FAILED_MESSAGES: Record<string, string> = {
+  llm_key_missing: 'Ключ LLM не задан.',
+  llm_auth: 'Ошибка авторизации LLM.',
+  llm_failed: 'Не удалось получить ответ LLM.',
+  llm_invalid_output: 'Некорректный ответ LLM.',
+  llm_timeout: 'Превышено время ожидания LLM.',
+  invalid_operation: 'Операция LLM отклонена.',
+  stt_failed: 'Не удалось распознать речь.',
+  stt_auth: 'Ошибка авторизации STT.',
+  doc_too_large:
+    'Документ слишком большой для вычитки. Увеличьте лимит в настройках.',
+}
+
+export function formatUtteranceTime(iso: string | null | undefined): string {
+  if (!iso) {
+    return '--:--'
+  }
+  const date = new Date(iso)
+  if (Number.isNaN(date.getTime())) {
+    return '--:--'
+  }
+  return TIME_FORMATTER.format(date)
+}
+
+export function ReplicaItem({
+  utterance,
+  selected,
+  retrying = false,
+  retryError = null,
+  onSelect,
+  onRetry,
+}: ReplicaItemProps) {
+  const timestamp = utterance.started_at ?? utterance.created_at
+  const formattedTime = formatUtteranceTime(timestamp)
+  const kindLabel = KIND_LABELS[utterance.kind] ?? null
+  const statusLabel = STATUS_LABELS[utterance.status] ?? utterance.status
+  const isFailed = utterance.status === 'failed'
+  const failedMessage = utterance.error_code
+    ? (FAILED_MESSAGES[utterance.error_code] ?? 'Ошибка обработки.')
+    : null
+
+  return (
+    <li
+      className={`replica-item${selected ? ' replica-item--selected' : ''}${
+        isFailed ? ' replica-item--failed' : ''
+      }`}
+      data-utterance-id={utterance.id}
+    >
+      <div className="replica-item__main">
+        <button
+          type="button"
+          className="replica-item__select"
+          aria-pressed={selected}
+          aria-label={`Реплика ${utterance.seq}${selected ? ', выбрана' : ''}`}
+          onClick={() => onSelect(utterance.id)}
+        >
+          <time
+            className="replica-item__time"
+            dateTime={timestamp ?? undefined}
+            title={timestamp ?? undefined}
+          >
+            {formattedTime}
+          </time>
+          <span
+            className={`replica-item__text${
+              utterance.text ? '' : ' replica-item__text--empty'
+            }`}
+          >
+            {utterance.text || 'Текст появится после распознавания…'}
+          </span>
+          <span className="replica-item__badges">
+            {kindLabel && (
+              <span className="badge replica-item__kind">{kindLabel}</span>
+            )}
+            <span
+              className={`badge replica-item__status replica-item__status--${utterance.status}`}
+            >
+              {statusLabel}
+            </span>
+          </span>
+        </button>
+        {isFailed && onRetry && (
+          <button
+            type="button"
+            className="btn btn--small btn--danger replica-item__retry"
+            disabled={retrying}
+            onClick={(event) => {
+              event.stopPropagation()
+              onRetry(utterance)
+            }}
+            aria-label={`Повторить обработку реплики ${utterance.seq}`}
+            title="Повторить обработку реплики"
+          >
+            {retrying ? 'Повтор…' : 'Повторить'}
+          </button>
+        )}
+      </div>
+      {isFailed && failedMessage && (
+        <div className="replica-item__failure-note">{failedMessage}</div>
+      )}
+      {retryError && (
+        <div className="error-text replica-item__error" role="alert">
+          {retryError}
+        </div>
+      )}
+      <ThoughtBlock utterance={utterance} />
+    </li>
+  )
+}

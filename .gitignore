@@ -1,0 +1,40 @@
+# Local temporary artifacts and orchestration state
+.tmp/
+.plans/
+
+# Local backup/certificate artifacts
+*.dump
+root.crt
+etc-scribe.env
+
+# Secrets and local environment
+.env
+.env.*
+!.env.example
+
+# Dependencies
+node_modules/
+.venv/
+
+# Build artifacts
+dist/
+build/
+*.egg-info/
+
+# Python caches and tooling
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Local databases
+*.db
+*.sqlite3
+
+# OS and editor files
+.DS_Store
+.idea/
+.vscode/
