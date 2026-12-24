@@ -13,6 +13,7 @@ import type {
   LlmKeyRequest,
   ManualOpRequest,
   RestoreRequest,
+  SemanticCheckResult,
   SettingsUpdate,
   TextUtteranceCreateRequest,
   VersionOut,
@@ -411,6 +412,17 @@ export async function setLlmKey(
 export async function deleteLlmKey(signal?: AbortSignal): Promise<KeyStatus> {
   return apiFetch<KeyStatus>('/api/settings/llm-key', {
     method: 'DELETE',
+    signal,
+  })
+}
+
+export async function checkSemantic(
+  query?: string,
+  signal?: AbortSignal,
+): Promise<SemanticCheckResult> {
+  return apiFetch<SemanticCheckResult>('/api/semantic/check', {
+    method: 'POST',
+    body: query === undefined ? undefined : { query },
     signal,
   })
 }

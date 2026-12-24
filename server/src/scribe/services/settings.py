@@ -1,13 +1,21 @@
 """Settings defaults, validation, persistence, and LLM credential resolution."""
 
 import logging
+import re
 from dataclasses import dataclass
 from importlib.resources import files as resource_files
 from typing import Any, Literal
 from urllib.parse import urlsplit, urlunsplit
 
 from cryptography.fernet import InvalidToken
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -29,6 +37,12 @@ STT_SUFFIXES = (
     "/v1/audio/transcriptions",
     "/audio/transcriptions",
 )
+SEMANTIC_EMBEDDING_SUFFIXES = (
+    "/api/embed",
+    "/api/embeddings",
+    "/embeddings",
+)
+_SEMANTIC_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
 
 
 def _load_default_system_prompt() -> str:
@@ -244,6 +258,122 @@ class ProofreadUpdate(BaseModel):
         return value
 
 
+def _validate_semantic_name(value: str) -> str:
+    reject_surrogates(value)
+    if value.startswith(".") or _SEMANTIC_NAME_RE.fullmatch(value) is None:
+        raise ValueError("invalid_semantic_name")
+    return value
+
+
+def _validate_embedding_model(value: str) -> str:
+    reject_surrogates(value)
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        raise ValueError("embedding_model_invalid")
+    return value
+
+
+def _normalize_semantic_url(
+    value: str, *, strip_suffixes: tuple[str, ...] = ()
+) -> str:
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        raise ValueError("base_url_invalid")
+    return normalize_base_url(
+        value,
+        required=False,
+        strip_suffixes=strip_suffixes,
+    )
+
+
+class SearchCollection(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    collection: str
+    vector_name: str
+    enabled: bool = Field(default=True, strict=True)
+
+    @field_validator("collection", "vector_name")
+    @classmethod
+    def _validate_names(cls, value: str) -> str:
+        return _validate_semantic_name(value)
+
+
+class _SemanticFields(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = Field(default=False, strict=True)
+    retrieval_enabled: bool = Field(default=False, strict=True)
+    indexing_enabled: bool = Field(default=False, strict=True)
+    qdrant_url: str = ""
+    embedding_api: Literal["ollama", "openai"] = "ollama"
+    embedding_base_url: str = ""
+    embedding_model: str = Field(default="bge-m3", min_length=1, max_length=200)
+    embedding_timeout_s: int = Field(default=10, ge=1, le=120, strict=True)
+    search_collections: list[SearchCollection] = Field(
+        default_factory=list, max_length=8
+    )
+    index_collection: str = "scribe_documents__bgem3"
+    index_vector_name: str = "ollama-bge-m3"
+    top_k: int = Field(default=5, ge=1, le=20, strict=True)
+    max_context_chars: int = Field(default=4000, ge=500, le=20000, strict=True)
+    index_debounce_s: int = Field(default=10, ge=1, le=600, strict=True)
+
+    @field_validator("qdrant_url")
+    @classmethod
+    def _validate_qdrant_url(cls, value: str) -> str:
+        return _normalize_semantic_url(value)
+
+    @field_validator("embedding_base_url")
+    @classmethod
+    def _validate_embedding_base_url(cls, value: str) -> str:
+        return _normalize_semantic_url(
+            value,
+            strip_suffixes=SEMANTIC_EMBEDDING_SUFFIXES,
+        )
+
+    @field_validator("embedding_model")
+    @classmethod
+    def _validate_model(cls, value: str) -> str:
+        return _validate_embedding_model(value)
+
+    @field_validator("index_collection", "index_vector_name")
+    @classmethod
+    def _validate_index_names(cls, value: str) -> str:
+        return _validate_semantic_name(value)
+
+    @field_validator("search_collections")
+    @classmethod
+    def _validate_unique_collections(
+        cls, value: list[SearchCollection]
+    ) -> list[SearchCollection]:
+        names = [item.collection for item in value]
+        if len(names) != len(set(names)):
+            raise ValueError("duplicate_search_collection")
+        return value
+
+
+class SemanticSettings(_SemanticFields):
+    @model_validator(mode="after")
+    def _validate_enabled_constraints(self) -> "SemanticSettings":
+        if not self.enabled:
+            return self
+        has_urls = bool(self.qdrant_url and self.embedding_base_url)
+        if self.retrieval_enabled:
+            if not has_urls:
+                raise ValueError("semantic_retrieval_urls_required")
+            if not any(item.enabled for item in self.search_collections):
+                raise ValueError("semantic_retrieval_collection_required")
+        if self.indexing_enabled:
+            if not has_urls:
+                raise ValueError("semantic_indexing_urls_required")
+            if not (self.index_collection and self.index_vector_name):
+                raise ValueError("semantic_index_names_required")
+        return self
+
+
+class SemanticUpdate(_SemanticFields):
+    pass
+
+
 class SettingsUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -251,6 +381,7 @@ class SettingsUpdate(BaseModel):
     llm: LlmUpdate | None = None
     vad: VadUpdate | None = None
     proofread: ProofreadUpdate | None = None
+    semantic: SemanticUpdate | None = None
 
 
 class KeyStatus(BaseModel):
@@ -264,6 +395,7 @@ class EffectiveSettings(BaseModel):
     llm: LlmSettings
     vad: VadSettings
     proofread: ProofreadSettings
+    semantic: SemanticSettings
     llm_key: KeyStatus
 
 
@@ -333,6 +465,26 @@ def _default_proofread() -> dict[str, Any]:
     }
 
 
+def _default_semantic() -> dict[str, Any]:
+    settings = get_settings()
+    return {
+        "enabled": False,
+        "retrieval_enabled": False,
+        "indexing_enabled": False,
+        "qdrant_url": settings.semantic_qdrant_url,
+        "embedding_api": settings.semantic_embedding_api,
+        "embedding_base_url": settings.semantic_embedding_base_url,
+        "embedding_model": settings.semantic_embedding_model,
+        "embedding_timeout_s": 10,
+        "search_collections": [],
+        "index_collection": settings.semantic_index_collection,
+        "index_vector_name": settings.semantic_index_vector_name,
+        "top_k": 5,
+        "max_context_chars": 4000,
+        "index_debounce_s": 10,
+    }
+
+
 def _merged(defaults: dict[str, Any], stored: Any) -> dict[str, Any]:
     if isinstance(stored, dict):
         return {**defaults, **stored}
@@ -341,9 +493,11 @@ def _merged(defaults: dict[str, Any], stored: Any) -> dict[str, Any]:
 
 async def _load_rows(session: AsyncSession) -> dict[str, Any]:
     result = await session.execute(
-        select(
-            AppSetting
-        ).where(AppSetting.key.in_(("stt", "llm", "vad", "proofread", "llm_secret")))
+        select(AppSetting).where(
+            AppSetting.key.in_(
+                ("stt", "llm", "vad", "proofread", "semantic", "llm_secret")
+            )
+        )
     )
     return {row.key: row.value for row in result.scalars()}
 
@@ -364,6 +518,20 @@ def _build_proofread(rows: dict[str, Any]) -> ProofreadSettings:
     return ProofreadSettings.model_validate(
         _merged(_default_proofread(), rows.get("proofread"))
     )
+
+
+def _build_semantic(rows: dict[str, Any]) -> SemanticSettings:
+    stored = rows.get("semantic")
+    if stored is not None and not isinstance(stored, dict):
+        logger.warning("semantic_settings_invalid")
+        return SemanticSettings()
+    try:
+        return SemanticSettings.model_validate(
+            _merged(_default_semantic(), stored)
+        )
+    except ValidationError:
+        logger.warning("semantic_settings_invalid")
+        return SemanticSettings()
 
 
 def _inspect_secret(rows: dict[str, Any], current_origin: str) -> _SecretState:
@@ -411,6 +579,18 @@ def _inspect_secret(rows: dict[str, Any], current_origin: str) -> _SecretState:
     )
 
 
+async def is_semantic_indexing_enabled(session: AsyncSession) -> bool:
+    """Return effective enabled && indexing_enabled using only the semantic row."""
+    result = await session.execute(
+        select(AppSetting.value).where(AppSetting.key == "semantic")
+    )
+    stored = result.scalar_one_or_none()
+    if stored is None:
+        return False
+    semantic = _build_semantic({"semantic": stored})
+    return semantic.enabled and semantic.indexing_enabled
+
+
 async def get_effective_settings(session: AsyncSession) -> EffectiveSettings:
     rows = await _load_rows(session)
     llm = _build_llm(rows)
@@ -420,6 +600,7 @@ async def get_effective_settings(session: AsyncSession) -> EffectiveSettings:
         llm=llm,
         vad=_build_vad(rows),
         proofread=_build_proofread(rows),
+        semantic=_build_semantic(rows),
         llm_key=secret_state.status,
     )
 
@@ -434,6 +615,12 @@ async def _upsert(session: AsyncSession, key: str, value: Any) -> None:
 
 async def update_settings(session: AsyncSession, update: SettingsUpdate) -> EffectiveSettings:
     rows = await _load_rows(session)
+
+    if "semantic" in update.model_fields_set and update.semantic is not None:
+        merged_semantic = _build_semantic(rows).model_dump()
+        merged_semantic.update(update.semantic.model_dump(exclude_unset=True))
+        validated_semantic = SemanticSettings.model_validate(merged_semantic)
+        await _upsert(session, "semantic", validated_semantic.model_dump())
 
     if "stt" in update.model_fields_set and update.stt is not None:
         merged_stt = _build_stt(rows).model_dump()

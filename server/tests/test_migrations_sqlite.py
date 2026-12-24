@@ -306,3 +306,118 @@ def test_0005_backfills_version_counter_and_downgrade_removes_it(
     finally:
         conn.close()
     assert "next_version_seq" not in columns
+
+
+def test_0006_creates_empty_state_table_with_constraints_and_downgrade(
+    db_path: Path, db_url: str
+) -> None:
+    _run_alembic(db_url, "upgrade", "0005")
+
+    conn = _connect(db_path)
+    try:
+        conn.execute(
+            "INSERT INTO documents "
+            "(id, title, next_seq, next_version_seq, created_at, updated_at) "
+            "VALUES (1, 'pre-existing', 0, 0, '2026-01-01T00:00:00Z', "
+            "'2026-01-01T00:00:00Z')"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    _run_alembic(db_url, "upgrade", "head")
+
+    conn = _connect(db_path)
+    try:
+        columns = {
+            row[1]: row for row in conn.execute("PRAGMA table_info(semantic_index_state)")
+        }
+        assert {
+            "document_id",
+            "dirty_seq",
+            "indexed_seq",
+            "cleanup_seq",
+            "first_dirty_at",
+            "last_dirty_at",
+            "attempts",
+            "next_attempt_at",
+            "last_error_code",
+            "last_error_at",
+            "last_success_at",
+            "claim_token",
+            "claim_expires_at",
+            "created_at",
+            "updated_at",
+        } <= set(columns)
+        # Migration 0006 must never backfill existing documents.
+        assert conn.execute(
+            "SELECT COUNT(*) FROM semantic_index_state"
+        ).fetchone()[0] == 0
+
+        conn.execute(
+            "INSERT INTO semantic_index_state "
+            "(document_id, created_at, updated_at) "
+            "VALUES (1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')"
+        )
+        row = conn.execute(
+            "SELECT dirty_seq, indexed_seq, cleanup_seq, attempts "
+            "FROM semantic_index_state WHERE document_id = 1"
+        ).fetchone()
+        assert tuple(row) == (0, 0, 0, 0)
+
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "INSERT INTO semantic_index_state "
+                "(document_id, created_at, updated_at) "
+                "VALUES (1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')"
+            )
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "INSERT INTO semantic_index_state "
+                "(document_id, dirty_seq, created_at, updated_at) "
+                "VALUES (2, -1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')"
+            )
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "INSERT INTO semantic_index_state "
+                "(document_id, dirty_seq, indexed_seq, created_at, updated_at) "
+                "VALUES (2, 0, 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')"
+            )
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "INSERT INTO semantic_index_state "
+                "(document_id, dirty_seq, cleanup_seq, created_at, updated_at) "
+                "VALUES (2, 0, 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')"
+            )
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "INSERT INTO semantic_index_state "
+                "(document_id, attempts, created_at, updated_at) "
+                "VALUES (2, -1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')"
+            )
+        conn.rollback()
+    finally:
+        conn.close()
+
+    _run_alembic(db_url, "downgrade", "0005")
+    conn = _connect(db_path)
+    try:
+        tables = {
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            )
+        }
+        assert "semantic_index_state" not in tables
+        assert conn.execute("SELECT COUNT(*) FROM documents").fetchone()[0] == 1
+    finally:
+        conn.close()
+
+    _run_alembic(db_url, "upgrade", "head")
+    conn = _connect(db_path)
+    try:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM semantic_index_state"
+        ).fetchone()[0] == 0
+    finally:
+        conn.close()

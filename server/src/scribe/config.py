@@ -38,6 +38,15 @@ class Settings(BaseSettings):
     stt_model: str = "gigaam-v4"
     stt_timeout_s: int = 60
 
+    semantic_qdrant_url: str = ""
+    semantic_embedding_api: str = "ollama"
+    semantic_embedding_base_url: str = ""
+    semantic_embedding_model: str = "bge-m3"
+    semantic_index_collection: str = "scribe_documents__bgem3"
+    semantic_index_vector_name: str = "ollama-bge-m3"
+    qdrant_api_key: str = ""
+    embedding_api_key: str = ""
+
     web_dist: Path = _DEFAULT_WEB_DIST
 
     @field_validator("web_dist", mode="before")

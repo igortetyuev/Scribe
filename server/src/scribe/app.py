@@ -10,6 +10,7 @@ from sqlalchemy import text
 
 from scribe.api.documents import router as documents_router
 from scribe.api.scribe_ws import router as scribe_ws_router
+from scribe.api.semantic import router as semantic_router
 from scribe.api.settings import router as settings_router
 from scribe.config import get_settings
 from scribe.db import (
@@ -23,6 +24,7 @@ from scribe.security import (
     CsrfMiddleware,
     TrustedHostMiddleware,
 )
+from scribe.semantic.indexer import semantic_indexer
 from scribe.services import scribing as scribing_service
 from scribe.services import worker as worker_service
 
@@ -51,13 +53,19 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     lock_connection = await acquire_advisory_lock(get_engine())
     try:
         await worker_service.worker_manager.startup()
+        semantic_indexer.start()
         yield
     finally:
         try:
             await scribing_service.shutdown()
         finally:
-            await worker_service.worker_manager.shutdown()
-            await release_advisory_lock(lock_connection)
+            try:
+                await semantic_indexer.shutdown()
+            finally:
+                try:
+                    await worker_service.worker_manager.shutdown()
+                finally:
+                    await release_advisory_lock(lock_connection)
 
 
 def create_app() -> FastAPI:
@@ -72,6 +80,7 @@ def create_app() -> FastAPI:
     )
 
     app.include_router(settings_router)
+    app.include_router(semantic_router)
     app.include_router(documents_router)
     app.include_router(scribe_ws_router)
 

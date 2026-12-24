@@ -45,6 +45,22 @@ async def test_defaults_round_trip(client: AsyncClient) -> None:
         "max_utterance_s": 120,
     }
     assert data["proofread"] == {"auto_pause_s": 60, "max_doc_chars": 60000}
+    assert data["semantic"] == {
+        "enabled": False,
+        "retrieval_enabled": False,
+        "indexing_enabled": False,
+        "qdrant_url": "",
+        "embedding_api": "ollama",
+        "embedding_base_url": "",
+        "embedding_model": "bge-m3",
+        "embedding_timeout_s": 10,
+        "search_collections": [],
+        "index_collection": "scribe_documents__bgem3",
+        "index_vector_name": "ollama-bge-m3",
+        "top_k": 5,
+        "max_context_chars": 4000,
+        "index_debounce_s": 10,
+    }
     assert data["llm_key"] == {
         "configured": False,
         "source": "none",
@@ -86,6 +102,23 @@ async def test_settings_round_trip_and_normalization(client: AsyncClient) -> Non
             "max_segment_s": 20,
             "max_utterance_s": 90,
         },
+        "semantic": {
+            "enabled": True,
+            "retrieval_enabled": True,
+            "qdrant_url": "http://qdrant.example:6333/",
+            "embedding_api": "openai",
+            "embedding_base_url": "http://embed.example:11434/api/embed/",
+            "embedding_model": "custom-embed",
+            "embedding_timeout_s": 20,
+            "search_collections": [
+                {"collection": "docs", "vector_name": "docs_vec", "enabled": True}
+            ],
+            "index_collection": "docs_index",
+            "index_vector_name": "docs_vec",
+            "top_k": 10,
+            "max_context_chars": 8000,
+            "index_debounce_s": 20,
+        },
     }
     put = await client.put("/api/settings", headers=JSON_HEADERS, json=payload)
     assert put.status_code == 200
@@ -97,12 +130,17 @@ async def test_settings_round_trip_and_normalization(client: AsyncClient) -> Non
     assert data["llm"]["model"] == "deepseek-chat"
     assert data["llm"]["system_prompt"] == "Custom prompt"
     assert data["vad"]["pause_s"] == 10.0
+    assert data["semantic"]["qdrant_url"] == "http://qdrant.example:6333"
+    assert data["semantic"]["embedding_base_url"] == "http://embed.example:11434"
+    assert data["semantic"]["embedding_api"] == "openai"
+    assert data["semantic"]["top_k"] == 10
 
     got = await client.get("/api/settings")
     assert got.status_code == 200
     assert got.json()["stt"] == data["stt"]
     assert got.json()["llm"] == data["llm"]
     assert got.json()["vad"] == data["vad"]
+    assert got.json()["semantic"] == data["semantic"]
 
     partial = await client.put(
         "/api/settings",
@@ -115,6 +153,7 @@ async def test_settings_round_trip_and_normalization(client: AsyncClient) -> Non
     assert partial_data["vad"]["segment_silence_ms"] == 500
     assert partial_data["llm"]["model"] == "deepseek-chat"
     assert partial_data["stt"]["chunk_ms"] == 640
+    assert partial_data["semantic"] == data["semantic"]
 
 
 @pytest.mark.parametrize("pause_s", [1, 1.0, 60, 60.0])
@@ -499,7 +538,14 @@ async def test_schema_metadata_creates_all_tables(engine: AsyncEngine) -> None:
         tables = await connection.run_sync(
             lambda sync_conn: inspect(sync_conn).get_table_names()
         )
-    assert set(tables) == {"documents", "utterances", "versions", "edits", "app_settings"}
+    assert set(tables) == {
+        "documents",
+        "utterances",
+        "versions",
+        "edits",
+        "app_settings",
+        "semantic_index_state",
+    }
 
 
 async def test_static_web_dist_served_when_present(

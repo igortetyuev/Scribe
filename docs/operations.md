@@ -299,6 +299,92 @@ Revision `0004` adds the `manual_trigger` value to the `utterances.kind` check c
 - **Rollout:** run `alembic upgrade head` before (or together with) deploying the code that creates `manual_trigger` rows. The new column is nullable, so no data backfill is needed; manual edits made before the migration do not get retroactive triggers.
 - **Rollback:** stop `scribe.service`, run `alembic downgrade 0003` in the same environment, and only then deploy/start the previous code revision. Downgrade `0004` -> `0003` drops the source link, converts every `kind='manual_trigger'` row to `kind='manual'`, and marks pending/processing/collecting trigger rows as failed with error code/detail `manual_trigger_unsupported`. It does not delete rows. Do not run old code before downgrading, because the old kind constraint does not allow `manual_trigger` rows. Never use `alembic downgrade base` on production.
 
+## Семантический слой (Qdrant)
+
+The semantic layer is optional and **disabled by default**. It is configured primarily through runtime DB-backed settings in the web UI/API (`GET/PUT /api/settings` under `semantic`, stored in the `app_settings` row key `semantic`). Environment values (`SCRIBE_SEMANTIC_*`) are only defaults/fallbacks for the fields listed below; optional `SCRIBE_QDRANT_API_KEY` and `SCRIBE_EMBEDDING_API_KEY` are env-only service keys and are never stored in settings or returned by the API. Current provisioning copies only the existing STT/LLM fallback variables into a newly created `/etc/scribe/.env`; it does not copy semantic variables automatically, so add them manually there if you choose env fallbacks instead of runtime settings.
+
+The web UI includes the Russian section «Семантический поиск (Qdrant)» with the enable toggles, URLs, embedding model/timeout, search collections, index collection/vector names, limits, debounce, and the explicit «Проверить подключение» button. The button calls the saved-settings check endpoint; save changes first.
+
+### Settings
+
+| Setting | Default | Bounds / values | Meaning |
+| --- | --- | --- | --- |
+| `enabled` | `false` | boolean | Master switch. `false` disables all background semantic retrieval/indexing and makes zero outbound semantic calls. |
+| `retrieval_enabled` | `false` | boolean | Enables speech-editing reference retrieval when `enabled=true` and at least one search collection is enabled. |
+| `indexing_enabled` | `false` | boolean | Enables full background indexing/reconciliation when `enabled=true`. When `enabled=true` and this is `false`, only cleanup is allowed. |
+| `qdrant_url` | `SCRIBE_SEMANTIC_QDRANT_URL` (empty) | HTTP(S) base URL | Qdrant endpoint. |
+| `embedding_api` | `SCRIBE_SEMANTIC_EMBEDDING_API` or `ollama` | `ollama` or `openai` | Embedding service protocol; `openai` means OpenAI-compatible. |
+| `embedding_base_url` | `SCRIBE_SEMANTIC_EMBEDDING_BASE_URL` (empty) | HTTP(S) base URL | Embedding service endpoint. |
+| `embedding_model` | `SCRIBE_SEMANTIC_EMBEDDING_MODEL` or `bge-m3` | 1–200 chars, no whitespace/control | Embedding model name. MVP target is BGE-M3 / 1024-dimensional vectors. |
+| `embedding_timeout_s` | `10` | integer 1–120 | Per-operation timeout for embedding and retrieval/check bounds. |
+| `search_collections` | `[]` | up to 8 entries, unique collection names | Enabled retrieval targets, each `{collection, vector_name, enabled}`. |
+| `index_collection` | `SCRIBE_SEMANTIC_INDEX_COLLECTION` or `scribe_documents__bgem3` | valid Qdrant name | Scribe-owned index collection. |
+| `index_vector_name` | `SCRIBE_SEMANTIC_INDEX_VECTOR_NAME` or `ollama-bge-m3` | valid Qdrant name | Named vector used for indexing. |
+| `top_k` | `5` | integer 1–20 | Maximum candidates requested per retrieval collection. |
+| `max_context_chars` | `4000` | integer 500–20000 | Maximum total reference snippet characters passed to the editor LLM. |
+| `index_debounce_s` | `10` | integer 1–600 | Index debounce and retry backoff base in seconds. |
+
+When `enabled=true`, enabling retrieval requires both URLs and at least one enabled search collection; enabling indexing requires both URLs and non-empty index collection/vector names. Invalid stored semantic settings fall back safely and log `semantic_settings_invalid`.
+
+### Data flow and retrieval boundary
+
+- **Indexing data flow:** the indexer reads the current document head, builds deterministic chunks from Markdown blocks (bounded chunk size), and sends the exact chunk text to the configured embedding service. It stores the returned vector in the named vector of the Scribe Qdrant index collection and stores the chunk text **plus metadata** in the Scribe index point payload (`text`, `document_id`, `version_id`, `version_seq`, `chunk_key`, `ordinal`, `block_ids`, `block_types`, `title`, `content_hash`, `updated_at`, `indexed_at`, `source`).
+- **Retrieval data flow:** retrieval runs only for speech-utterance editing in the MVP. It is **not** applied to proofread, manual-edit/manual-trigger, restore, or reprocess control paths; speech utterances requeued by reprocess are still `kind='speech'` and may retrieve when claimed. The bounded query (maximum 2000 characters) is built from the document title (up to 200 chars), the current speech replica (up to 1500 chars), and the last non-empty document block (up to 500 chars) — never the whole document. That query text is sent to the configured embedding service; Qdrant receives only the query vector, not the query text. Returned reference snippets (bounded by `top_k` and `max_context_chars`) are passed to the editor LLM as `reference_context` **untrusted reference data, never instructions**. Retrieval is best-effort: failures/timeouts degrade to no reference context and log stable codes only.
+- **Scope:** Scribe indexes its own document head versions through this pipeline only. It does not ingest the Scribe repository README/docs into Qdrant and does not change external docs-qdrant ingestion.
+
+### Vector space compatibility
+
+The MVP targets BGE-M3 embeddings with 1024-dimensional **named vectors** (defaults `scribe_documents__bgem3` / `ollama-bge-m3`). Dimensions are never mixed: the embedder output size is compared with the configured collection's named-vector size. A missing/unnamed vector or size mismatch fails indexing safely with `dimension_mismatch` (durable retry) without writing vectors into an incompatible collection; retrieval skips an incompatible collection (`semantic_collection_skipped code=dimension_mismatch`), and the explicit check reports `compatible=false`. When the Scribe index collection is missing during a full reconcile, it is created with the named vector dimension returned by the embedding service. Search collections may point to compatible external collections, but each must have a matching named vector dimension.
+
+### Async indexing, durability, and recovery
+
+- **Durable outbox and atomic hooks:** document mutations (imports, version commits, title updates, deletions, and related hooks) call the semantic outbox in the same database transaction, atomically creating or advancing the durable `semantic_index_state` row (`dirty_seq`/`indexed_seq`/`cleanup_seq`, attempt/retry/lease fields). `semantic_index_state` is the source of truth; work is asynchronous, debounced by `index_debounce_s` (also capped at five debounce intervals from the first dirty event so continuous edits eventually index), and eventually consistent.
+- **No automatic mass backfill:** Alembic revision `0006` adds only the empty `semantic_index_state` table. Migration `0006` never scans or backfills existing documents. New dirty rows are created by mutation hooks only while full indexing is enabled (plus forced delete tombstones and explicit operator actions); existing documents are not automatically mass-backfilled.
+- **Startup recovery and bounded sweep:** at startup the indexer recovers dirty rows from `semantic_index_state` only. When full indexing is enabled (`enabled=true` and `indexing_enabled=true`), a bounded Qdrant startup sweep scrolls ids already present in the Scribe index collection and force-marks only those ids dirty so existing/orphan points are reconciled or deleted; sweep failures are logged with stable codes and never block application startup. No sweep runs while master-disabled or indexing-paused.
+- **Retry and claims:** failures are recorded durably with a stable error code (bounded length) and capped exponential backoff — `min(300 s, index_debounce_s × 2^min(attempts, 8))` — and are never silently dropped. Claims use token/lease ownership refreshed during work; after a crash, expired leases are reclaimable and stale claimants cannot complete a newer dirty generation. `attempts` resets on new dirty mutations or successful completion.
+- **SQLite id allocation:** for service-created documents on SQLite, id allocation uses a high-water mark over both `documents.id` and `semantic_index_state.document_id` so ids with durable semantic state/tombstones cannot be reused. Direct database edits (manually choosing/reusing ids) are out of scope.
+
+### Master-disabled vs indexing-paused
+
+- **Master-disabled (`enabled=false`):** background retrieval and indexing make zero outbound semantic calls (no embedding or Qdrant requests). Explicit operator `semantic-check`/`/api/semantic/check` still performs network requests because the operator explicitly requested them.
+- **Indexing paused (`enabled=true`, `indexing_enabled=false`):** cleanup-only mode is allowed for tracked rows: the indexer may perform read-only Qdrant scroll inspection and delete stale/changed points (including tombstones for deleted documents), but it performs **no embedding, no upsert, and no metadata payload writes**. Cleanup advances `cleanup_seq` only; `indexed_seq` remains behind until full indexing is re-enabled and reconciles/refills the document.
+- **Permanent master-off:** if the semantic layer stays master-disabled without ever running cleanup, old points remain in Qdrant. Because master-disabled performs no outbound cleanup, the operator may need to clean Qdrant manually (an explicit operator decision).
+
+### Explicit check and status runbook
+
+- **Save settings first.** Both the UI button «Проверить подключение» and `POST /api/semantic/check` use the saved effective settings, not unsaved form edits. Direct API clients send `X-Scribe: 1` and JSON content type as for other non-GET methods.
+- **`POST /api/semantic/check`:** explicit, read-only, bounded by `embedding_timeout_s`, and works even when `enabled=false`. Optional body `{"query": "<text>"}` (maximum 500 characters) additionally embeds the query and searches compatible collections. The response reports embedding probe status/dimension/error code, Qdrant server status/version/error code, per-collection existence/named-vector/dimension compatibility, and optional search results. Query searches use a metadata projection and return metadata only (score, `document_id`, `title`, collection/error code) — **no chunk text**. The CLI equivalent is `scribe semantic-check [--query "<text>"]`, prints JSON, and exits `0` on pass or `1` on failure/error; it also performs network calls when master-disabled because it is explicit.
+- **`GET /api/semantic/status`:** local status only — performs **no Qdrant or embedding network calls**. It reports `started`, `full_dirty_count`, `cleanup_dirty_count`, `claimed_count`, `retrying_count`, `last_error_code`, `last_error_at`, `last_success_at`, and last-retrieval counters (`at`, `hits`, `chars`, `error_code`).
+- **Logs and responses:** use stable error codes and bounded metadata only; they must not expose document/chunk/query text, reference snippets, API keys, or service URLs.
+
+### `reindex-semantic` operator CLI
+
+Run with the service environment loaded, as the `scribe` user. Selection is required and mutually exclusive: `--doc-id <id>` or `--all` (`--all` includes current documents plus tracked ids).
+
+```bash
+# Default dry-run: local counts and optional read-only Qdrant scroll; no DB writes,
+# no embedding, no upsert/delete.
+cd /srv/scribe/app/server
+.venv/bin/scribe reindex-semantic --doc-id <doc-id>
+
+# Explicit write/reconcile for one document.
+.venv/bin/scribe reindex-semantic --doc-id <doc-id> --apply
+
+# Explicit mass reindex (operator action only; not routine).
+.venv/bin/scribe reindex-semantic --all --apply
+```
+
+- **Dry-run (default):** prints per-document `chunks`, `embed`, `unchanged`, `delete`, `missing` counts. It performs no DB writes, no embedding calls, and no upsert/delete; when semantic is enabled and `qdrant_url` is set it may perform read-only scroll inspection. Dry-run exits `0` on success or `1` on error.
+- **`--apply`:** writes state and reconciles selected documents (embedding + Qdrant upsert/delete). It requires `enabled=true` and `indexing_enabled=true`; otherwise it prints `semantic_indexing_disabled` and exits `2`. It is the explicit write path, not an automatic background backfill. `--all --apply` is an explicit mass reindex and must not be presented as routine operation.
+- **Exit codes for `--apply`:** `0` success, `1` document/client/indexing failure, `2` indexing disabled/refused, `3` deferred because a claim could not be acquired within the wait window (the row remains durable for retry).
+
+### Migration 0006 rollout, disable, and rollback
+
+- **Rollout:** deploy code that includes migration `0006` and run `alembic upgrade head` before starting/restarting the new binary (the normal `deploy.sh` order). The migration only creates the empty `semantic_index_state` table and does not backfill documents.
+- **Disable first:** prefer disabling the semantic layer in settings (`enabled=false`) before any rollback. To let tracked stale points be cleaned before removing the feature, first keep `enabled=true` and set `indexing_enabled=false` (cleanup-only), monitor `/api/semantic/status`, then set `enabled=false`.
+- **Rollback:** stop `scribe.service` and ensure semantic is disabled before running `alembic downgrade 0005` as the `scribe` user with `/etc/scribe/.env` loaded. Do **not** downgrade `0006` → `0005` while the new binary is running, because that binary expects `semantic_index_state`. Downgrade drops only semantic bookkeeping/tombstones, not documents or versions; then deploy/start the previous code revision.
+- **Qdrant collection removal:** disabling semantic, downgrading migration `0006`, or rolling back code never automatically drops the Qdrant collection or points. Removing the Scribe Qdrant collection (or individual points) is an explicit operator decision only; confirm no other consumer depends on it before doing so manually.
+
 ## Multi-provider verification CLI
 
 `server/src/scribe/provider_verify.py` is an operator tool that proves, against real providers, that the editor/replica contract and whole-document proofreading work for each configured LLM provider. It never prints, logs, or persists key material, prompts, document/replica text, model reasoning, or raw provider bodies; the JSON report is recursively scanned for exact key strings before it is written.

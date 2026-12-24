@@ -152,6 +152,92 @@ export interface ProofreadSettings {
   max_doc_chars: number
 }
 
+export type SemanticEmbeddingApi = 'ollama' | 'openai'
+
+export interface SearchCollection {
+  collection: string
+  vector_name: string
+  enabled: boolean
+}
+
+export interface SemanticSettings {
+  enabled: boolean
+  retrieval_enabled: boolean
+  indexing_enabled: boolean
+  qdrant_url: string
+  embedding_api: SemanticEmbeddingApi
+  embedding_base_url: string
+  embedding_model: string
+  embedding_timeout_s: number
+  search_collections: SearchCollection[]
+  index_collection: string
+  index_vector_name: string
+  top_k: number
+  max_context_chars: number
+  index_debounce_s: number
+}
+
+export interface SemanticCheckEmbedding {
+  ok: boolean
+  dimension: number | null
+  error_code: string | null
+}
+
+export interface SemanticCheckQdrant {
+  ok: boolean
+  version: string | null
+  error_code: string | null
+}
+
+export interface SemanticCheckCollection {
+  collection: string
+  vector_name: string
+  role: string
+  exists: boolean
+  vector_found: boolean
+  size: number | null
+  compatible: boolean
+  error_code: string | null
+}
+
+export interface SemanticCheckSearchHit {
+  score: number
+  document_id?: number | string
+  title?: string
+}
+
+export interface SemanticCheckSearchEntry {
+  collection: string
+  hits: SemanticCheckSearchHit[]
+  error_code?: string | null
+}
+
+export interface SemanticCheckResult {
+  embedding: SemanticCheckEmbedding
+  qdrant: SemanticCheckQdrant
+  collections: SemanticCheckCollection[]
+  search?: SemanticCheckSearchEntry[]
+}
+
+export interface SemanticRetrievalStatus {
+  at: string | null
+  hits: number
+  chars: number
+  error_code: string | null
+}
+
+export interface SemanticStatus {
+  started: boolean
+  full_dirty_count: number
+  cleanup_dirty_count: number
+  claimed_count: number
+  retrying_count: number
+  last_error_code: string | null
+  last_error_at: string | null
+  last_success_at: string | null
+  last_retrieval: SemanticRetrievalStatus
+}
+
 export type LlmKeySource = 'db' | 'env' | 'none'
 
 export interface KeyStatus {
@@ -165,6 +251,7 @@ export interface EffectiveSettings {
   llm: LlmSettings
   vad: VadSettings
   proofread: ProofreadSettings
+  semantic: SemanticSettings
   llm_key: KeyStatus
 }
 
@@ -173,6 +260,7 @@ export interface SettingsUpdate {
   llm?: LlmSettings
   vad?: VadSettings
   proofread?: ProofreadSettings
+  semantic?: SemanticSettings
 }
 
 export interface LlmKeyRequest {

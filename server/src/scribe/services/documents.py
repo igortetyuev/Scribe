@@ -10,7 +10,7 @@ from datetime import datetime
 from typing import Annotated, Any, Literal, cast
 
 from pydantic import BaseModel, ConfigDict, Field, RootModel, field_validator
-from sqlalchemy import CursorResult, delete, func, select, update
+from sqlalchemy import CursorResult, delete, func, insert, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -31,7 +31,9 @@ from scribe.doc.ops import (
     ReplaceOp,
     apply_ops,
 )
-from scribe.models import Document, Edit, Utterance, Version
+from scribe.models import Document, Edit, SemanticIndexState, Utterance, Version
+from scribe.semantic import notify as semantic_notify
+from scribe.semantic.outbox import mark_document_dirty
 from scribe.text import contains_surrogate
 
 logger = logging.getLogger(__name__)
@@ -378,12 +380,45 @@ async def _get_head_version(session: AsyncSession, doc: Document) -> Version | N
     return version
 
 
+async def _insert_document(session: AsyncSession, title: str | None) -> Document:
+    if session.get_bind().dialect.name != "sqlite":
+        doc = Document(title=title)
+        session.add(doc)
+        await session.flush()
+        return doc
+
+    high_water = (
+        select(func.max(Document.id).label("document_id"))
+        .union_all(
+            select(func.max(SemanticIndexState.document_id).label("document_id"))
+        )
+        .subquery()
+    )
+    next_id = (
+        select(func.coalesce(func.max(high_water.c.document_id), 0) + 1)
+        .select_from(high_water)
+        .scalar_subquery()
+    )
+    now = utcnow()
+    result = await session.execute(
+        insert(Document)
+        .values(
+            id=next_id,
+            title=title,
+            next_seq=0,
+            next_version_seq=0,
+            created_at=now,
+            updated_at=now,
+        )
+        .returning(Document)
+    )
+    return result.scalar_one()
+
+
 async def create_document(session: AsyncSession, title: str | None) -> Document:
     if title is not None:
         validate_title(title)
-    doc = Document(title=title)
-    session.add(doc)
-    await session.flush()
+    doc = await _insert_document(session, title)
     version = Version(
         document_id=doc.id,
         seq=0,
@@ -407,7 +442,12 @@ async def update_document_title(
     doc = await get_document(session, doc_id)
     doc.title = title
     doc.updated_at = utcnow()
+    dirtied = await mark_document_dirty(
+        session, doc_id, create_if_enabled=False
+    )
     await session.commit()
+    if dirtied:
+        semantic_notify.document_changed(doc_id)
     logger.info("document_title_updated id=%s", doc_id)
     return doc
 
@@ -465,7 +505,12 @@ async def delete_document(session: AsyncSession, doc_id: int) -> None:
         .where(Document.id == doc_id)
         .execution_options(synchronize_session=False)
     )
+    dirtied = await mark_document_dirty(
+        session, doc_id, create_if_enabled=False, force=True
+    )
     await session.commit()
+    if dirtied:
+        semantic_notify.document_changed(doc_id)
     release_edit_lease(doc_id)
     logger.info("document_deleted id=%s", doc_id)
 
@@ -566,9 +611,7 @@ async def import_document(
         validate_title(effective_title)
     blocks = _parse_import(filename, content)
 
-    doc = Document(title=effective_title)
-    session.add(doc)
-    await session.flush()
+    doc = await _insert_document(session, effective_title)
 
     utterance = await _create_utterance(
         session,
@@ -591,7 +634,12 @@ async def import_document(
     utterance.version_id = version.id
     utterance.ended_at = utterance.started_at
     doc.head_version_id = version.id
+    dirtied = await mark_document_dirty(
+        session, doc.id, create_if_enabled=True
+    )
     await session.commit()
+    if dirtied:
+        semantic_notify.document_changed(doc.id)
     logger.info(
         "document_imported id=%s chars=%s blocks=%s",
         doc.id,
@@ -716,7 +764,12 @@ async def commit_version(
         logger.info("version_commit_conflict doc_id=%s", doc_id)
         raise HeadMovedError
 
+    dirtied = await mark_document_dirty(
+        session, doc_id, create_if_enabled=True
+    )
     await session.commit()
+    if dirtied:
+        semantic_notify.document_changed(doc_id)
     logger.info(
         "version_committed doc_id=%s version_id=%s seq=%s ops=%s",
         doc_id,
@@ -998,7 +1051,14 @@ async def delete_last_utterance(
         .where(Utterance.id == utterance.id)
         .execution_options(synchronize_session=False)
     )
+    dirtied = False
+    if produced is not None:
+        dirtied = await mark_document_dirty(
+            session, doc_id, create_if_enabled=True
+        )
     await session.commit()
+    if dirtied:
+        semantic_notify.document_changed(doc_id)
     logger.info(
         "utterance_deleted doc_id=%s utterance_id=%s version_id=%s",
         doc_id,

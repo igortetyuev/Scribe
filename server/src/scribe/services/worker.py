@@ -30,6 +30,8 @@ from scribe.llm.proofread import (
     ProofreadOutcome,
 )
 from scribe.models import Document, Edit, Utterance, Version
+from scribe.semantic.errors import SemanticError
+from scribe.semantic.retrieval import retrieve_reference_context
 from scribe.services import documents as documents_service
 from scribe.services import settings as settings_service
 from scribe.services.events import (
@@ -44,7 +46,12 @@ from scribe.services.reprocess import (
     adapt_manual_edit,
     manual_edit_hunks,
 )
-from scribe.services.settings import EffectiveSettings, LlmCredentials, LlmSettings
+from scribe.services.settings import (
+    EffectiveSettings,
+    LlmCredentials,
+    LlmSettings,
+    SemanticSettings,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -68,6 +75,7 @@ class EditorProtocol(Protocol):
         settings: LlmSettings,
         *,
         title: str | None = None,
+        reference_context: Sequence[Mapping[str, Any]] | None = None,
     ) -> EditorOutcome: ...
 
 
@@ -105,6 +113,7 @@ class ManualPropagationProtocol(Protocol):
 
 
 EditorFactory = Callable[[AsyncSession], EditorProtocol]
+RetrieverFn = Callable[..., Awaitable[list[dict[str, Any]]]]
 LeaseCheck = Callable[[int], bool]
 SleepFn = Callable[[float], Awaitable[Any]]
 
@@ -123,6 +132,8 @@ class _WorkerContext:
     title: str | None
     kind: str
     max_doc_chars: int
+    semantic: SemanticSettings
+    reference_context: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -279,6 +290,7 @@ class WorkerManager:
         proofreader: ProofreaderProtocol | None = None,
         manual_transfer: ManualTransferProtocol | None = None,
         manual_propagation: ManualPropagationProtocol | None = None,
+        retriever: RetrieverFn | None = None,
         lease_active: LeaseCheck | None = None,
         sleep: SleepFn | None = None,
         lease_poll_interval: float = 0.1,
@@ -292,6 +304,7 @@ class WorkerManager:
         self._proofreader = proofreader
         self._manual_transfer = manual_transfer
         self._manual_propagation = manual_propagation
+        self._retriever = retriever
         self._lease_active = (
             lease_active
             if lease_active is not None
@@ -571,18 +584,29 @@ class WorkerManager:
         settings: LlmSettings,
         *,
         title: str | None,
+        reference_context: Sequence[Mapping[str, Any]] | None = None,
     ) -> EditorOutcome:
-        if self._editor is not None:
-            return await self._editor.run(
+        async def _call(editor: EditorProtocol) -> EditorOutcome:
+            if reference_context:
+                return await editor.run(
+                    blocks,
+                    replica,
+                    recent,
+                    settings,
+                    title=title,
+                    reference_context=reference_context,
+                )
+            return await editor.run(
                 blocks, replica, recent, settings, title=title
             )
+
+        if self._editor is not None:
+            return await _call(self._editor)
         if self._editor_factory is not None:
             sessions = self._sessions()
             async with sessions() as session:
                 editor = self._editor_factory(session)
-                return await editor.run(
-                    blocks, replica, recent, settings, title=title
-                )
+                return await _call(editor)
         sessions = self._sessions()
         snapshot_base_url = settings.base_url
 
@@ -593,7 +617,7 @@ class WorkerManager:
                 )
 
         editor = Editor(credentials_resolver=_resolve_credentials)
-        return await editor.run(blocks, replica, recent, settings, title=title)
+        return await _call(editor)
 
     async def _run_proofreader(
         self,
@@ -683,7 +707,58 @@ class WorkerManager:
             context.recent,
             context.settings,
             title=context.title,
+            reference_context=context.reference_context,
         )
+
+    @staticmethod
+    def _retrieval_configured(semantic: SemanticSettings) -> bool:
+        return (
+            semantic.enabled
+            and semantic.retrieval_enabled
+            and any(item.enabled for item in semantic.search_collections)
+        )
+
+    async def _retrieve(
+        self, doc_id: int, context: _WorkerContext
+    ) -> list[dict[str, Any]]:
+        if not self._retrieval_configured(context.semantic):
+            return []
+        try:
+            if self._retriever is not None:
+                result = await asyncio.wait_for(
+                    self._retriever(
+                        context.semantic,
+                        title=context.title,
+                        replica=context.replica,
+                        recent=context.recent,
+                        blocks=context.blocks,
+                        document_id=doc_id,
+                    ),
+                    timeout=float(context.semantic.embedding_timeout_s),
+                )
+            else:
+                result = await retrieve_reference_context(
+                    context.semantic,
+                    title=context.title,
+                    replica=context.replica,
+                    recent=context.recent,
+                    blocks=context.blocks,
+                    document_id=doc_id,
+                )
+            return list(result)
+        except TimeoutError:
+            logger.warning(
+                "worker_retrieval_failed doc_id=%s code=timeout", doc_id
+            )
+            return []
+        except Exception as exc:
+            code = exc.code if isinstance(exc, SemanticError) else "retrieval_error"
+            logger.warning(
+                "worker_retrieval_failed doc_id=%s code=%s",
+                doc_id,
+                code,
+            )
+            return []
 
     async def _wait_for_lease(self, doc_id: int) -> None:
         while self._lease_active(doc_id):
@@ -733,6 +808,7 @@ class WorkerManager:
                 title=doc.title,
                 kind=utterance.kind,
                 max_doc_chars=effective.proofread.max_doc_chars,
+                semantic=effective.semantic,
             )
         return context
 
@@ -962,6 +1038,9 @@ class WorkerManager:
         context = await self._load_context(doc_id, utterance_id)
         if context is None:
             return
+
+        if context.kind == "speech" and self._retrieval_configured(context.semantic):
+            context.reference_context = await self._retrieve(doc_id, context)
 
         try:
             outcome = await self._run_llm(context.blocks, context)
@@ -2376,6 +2455,7 @@ __all__ = [
     "ManualPropagationProtocol",
     "ManualTransferProtocol",
     "ProofreaderProtocol",
+    "RetrieverFn",
     "UtteranceStateError",
     "WorkerManager",
     "claim_next_utterance",

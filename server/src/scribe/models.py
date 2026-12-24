@@ -193,3 +193,63 @@ class AppSetting(Base):
 
     key: Mapped[str] = mapped_column(String(128), primary_key=True)
     value: Mapped[Any] = mapped_column(JSONBType, nullable=False)
+
+
+class SemanticIndexState(Base):
+    __tablename__ = "semantic_index_state"
+    __table_args__ = (
+        CheckConstraint(
+            "dirty_seq >= 0 AND indexed_seq >= 0 AND cleanup_seq >= 0",
+            name="ck_semantic_index_state_seq_nonnegative",
+        ),
+        CheckConstraint(
+            "indexed_seq <= dirty_seq AND cleanup_seq <= dirty_seq",
+            name="ck_semantic_index_state_seq_order",
+        ),
+        CheckConstraint(
+            "attempts >= 0",
+            name="ck_semantic_index_state_attempts_nonnegative",
+        ),
+    )
+
+    document_id: Mapped[int] = mapped_column(
+        ID_TYPE, primary_key=True, autoincrement=False
+    )
+    dirty_seq: Mapped[int] = mapped_column(
+        ID_TYPE, nullable=False, default=0, server_default=text("0")
+    )
+    indexed_seq: Mapped[int] = mapped_column(
+        ID_TYPE, nullable=False, default=0, server_default=text("0")
+    )
+    cleanup_seq: Mapped[int] = mapped_column(
+        ID_TYPE, nullable=False, default=0, server_default=text("0")
+    )
+    first_dirty_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_dirty_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    attempts: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    next_attempt_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    last_error_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_success_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    claim_token: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    claim_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow
+    )

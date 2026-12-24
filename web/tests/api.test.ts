@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import {
   ApiError,
+  checkSemantic,
   createTextUtterance,
   deleteUtterance,
   describeApiError,
@@ -151,6 +152,67 @@ describe('createTextUtterance', () => {
     expect(init.method).toBe('POST')
     expect(init.body).toBe(JSON.stringify({ text: 'текстовая реплика' }))
     expect(init.signal).toBe(controller.signal)
+    const headers = new Headers(init.headers)
+    expect(headers.get('X-Scribe')).toBe('1')
+    expect(headers.get('Content-Type')).toBe('application/json')
+  })
+})
+
+describe('checkSemantic', () => {
+  it('posts without a query using X-Scribe headers and signal', async () => {
+    const result = {
+      embedding: { ok: true, dimension: 4, error_code: null },
+      qdrant: { ok: true, version: '1.16.0', error_code: null },
+      collections: [],
+    }
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify(result), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    const controller = new AbortController()
+
+    const data = await checkSemantic(undefined, controller.signal)
+
+    expect(data).toEqual(result)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit]
+    expect(url).toBe(withBasePath('/api/semantic/check'))
+    expect(init.method).toBe('POST')
+    expect(init.body).toBeUndefined()
+    expect(init.signal).toBe(controller.signal)
+    expect(init.credentials).toBe('same-origin')
+    const headers = new Headers(init.headers)
+    expect(headers.get('X-Scribe')).toBe('1')
+    expect(headers.get('Content-Type')).toBe('application/json')
+  })
+
+  it('sends the optional query in a JSON body', async () => {
+    const result = {
+      embedding: { ok: true, dimension: 4, error_code: null },
+      qdrant: { ok: true, version: '1.16.0', error_code: null },
+      collections: [],
+      search: [],
+    }
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify(result), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+
+    const data = await checkSemantic('найти документ')
+
+    expect(data).toEqual(result)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit]
+    expect(url).toBe(withBasePath('/api/semantic/check'))
+    expect(init.method).toBe('POST')
+    expect(init.body).toBe(JSON.stringify({ query: 'найти документ' }))
+    expect(init.signal).toBeUndefined()
     const headers = new Headers(init.headers)
     expect(headers.get('X-Scribe')).toBe('1')
     expect(headers.get('Content-Type')).toBe('application/json')
