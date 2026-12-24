@@ -30,17 +30,7 @@ MAX_CONTRACT_ATTEMPTS = 2
 CredentialResolver = Callable[[], Awaitable[LlmCredentials]]
 SleepFn = Callable[[float], Awaitable[object]]
 
-PROTOCOL_SUFFIX = """\
-RESPONSE CONTRACT (fixed, non-editable):
-- Reply with exactly one JSON object and nothing else. No markdown fences,
-  no explanatory text before or after the JSON.
-- Key order: "understanding" first, then "operations".
-- "understanding" is a string of 1-3 sentences describing what you understood
-  from the replica.
-- "operations" is an array of at most 50 edit operations applied in order.
-  Output JSON only.
-- Use only server block ids from document.blocks. Never invent ids and never
-  reference an id created by an earlier operation in the same response.
+OPERATION_SCHEMAS_TEXT = """\
 - Exact operation schemas (no extra fields):
   {"op":"noop"}
   {"op":"append","md":"<markdown>","section_id":"<heading block id>"}
@@ -53,6 +43,23 @@ RESPONSE CONTRACT (fixed, non-editable):
   {"op":"move","id":"<block id>","before_id":"<block id>",
    "section_id":"<heading block id>"}
     (at most one target; omit or null for end of document)
+"""
+
+PROTOCOL_SUFFIX = (
+    """\
+RESPONSE CONTRACT (fixed, non-editable):
+- Reply with exactly one JSON object and nothing else. No markdown fences,
+  no explanatory text before or after the JSON.
+- Key order: "understanding" first, then "operations".
+- "understanding" is a string of 1-3 sentences describing what you understood
+  from the replica.
+- "operations" is an array of at most 50 edit operations applied in order.
+  Output JSON only.
+- Use only server block ids from document.blocks. Never invent ids and never
+  reference an id created by an earlier operation in the same response.
+"""
+    + OPERATION_SCHEMAS_TEXT
+    + """\
 - The replica is raw speech-recognition output. In text you write from this
   replica, correct obvious recognition errors, terms, punctuation and casing
   when they are unambiguous from the document context. Never invent content;
@@ -63,6 +70,7 @@ RESPONSE CONTRACT (fixed, non-editable):
 - Never wrap the JSON in markdown code fences and never add explanatory text
   outside the JSON object.
 """
+)
 
 
 class EditorReply(BaseModel):
@@ -348,6 +356,29 @@ class Editor:
         title: str | None = None,
     ) -> EditorOutcome:
         normalized_blocks = [_coerce_block(block) for block in blocks]
+        payload = build_user_payload(
+            normalized_blocks,
+            replica,
+            recent,
+            title=title,
+            context_replicas=settings.context_replicas,
+        )
+        return await self.run_contract(
+            normalized_blocks,
+            settings,
+            system_prompt=build_system_prompt(settings.system_prompt),
+            payload=payload,
+        )
+
+    async def run_contract(
+        self,
+        blocks: Sequence[Block | Mapping[str, Any]],
+        settings: LlmSettings,
+        *,
+        system_prompt: str,
+        payload: dict[str, Any],
+    ) -> EditorOutcome:
+        normalized_blocks = [_coerce_block(block) for block in blocks]
         total_chars = sum(len(block.md) for block in normalized_blocks)
         if total_chars > MAX_INPUT_DOC_CHARS:
             return EditorOutcome(
@@ -384,15 +415,8 @@ class Editor:
             sleep=self._sleep,
             structured_output=EDITOR_STRUCTURED_OUTPUT,
         )
-        payload = build_user_payload(
-            normalized_blocks,
-            replica,
-            recent,
-            title=title,
-            context_replicas=settings.context_replicas,
-        )
         base_messages: list[dict[str, Any]] = [
-            {"role": "system", "content": build_system_prompt(settings.system_prompt)},
+            {"role": "system", "content": system_prompt},
             {
                 "role": "user",
                 "content": json.dumps(payload, ensure_ascii=False, separators=(",", ":")),

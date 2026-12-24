@@ -1,4 +1,5 @@
 import { PROOFREAD_ERROR_MESSAGES } from './lib/proofread'
+import { REPROCESS_ERROR_MESSAGES } from './lib/reprocess'
 import type {
   ContentUpdateRequest,
   DocumentCreateRequest,
@@ -68,6 +69,7 @@ const ERROR_MESSAGES: Record<string, string> = {
   llm_key_missing: 'Ключ LLM не задан для текущего base_url.',
   llm_key_unreadable: 'Сохранённый ключ LLM не удаётся расшифровать. Введите ключ заново.',
   ...PROOFREAD_ERROR_MESSAGES,
+  ...REPROCESS_ERROR_MESSAGES,
 }
 
 export function describeApiError(err: unknown): string {
@@ -309,6 +311,19 @@ export async function proofreadDocument(
 ): Promise<DocumentDetailOut> {
   return apiFetch<DocumentDetailOut>(
     `/api/documents/${documentId}/proofread`,
+    {
+      method: 'POST',
+      signal,
+    },
+  )
+}
+
+export async function reprocessDocument(
+  documentId: number,
+  signal?: AbortSignal,
+): Promise<DocumentDetailOut> {
+  return apiFetch<DocumentDetailOut>(
+    `/api/documents/${documentId}/reprocess`,
     {
       method: 'POST',
       signal,

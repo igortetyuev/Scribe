@@ -5,17 +5,18 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Protocol, cast
 
-from sqlalchemy import CursorResult, func, select, update
+from sqlalchemy import CursorResult, and_, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from scribe.db import get_sessionmaker, utcnow
-from scribe.doc.blocks import Block
+from scribe.doc.blocks import Block, export_markdown, reconcile
 from scribe.doc.ops import Operation, OpError, apply_ops
 from scribe.llm.editor import Editor, EditorOutcome
+from scribe.llm.manual_transfer import ManualEditTransfer, ManualHunk
 from scribe.llm.proofread import (
     DEFAULT_PROOFREAD_MAX_DOC_CHARS,
     EDITABLE_BLOCK_TYPES,
@@ -34,6 +35,11 @@ from scribe.services.events import (
     version_event,
 )
 from scribe.services.events import hub as default_hub
+from scribe.services.reprocess import (
+    REPROCESS_TEXT,
+    adapt_manual_edit,
+    manual_edit_hunks,
+)
 from scribe.services.settings import EffectiveSettings, LlmCredentials, LlmSettings
 
 logger = logging.getLogger(__name__)
@@ -70,6 +76,17 @@ class ProofreaderProtocol(Protocol):
         title: str | None = None,
         max_doc_chars: int = DEFAULT_PROOFREAD_MAX_DOC_CHARS,
     ) -> EditorOutcome | ProofreadOutcome: ...
+
+
+class ManualTransferProtocol(Protocol):
+    async def transfer(
+        self,
+        blocks: Sequence[Block | Mapping[str, Any]],
+        hunks: Sequence[ManualHunk],
+        settings: LlmSettings,
+        *,
+        title: str | None = None,
+    ) -> EditorOutcome: ...
 
 
 EditorFactory = Callable[[AsyncSession], EditorProtocol]
@@ -164,9 +181,18 @@ def _merge_outcomes(first: EditorOutcome, second: EditorOutcome) -> EditorOutcom
 
 
 async def _load_edits(session: AsyncSession, utterance_id: int) -> list[Edit]:
+    """Edits of the utterance's CURRENT version only."""
+    version_id = await session.scalar(
+        select(Utterance.version_id).where(Utterance.id == utterance_id)
+    )
+    if version_id is None:
+        return []
     result = await session.execute(
         select(Edit)
-        .where(Edit.utterance_id == utterance_id)
+        .where(
+            Edit.utterance_id == utterance_id,
+            Edit.version_id == version_id,
+        )
         .order_by(Edit.ord.asc(), Edit.id.asc())
     )
     return list(result.scalars().all())
@@ -236,6 +262,7 @@ class WorkerManager:
         editor: EditorProtocol | None = None,
         editor_factory: EditorFactory | None = None,
         proofreader: ProofreaderProtocol | None = None,
+        manual_transfer: ManualTransferProtocol | None = None,
         lease_active: LeaseCheck | None = None,
         sleep: SleepFn | None = None,
         lease_poll_interval: float = 0.1,
@@ -247,6 +274,7 @@ class WorkerManager:
         self._editor = editor
         self._editor_factory = editor_factory
         self._proofreader = proofreader
+        self._manual_transfer = manual_transfer
         self._lease_active = (
             lease_active
             if lease_active is not None
@@ -581,6 +609,29 @@ class WorkerManager:
         )
         return _to_editor_outcome(outcome)
 
+    async def _run_transfer(
+        self,
+        blocks: Sequence[Block],
+        hunks: Sequence[ManualHunk],
+        settings: LlmSettings,
+        title: str | None,
+    ) -> EditorOutcome:
+        if self._manual_transfer is not None:
+            return await self._manual_transfer.transfer(
+                blocks, hunks, settings, title=title
+            )
+        sessions = self._sessions()
+        snapshot_base_url = settings.base_url
+
+        async def _resolve_credentials() -> LlmCredentials:
+            async with sessions() as session:
+                return await settings_service.resolve_llm_credentials(
+                    session, expected_base_url=snapshot_base_url
+                )
+
+        transfer = ManualEditTransfer(credentials_resolver=_resolve_credentials)
+        return await transfer.transfer(blocks, hunks, settings, title=title)
+
     async def _run_llm(
         self, blocks: Sequence[Block], context: _WorkerContext
     ) -> EditorOutcome:
@@ -845,6 +896,26 @@ class WorkerManager:
             await self._reconcile_applied(doc_id, utterance_id, existing)
             return
 
+        sessions = self._sessions()
+        async with sessions() as session:
+            kind = await session.scalar(
+                select(Utterance.kind).where(
+                    Utterance.id == utterance_id,
+                    Utterance.document_id == doc_id,
+                )
+            )
+        if kind == "reprocess":
+            await self._process_reprocess(doc_id, utterance_id)
+            return
+        if kind == "manual":
+            await self._process_replayed_manual(doc_id, utterance_id)
+            return
+        if kind == "restore":
+            await self._process_replayed_restore(doc_id, utterance_id)
+            return
+        if kind is None:
+            return
+
         context = await self._load_context(doc_id, utterance_id)
         if context is None:
             return
@@ -1057,7 +1128,661 @@ class WorkerManager:
                 return
 
 
+    async def _load_replayed_context(
+        self, doc_id: int, utterance_id: int
+    ) -> _ReplayedContext | None:
+        sessions = self._sessions()
+        async with sessions() as session:
+            utterance = await session.get(Utterance, utterance_id)
+            if utterance is None or utterance.document_id != doc_id:
+                return None
+            doc = await session.get(Document, doc_id)
+            if doc is None:
+                return None
+            old = await session.scalar(
+                select(Version)
+                .where(
+                    Version.document_id == doc_id,
+                    Version.origin_utterance_id == utterance_id,
+                )
+                .order_by(Version.seq.desc())
+                .limit(1)
+            )
+            parent = (
+                await session.get(Version, old.parent_id)
+                if old is not None and old.parent_id is not None
+                else None
+            )
+            effective = await settings_service.get_effective_settings(session)
+            return _ReplayedContext(
+                old_seq=int(old.seq) if old is not None else None,
+                before=(
+                    documents_service.parse_blocks(parent.content)
+                    if parent is not None
+                    else None
+                ),
+                after=(
+                    documents_service.parse_blocks(old.content)
+                    if old is not None
+                    else None
+                ),
+                settings=effective.llm,
+                title=doc.title,
+            )
+
+    async def _load_reprocess_rows(
+        self, session: AsyncSession, doc_id: int, before_seq: int
+    ) -> list[Utterance]:
+        rows = list(
+            (
+                await session.execute(
+                    select(Utterance)
+                    .where(
+                        Utterance.document_id == doc_id,
+                        Utterance.seq < before_seq,
+                    )
+                    .order_by(Utterance.seq.asc())
+                )
+            )
+            .scalars()
+            .all()
+        )
+        return [
+            row
+            for row in rows
+            if (
+                row.kind == "speech"
+                and row.text != ""
+                and row.status in ("applied", "noop", "failed")
+            )
+            or (row.kind in ("manual", "restore") and row.status == "applied")
+        ]
+
+    async def _process_reprocess(self, doc_id: int, utterance_id: int) -> None:
+        """Reset to the initial state and re-queue replayable rows atomically."""
+        version_notification: Event | None = None
+        requeued_ids: list[int] = []
+        for _round in range(5):
+            await self._wait_for_lease(doc_id)
+            sessions = self._sessions()
+            try:
+                async with sessions() as session:
+                    utterance = await session.get(Utterance, utterance_id)
+                    if utterance is None or utterance.document_id != doc_id:
+                        return
+                    doc = await session.get(Document, doc_id)
+                    if doc is None or doc.head_version_id is None:
+                        return
+                    head = await session.get(Version, doc.head_version_id)
+                    if head is None or head.document_id != doc_id:
+                        return
+                    head_blocks = documents_service.parse_blocks(head.content)
+                    replayable = await self._load_reprocess_rows(
+                        session, doc_id, utterance.seq
+                    )
+                    ids = [int(row.id) for row in replayable]
+                    if ids:
+                        await session.execute(
+                            update(Version)
+                            .where(Version.utterance_id.in_(ids))
+                            .values(
+                                origin_utterance_id=Version.utterance_id,
+                                utterance_id=None,
+                            )
+                            .execution_options(synchronize_session=False)
+                        )
+                        await session.execute(
+                            update(Utterance)
+                            .where(Utterance.id.in_(ids))
+                            .values(
+                                status="pending",
+                                error_code=None,
+                                error_detail=None,
+                                understanding=None,
+                                reasoning=None,
+                                llm_attempts=None,
+                                version_id=None,
+                                ended_at=None,
+                            )
+                            .execution_options(synchronize_session=False)
+                        )
+                    initial = await session.scalar(
+                        select(Version).where(
+                            Version.document_id == doc_id,
+                            Version.seq == 0,
+                        )
+                    )
+                    initial_blocks = (
+                        documents_service.parse_blocks(initial.content)
+                        if initial is not None
+                        else []
+                    )
+                    try:
+                        initial_blocks, ops = reconcile(
+                            head_blocks, export_markdown(initial_blocks)
+                        )
+                    except ValueError:
+                        await session.rollback()
+                        await self._mark_failed(
+                            doc_id,
+                            utterance_id,
+                            "doc_too_large",
+                            "doc_too_large",
+                            None,
+                            int(head.id),
+                        )
+                        return
+                    speech_count = sum(
+                        1 for row in replayable if row.kind == "speech"
+                    )
+                    manual_count = sum(
+                        1 for row in replayable if row.kind == "manual"
+                    )
+                    restore_count = sum(
+                        1 for row in replayable if row.kind == "restore"
+                    )
+                    utterance.understanding = _reprocess_reset_summary(
+                        speech_count, manual_count, restore_count
+                    )
+                    version = await documents_service.commit_version(
+                        session,
+                        doc_id,
+                        int(head.id),
+                        documents_service.serialize_blocks(initial_blocks),
+                        utterance_id,
+                        ops,
+                    )
+                    version_notification = version_event(version)
+                    requeued_ids = ids
+            except documents_service.HeadMovedError:
+                existing = await self._find_version_for_utterance(
+                    doc_id, utterance_id
+                )
+                if existing is not None:
+                    await self._reconcile_applied(
+                        doc_id, utterance_id, existing
+                    )
+                    return
+                continue
+            except IntegrityError:
+                existing = await self._find_version_for_utterance(
+                    doc_id, utterance_id
+                )
+                if existing is not None:
+                    await self._reconcile_applied(
+                        doc_id, utterance_id, existing
+                    )
+                    return
+                await self._mark_failed(
+                    doc_id,
+                    utterance_id,
+                    "commit_integrity",
+                    "integrity_error",
+                    None,
+                    None,
+                )
+                return
+            except (
+                documents_service.DocumentNotFoundError,
+                documents_service.UtteranceNotFoundError,
+            ):
+                return
+            except Exception as exc:
+                existing = await self._find_version_for_utterance(
+                    doc_id, utterance_id
+                )
+                if existing is not None:
+                    await self._reconcile_applied(
+                        doc_id, utterance_id, existing
+                    )
+                    return
+                logger.warning(
+                    "worker_commit_error doc_id=%s utterance_id=%s code=%s",
+                    doc_id,
+                    utterance_id,
+                    type(exc).__name__,
+                )
+                return
+            else:
+                break
+        else:
+            await self._mark_failed(
+                doc_id,
+                utterance_id,
+                "conflict",
+                "head_moved_again",
+                None,
+                None,
+            )
+            return
+        if version_notification is not None:
+            self.hub.publish(doc_id, version_notification)
+        sessions = self._sessions()
+        async with sessions() as session:
+            reprocess_event = await _load_utterance_event(
+                session, utterance_id
+            )
+            requeued_events: list[Event] = []
+            for row_id in requeued_ids:
+                event = await _load_utterance_event(session, row_id)
+                if event is not None:
+                    requeued_events.append(event)
+            await session.rollback()
+        if reprocess_event is not None:
+            self.hub.publish(doc_id, reprocess_event)
+        for event in requeued_events:
+            self.hub.publish(doc_id, event)
+        logger.info(
+            "reprocess_done doc_id=%s utterance_id=%s requeued=%s",
+            doc_id,
+            utterance_id,
+            len(requeued_ids),
+        )
+
+    async def _process_replayed_manual(
+        self, doc_id: int, utterance_id: int
+    ) -> None:
+        context = await self._load_replayed_context(doc_id, utterance_id)
+        if context is None:
+            return
+        if context.before is None or context.after is None:
+            await self._mark_noop(
+                doc_id,
+                utterance_id,
+                None,
+                EditorOutcome(understanding="Нет данных исходной правки"),
+            )
+            return
+        before = context.before
+        after = context.after
+        settings = context.settings
+        title = context.title
+
+        async def produce(
+            head_id: int, head_blocks: list[Block]
+        ) -> _ReplayedDecision:
+            return await self._replayed_manual_decision(
+                before, after, settings, title, head_blocks
+            )
+
+        await self._process_replayed(doc_id, utterance_id, produce)
+
+    async def _process_replayed_restore(
+        self, doc_id: int, utterance_id: int
+    ) -> None:
+        context = await self._load_replayed_context(doc_id, utterance_id)
+        if context is None:
+            return
+        if context.old_seq is None or context.after is None:
+            await self._mark_noop(
+                doc_id,
+                utterance_id,
+                None,
+                EditorOutcome(understanding="Нет данных исходной правки"),
+            )
+            return
+        old_seq = context.old_seq
+        after = context.after
+        before = context.before
+        settings = context.settings
+        title = context.title
+
+        async def produce(
+            head_id: int, head_blocks: list[Block]
+        ) -> _ReplayedDecision:
+            target_md = export_markdown(after)
+            sessions = self._sessions()
+            async with sessions() as session:
+                candidates = list(
+                    (
+                        await session.execute(
+                            select(Version)
+                            .where(
+                                Version.document_id == doc_id,
+                                Version.seq < old_seq,
+                            )
+                            .order_by(Version.seq.desc())
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                match: Version | None = None
+                for candidate in candidates:
+                    if (
+                        export_markdown(
+                            documents_service.parse_blocks(candidate.content)
+                        )
+                        == target_md
+                    ):
+                        match = candidate
+                        break
+                if match is not None and match.seq == 0:
+                    initial = await session.scalar(
+                        select(Version).where(
+                            Version.document_id == doc_id,
+                            Version.seq == 0,
+                        )
+                    )
+                    if initial is not None:
+                        return await self._replayed_commit_decision(
+                            head_blocks,
+                            documents_service.parse_blocks(initial.content),
+                            EditorOutcome(
+                                understanding=(
+                                    "Восстановлено исходное состояние"
+                                )
+                            ),
+                        )
+                elif match is not None:
+                    source_id = (
+                        match.utterance_id or match.origin_utterance_id
+                    )
+                    if source_id is not None:
+                        source = await session.get(Utterance, int(source_id))
+                        if (
+                            source is not None
+                            and source.kind in ("speech", "manual", "restore")
+                            and source.status == "applied"
+                            and source.version_id is not None
+                        ):
+                            source_version = await session.get(
+                                Version, source.version_id
+                            )
+                            if source_version is not None:
+                                return await self._replayed_commit_decision(
+                                    head_blocks,
+                                    documents_service.parse_blocks(
+                                        source_version.content
+                                    ),
+                                    EditorOutcome(
+                                        understanding=(
+                                            "Восстановлено состояние после "
+                                            f"реплики #{source.seq}"
+                                        )
+                                    ),
+                                )
+            if before is None:
+                return _ReplayedDecision(
+                    kind="noop",
+                    outcome=EditorOutcome(
+                        understanding="Нет данных исходной правки"
+                    ),
+                )
+            return await self._replayed_manual_decision(
+                before,
+                after,
+                settings,
+                title,
+                head_blocks,
+            )
+
+        await self._process_replayed(doc_id, utterance_id, produce)
+
+    async def _replayed_commit_decision(
+        self,
+        head_blocks: list[Block],
+        target_blocks: list[Block],
+        outcome: EditorOutcome,
+    ) -> _ReplayedDecision:
+        try:
+            final_blocks, ops = reconcile(
+                head_blocks, export_markdown(target_blocks)
+            )
+        except ValueError:
+            return _ReplayedDecision(
+                kind="fail",
+                code="manual_transfer_failed",
+                detail="reconcile_failed",
+                outcome=outcome,
+            )
+        return _ReplayedDecision(
+            kind="commit",
+            blocks=final_blocks,
+            ops=list(ops),
+            outcome=outcome,
+        )
+
+    async def _replayed_manual_decision(
+        self,
+        before: list[Block],
+        after: list[Block],
+        settings: LlmSettings,
+        title: str | None,
+        head_blocks: list[Block],
+    ) -> _ReplayedDecision:
+        if export_markdown(before) == export_markdown(after):
+            return _ReplayedDecision(
+                kind="noop",
+                outcome=EditorOutcome(understanding="Правка уже учтена"),
+            )
+        try:
+            adapted, method = adapt_manual_edit(head_blocks, before, after)
+        except ValueError:
+            return _ReplayedDecision(
+                kind="fail",
+                code="manual_transfer_failed",
+                detail="adapt_failed",
+            )
+        if adapted is not None:
+            understanding = (
+                "Правка перенесена без изменений"
+                if method == "exact"
+                else "Правка перенесена по совпадению текста"
+            )
+            return await self._replayed_commit_decision(
+                head_blocks,
+                adapted,
+                EditorOutcome(understanding=understanding),
+            )
+        hunks = manual_edit_hunks(before, after)
+        try:
+            outcome = await self._run_transfer(
+                head_blocks, hunks, settings, title
+            )
+        except Exception as exc:
+            logger.warning(
+                "worker_transfer_error code=%s", type(exc).__name__
+            )
+            return _ReplayedDecision(
+                kind="fail",
+                code="editor_error",
+                detail=type(exc).__name__,
+            )
+        if outcome.error is not None:
+            return _ReplayedDecision(
+                kind="fail",
+                code=outcome.error.code,
+                detail=outcome.error.detail,
+                outcome=outcome,
+            )
+        if not outcome.ops:
+            return _ReplayedDecision(
+                kind="fail",
+                code="manual_transfer_failed",
+                detail="empty_operations",
+                outcome=outcome,
+            )
+        if _is_noop(outcome.ops):
+            return _ReplayedDecision(
+                kind="noop",
+                outcome=EditorOutcome(
+                    understanding="Правка уже учтена",
+                    reasoning=outcome.reasoning,
+                    attempts=list(outcome.attempts),
+                ),
+            )
+        try:
+            new_blocks = apply_ops(head_blocks, outcome.ops)
+        except OpError as exc:
+            return _ReplayedDecision(
+                kind="fail",
+                code="manual_transfer_failed",
+                detail=f"operation {exc.index} {exc.code}",
+                outcome=outcome,
+            )
+        understanding = "Правка перенесена через LLM"
+        if outcome.understanding:
+            understanding = f"{understanding}: {outcome.understanding}"
+        return _ReplayedDecision(
+            kind="commit",
+            blocks=new_blocks,
+            ops=list(outcome.ops),
+            outcome=EditorOutcome(
+                understanding=understanding[:1000],
+                reasoning=outcome.reasoning,
+                attempts=list(outcome.attempts),
+            ),
+        )
+
+    async def _process_replayed(
+        self,
+        doc_id: int,
+        utterance_id: int,
+        produce: Callable[
+            [int, list[Block]], Awaitable[_ReplayedDecision]
+        ],
+    ) -> None:
+        for _round in range(3):
+            await self._wait_for_lease(doc_id)
+            head_state = await self._load_head(doc_id)
+            if head_state is None:
+                return
+            head_id, head_blocks = head_state
+            decision = await produce(head_id, head_blocks)
+            if decision.kind == "noop":
+                await self._mark_noop(
+                    doc_id, utterance_id, head_id, decision.outcome
+                )
+                return
+            if decision.kind == "fail":
+                await self._mark_failed(
+                    doc_id,
+                    utterance_id,
+                    decision.code or "conflict",
+                    decision.detail,
+                    decision.outcome,
+                    head_id,
+                )
+                return
+            await self._wait_for_lease(doc_id)
+            try:
+                version_notification, utterance_notification = (
+                    await self._commit_applied(
+                        doc_id,
+                        utterance_id,
+                        head_id,
+                        decision.blocks,
+                        decision.ops,
+                        decision.outcome,
+                    )
+                )
+            except documents_service.HeadMovedError:
+                existing = await self._find_version_for_utterance(
+                    doc_id, utterance_id
+                )
+                if existing is not None:
+                    await self._reconcile_applied(
+                        doc_id, utterance_id, existing
+                    )
+                    return
+                continue
+            except IntegrityError:
+                existing = await self._find_version_for_utterance(
+                    doc_id, utterance_id
+                )
+                if existing is not None:
+                    await self._reconcile_applied(
+                        doc_id, utterance_id, existing
+                    )
+                    return
+                await self._mark_failed(
+                    doc_id,
+                    utterance_id,
+                    "commit_integrity",
+                    "integrity_error",
+                    decision.outcome,
+                    head_id,
+                )
+                return
+            except (
+                documents_service.DocumentNotFoundError,
+                documents_service.UtteranceNotFoundError,
+            ):
+                return
+            except Exception as exc:
+                existing = await self._find_version_for_utterance(
+                    doc_id, utterance_id
+                )
+                if existing is not None:
+                    await self._reconcile_applied(
+                        doc_id, utterance_id, existing
+                    )
+                    return
+                logger.warning(
+                    "worker_commit_error doc_id=%s utterance_id=%s code=%s",
+                    doc_id,
+                    utterance_id,
+                    type(exc).__name__,
+                )
+                return
+            else:
+                self.hub.publish(doc_id, version_notification)
+                self.hub.publish(doc_id, utterance_notification)
+                logger.info(
+                    "utterance_applied doc_id=%s utterance_id=%s "
+                    "version_id=%s ops=%s",
+                    doc_id,
+                    utterance_id,
+                    version_notification.get("id"),
+                    len(decision.ops),
+                )
+                return
+        await self._mark_failed(
+            doc_id,
+            utterance_id,
+            "conflict",
+            "head_moved_again",
+            None,
+            None,
+        )
+
+
 worker_manager = WorkerManager()
+
+
+@dataclass(slots=True)
+class _ReplayedContext:
+    old_seq: int | None
+    before: list[Block] | None
+    after: list[Block] | None
+    settings: LlmSettings
+    title: str | None
+
+
+@dataclass(slots=True)
+class _ReplayedDecision:
+    kind: str  # "commit" | "noop" | "fail"
+    blocks: list[Block] = field(default_factory=list)
+    ops: list[Operation | Mapping[str, Any]] = field(default_factory=list)
+    outcome: EditorOutcome = field(default_factory=EditorOutcome)
+    code: str | None = None
+    detail: str | None = None
+
+
+def _reprocess_reset_summary(
+    speech_count: int, manual_count: int, restore_count: int
+) -> str:
+    parts = [f"реплик {speech_count}"]
+    if manual_count:
+        parts.append(f"ручных правок {manual_count}")
+    if restore_count:
+        parts.append(f"восстановлений {restore_count}")
+    return (
+        "Документ возвращён к исходному состоянию. "
+        f"В очередь поставлено: {', '.join(parts)}."  # noqa: RUF001
+    )
+
 
 
 async def retry_failed_utterance(
@@ -1293,6 +2018,83 @@ async def enqueue_auto_proofread(
     return "enqueued"
 
 
+async def enqueue_reprocess(
+    session: AsyncSession,
+    doc_id: int,
+    *,
+    manager: WorkerManager | None = None,
+    hub: Hub | None = None,
+    wake: bool = True,
+) -> Utterance:
+    """Create one pending reprocess utterance, broadcast, and optionally wake."""
+    doc_exists = await session.scalar(
+        select(Document.id).where(Document.id == doc_id)
+    )
+    if doc_exists is None:
+        raise documents_service.DocumentNotFoundError(doc_id)
+    busy = await session.scalar(
+        select(Utterance.id)
+        .where(
+            Utterance.document_id == doc_id,
+            Utterance.status.in_(("collecting", "pending", "processing")),
+        )
+        .limit(1)
+    )
+    if busy is not None:
+        await session.rollback()
+        raise UtteranceStateError("document_busy")
+    replayable = await session.scalar(
+        select(Utterance.id)
+        .where(
+            Utterance.document_id == doc_id,
+            or_(
+                and_(
+                    Utterance.kind == "speech",
+                    Utterance.text != "",
+                    Utterance.status.in_(("applied", "noop", "failed")),
+                ),
+                and_(
+                    Utterance.kind.in_(("manual", "restore")),
+                    Utterance.status == "applied",
+                ),
+            ),
+        )
+        .limit(1)
+    )
+    if replayable is None:
+        await session.rollback()
+        raise documents_service.DocumentValidationError(
+            "nothing_to_reprocess"
+        )
+    seq = await documents_service.allocate_utterance_seq(session, doc_id)
+    utterance = Utterance(
+        document_id=doc_id,
+        seq=seq,
+        kind="reprocess",
+        status="pending",
+        text=REPROCESS_TEXT,
+        started_at=utcnow(),
+    )
+    session.add(utterance)
+    try:
+        await session.commit()
+    except Exception:
+        await session.rollback()
+        raise
+    event = utterance_event(utterance, [])
+    active_manager = manager if manager is not None else worker_manager
+    active_hub = hub if hub is not None else active_manager.hub
+    active_hub.publish(doc_id, event)
+    logger.info(
+        "reprocess_enqueued doc_id=%s utterance_id=%s",
+        doc_id,
+        utterance.id,
+    )
+    if wake:
+        active_manager.wake(doc_id)
+    return utterance
+
+
 def wake_document(doc_id: int, *, manager: WorkerManager | None = None) -> None:
     active_manager = manager if manager is not None else worker_manager
     active_manager.wake(doc_id)
@@ -1301,12 +2103,14 @@ def wake_document(doc_id: int, *, manager: WorkerManager | None = None) -> None:
 __all__ = [
     "MAX_ERROR_DETAIL_CHARS",
     "EditorProtocol",
+    "ManualTransferProtocol",
     "ProofreaderProtocol",
     "UtteranceStateError",
     "WorkerManager",
     "claim_next_utterance",
     "enqueue_auto_proofread",
     "enqueue_proofread",
+    "enqueue_reprocess",
     "retry_failed_utterance",
     "try_claim_utterance",
     "wake_document",

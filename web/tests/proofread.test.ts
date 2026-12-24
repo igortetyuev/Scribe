@@ -153,35 +153,30 @@ describe('describeProofreadError', () => {
 })
 
 describe('ProofreadAction', () => {
-  it('renders the approved button text and inline error', () => {
+  it('renders the approved button text', () => {
     const markup = renderToStaticMarkup(
       createElement(ProofreadAction, {
         disabled: true,
         pending: true,
-        error: 'Документ слишком большой для вычитки. Увеличьте лимит в настройках.',
         onProofread: () => undefined,
       }),
     )
     const button = proofreadButtonMarkup(markup)
     expect(button).toContain('disabled=""')
     expect(button).toContain('aria-busy="true"')
-    expect(markup).toContain('role="alert"')
-    expect(markup).toContain('Увеличьте лимит в настройках.')
   })
 
-  it('renders an enabled button without an error when idle', () => {
+  it('renders an enabled button when idle', () => {
     const markup = renderToStaticMarkup(
       createElement(ProofreadAction, {
         disabled: false,
         pending: false,
-        error: null,
         onProofread: () => undefined,
       }),
     )
     const button = proofreadButtonMarkup(markup)
     expect(button).not.toContain('disabled')
     expect(button).not.toContain('aria-busy')
-    expect(markup).not.toContain('role="alert"')
   })
 })
 

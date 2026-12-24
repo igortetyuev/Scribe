@@ -1027,7 +1027,7 @@ textarea:focus-visible {
   color: var(--success);
 }
 
-.proofread-action {
+.replica-pane__action-errors {
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -1037,11 +1037,8 @@ textarea:focus-visible {
   flex: 0 0 auto;
 }
 
-.proofread-action__button {
-  align-self: flex-start;
-}
-
-.proofread-action__error {
+.proofread-action__error,
+.reprocess-action__error {
   margin: 0;
 }
 

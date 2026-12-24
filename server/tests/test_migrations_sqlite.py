@@ -115,3 +115,69 @@ def test_downgrade_converts_proofread_rows_and_reupgrade_accepts(
 
     _run_alembic(db_url, "upgrade", "head")
     _insert_utterance(db_path, seq=7, kind="proofread", status="pending")
+
+
+def _version_columns(db_path: Path) -> list[str]:
+    conn = _connect(db_path)
+    try:
+        return [row[1] for row in conn.execute("PRAGMA table_info(versions)")]
+    finally:
+        conn.close()
+
+
+def test_0003_upgrade_accepts_reprocess_and_rejects_bogus(
+    db_path: Path, db_url: str
+) -> None:
+    _run_alembic(db_url, "upgrade", "head")
+
+    assert "origin_utterance_id" in _version_columns(db_path)
+    _insert_utterance(db_path, seq=1, kind="reprocess", status="pending")
+
+    with pytest.raises(sqlite3.IntegrityError):
+        _insert_utterance(db_path, seq=2, kind="bogus", status="pending")
+    with pytest.raises(sqlite3.IntegrityError):
+        _insert_utterance(db_path, seq=3, kind="reprocess", status="bogus")
+
+
+def test_0003_downgrade_converts_reprocess_rows_and_reupgrade(
+    db_path: Path, db_url: str
+) -> None:
+    _run_alembic(db_url, "upgrade", "head")
+
+    _insert_utterance(db_path, seq=1, kind="reprocess", status="pending")
+    _insert_utterance(db_path, seq=2, kind="reprocess", status="processing")
+    _insert_utterance(db_path, seq=3, kind="reprocess", status="collecting")
+    _insert_utterance(db_path, seq=4, kind="reprocess", status="applied")
+    _insert_utterance(db_path, seq=5, kind="reprocess", status="failed")
+    _insert_utterance(db_path, seq=6, kind="reprocess", status="noop")
+    _insert_utterance(db_path, seq=7, kind="proofread", status="pending")
+
+    _run_alembic(db_url, "downgrade", "0002")
+
+    assert "origin_utterance_id" not in _version_columns(db_path)
+    conn = _connect(db_path)
+    try:
+        rows = conn.execute(
+            "SELECT seq, kind, status, error_code FROM utterances ORDER BY seq"
+        ).fetchall()
+    finally:
+        conn.close()
+    # No rows deleted; every reprocess row became manual, proofread kept.
+    assert [row[0] for row in rows] == [1, 2, 3, 4, 5, 6, 7]
+    assert [row[1] for row in rows] == ["manual"] * 6 + ["proofread"]
+    # Unfinished rows are failed with stable reprocess_unsupported details.
+    assert [(row[2], row[3]) for row in rows[:3]] == [
+        ("failed", "reprocess_unsupported")
+    ] * 3
+    # Terminal statuses are preserved without corruption.
+    assert [row[2] for row in rows[3:6]] == ["applied", "failed", "noop"]
+    assert all(row[3] is None for row in rows[3:6])
+    # The unfinished proofread row is untouched by the 0003 downgrade.
+    assert rows[6][2] == "pending"
+    assert rows[6][3] is None
+
+    with pytest.raises(sqlite3.IntegrityError):
+        _insert_utterance(db_path, seq=8, kind="reprocess", status="pending")
+
+    _run_alembic(db_url, "upgrade", "head")
+    _insert_utterance(db_path, seq=8, kind="reprocess", status="pending")

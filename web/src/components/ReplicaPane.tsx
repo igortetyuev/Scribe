@@ -4,6 +4,7 @@ import {
   ApiError,
   describeApiError,
   proofreadDocument,
+  reprocessDocument,
   retryUtterance,
 } from '../api'
 import {
@@ -15,6 +16,10 @@ import {
   describeProofreadError,
   isProofreadInFlight,
 } from '../lib/proofread'
+import {
+  describeReprocessError,
+  isDocumentBusy,
+} from '../lib/reprocess'
 import {
   currentDocument,
   selectUtterance,
@@ -37,34 +42,63 @@ export interface ReplicaPaneProps {
 export interface ProofreadActionProps {
   disabled: boolean
   pending: boolean
-  error: string | null
   onProofread: () => void
 }
 
 export function ProofreadAction({
   disabled,
   pending,
-  error,
   onProofread,
 }: ProofreadActionProps) {
   return (
-    <div className="proofread-action">
-      <button
-        type="button"
-        className="btn proofread-action__button"
-        disabled={disabled}
-        aria-busy={pending || undefined}
-        onClick={onProofread}
-      >
-        Вычитать документ
-      </button>
-      {error && (
-        <div className="error-text proofread-action__error" role="alert">
-          {error}
-        </div>
-      )}
-    </div>
+    <button
+      type="button"
+      className="btn proofread-action__button"
+      disabled={disabled}
+      aria-busy={pending || undefined}
+      onClick={onProofread}
+    >
+      Вычитать документ
+    </button>
   )
+}
+
+export interface ReprocessActionProps {
+  disabled: boolean
+  pending: boolean
+  onReprocess: () => void
+}
+
+export function ReprocessAction({
+  disabled,
+  pending,
+  onReprocess,
+}: ReprocessActionProps) {
+  return (
+    <button
+      type="button"
+      className="btn reprocess-action__button"
+      disabled={disabled}
+      aria-busy={pending || undefined}
+      title="Заново обработать все реплики текущим промптом и моделью"
+      onClick={onReprocess}
+    >
+      Повторная обработка
+    </button>
+  )
+}
+
+function describeReprocessRequestError(err: unknown): string {
+  if (err instanceof ApiError) {
+    if (
+      err.code === 'document_busy' ||
+      err.code === 'nothing_to_reprocess'
+    ) {
+      return describeReprocessError(err.code)
+    }
+    return describeApiError(err)
+  }
+  return describeReprocessError(null)
 }
 
 function describeProofreadRequestError(err: unknown): string {
@@ -121,6 +155,10 @@ export function ReplicaPane({
   const proofreadRequestRef = useRef(0)
   const [proofreadPending, setProofreadPending] = useState(false)
   const [proofreadError, setProofreadError] = useState<string | null>(null)
+  const reprocessLockRef = useRef(false)
+  const reprocessRequestRef = useRef(0)
+  const [reprocessPending, setReprocessPending] = useState(false)
+  const [reprocessError, setReprocessError] = useState<string | null>(null)
 
   useEffect(() => {
     mountedRef.current = true
@@ -136,6 +174,10 @@ export function ReplicaPane({
     proofreadLockRef.current = false
     setProofreadPending(false)
     setProofreadError(null)
+    reprocessRequestRef.current += 1
+    reprocessLockRef.current = false
+    setReprocessPending(false)
+    setReprocessError(null)
     nearBottomRef.current = true
     lastItemKeyRef.current = ''
   }, [documentId])
@@ -250,6 +292,51 @@ export function ReplicaPane({
     }
   }
 
+  async function handleReprocess(): Promise<void> {
+    if (
+      documentId === null ||
+      reprocessLockRef.current ||
+      isDocumentBusy(utterances)
+    ) {
+      return
+    }
+    if (
+      !window.confirm(
+        'Повторно обработать все реплики текущим промптом и моделью? Документ будет возвращён к исходному состоянию и заново собран по репликам; прежние версии останутся в истории.',
+      )
+    ) {
+      return
+    }
+    const targetDocumentId = documentId
+    const requestId = reprocessRequestRef.current + 1
+    reprocessRequestRef.current = requestId
+    reprocessLockRef.current = true
+    setReprocessPending(true)
+    setReprocessError(null)
+    try {
+      const updated = await withDocumentMutation(targetDocumentId, () =>
+        reprocessDocument(targetDocumentId),
+      )
+      if (currentDocument.get()?.id === targetDocumentId) {
+        setCurrentDocument(updated)
+      }
+    } catch (err) {
+      if (
+        mountedRef.current &&
+        currentDocument.get()?.id === targetDocumentId
+      ) {
+        setReprocessError(describeReprocessRequestError(err))
+      }
+    } finally {
+      if (reprocessRequestRef.current === requestId) {
+        reprocessLockRef.current = false
+        if (mountedRef.current) {
+          setReprocessPending(false)
+        }
+      }
+    }
+  }
+
   async function handleRetry(utterance: UtteranceOut): Promise<void> {
     if (documentId === null || retryingIds.has(utterance.id)) {
       return
@@ -322,15 +409,47 @@ export function ReplicaPane({
         onPause={() => managerRef.current?.pause()}
         onResume={() => managerRef.current?.resume()}
         onStop={() => managerRef.current?.stop()}
+        extraActions={
+          <>
+            <ProofreadAction
+              disabled={
+                proofreadPending || isProofreadInFlight(utterances)
+              }
+              pending={proofreadPending}
+              onProofread={() => {
+                void handleProofread()
+              }}
+            />
+            <ReprocessAction
+              disabled={reprocessPending || isDocumentBusy(utterances)}
+              pending={reprocessPending}
+              onReprocess={() => {
+                void handleReprocess()
+              }}
+            />
+          </>
+        }
       />
-      <ProofreadAction
-        disabled={proofreadPending || isProofreadInFlight(utterances)}
-        pending={proofreadPending}
-        error={proofreadError}
-        onProofread={() => {
-          void handleProofread()
-        }}
-      />
+      {(proofreadError || reprocessError) && (
+        <div className="replica-pane__action-errors">
+          {proofreadError && (
+            <div
+              className="error-text proofread-action__error"
+              role="alert"
+            >
+              {proofreadError}
+            </div>
+          )}
+          {reprocessError && (
+            <div
+              className="error-text reprocess-action__error"
+              role="alert"
+            >
+              {reprocessError}
+            </div>
+          )}
+        </div>
+      )}
       <div
         className="replica-list"
         ref={listRef}

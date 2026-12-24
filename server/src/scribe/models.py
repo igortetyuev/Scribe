@@ -50,7 +50,7 @@ class Utterance(Base):
     __table_args__ = (
         UniqueConstraint("document_id", "seq", name="uq_utterances_document_id_seq"),
         CheckConstraint(
-            "kind IN ('speech', 'manual', 'import', 'restore', 'proofread')",
+            "kind IN ('speech', 'manual', 'import', 'restore', 'proofread', 'reprocess')",
             name="ck_utterances_kind",
         ),
         CheckConstraint(
@@ -129,6 +129,17 @@ class Version(Base):
             name="fk_versions_utterance_id_utterances",
             ondelete="SET NULL",
         ),
+        nullable=True,
+    )
+    origin_utterance_id: Mapped[int | None] = mapped_column(
+        ID_TYPE,
+        ForeignKey(
+            "utterances.id",
+            name="fk_versions_origin_utterance_id_utterances",
+            use_alter=True,
+            ondelete="SET NULL",
+        ),
+        index=True,
         nullable=True,
     )
     content: Mapped[Any] = mapped_column(JSONBType, nullable=False)

@@ -3,6 +3,8 @@ import {
   microphoneBlockedReason,
   type ScribeSocketSnapshot,
 } from '../audio/scribeSocket'
+import type { ReactNode } from 'react'
+
 import type { ConnectionState } from '../store'
 
 export interface RecordControlsProps {
@@ -11,6 +13,7 @@ export interface RecordControlsProps {
   onPause: () => void
   onResume: () => void
   onStop: () => void
+  extraActions?: ReactNode
 }
 
 const CONNECTION_LABELS: Record<ConnectionState, string> = {
@@ -60,6 +63,7 @@ export function RecordControls({
   onPause,
   onResume,
   onStop,
+  extraActions,
 }: RecordControlsProps) {
   const blockedReason = microphoneBlockedReason()
   const connection = snapshot.connection
@@ -154,6 +158,7 @@ export function RecordControls({
             Стоп
           </button>
         )}
+        {extraActions}
       </div>
 
       {snapshot.lostBytes > 0 && (

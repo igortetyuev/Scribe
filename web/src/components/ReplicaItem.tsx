@@ -21,6 +21,7 @@ const KIND_LABELS: Record<string, string> = {
   import: '📄 импорт',
   restore: '↺ восстановление',
   proofread: '✓ вычитка',
+  reprocess: '⟳ повторная обработка',
 }
 
 const STATUS_LABELS: Record<string, string> = {
@@ -50,6 +51,7 @@ const FAILED_MESSAGES: Record<string, string> = {
     'Документ слишком большой для вычитки. Увеличьте лимит в настройках.',
   conflict: 'Документ изменился во время обработки.',
   editor_error: 'Внутренняя ошибка обработки.',
+  manual_transfer_failed: 'Не удалось перенести ручную правку.',
 }
 
 const DETAIL_LIMIT = 160

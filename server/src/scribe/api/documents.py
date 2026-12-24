@@ -248,6 +248,24 @@ async def proofread_document(
     return detail
 
 
+@router.post("/{doc_id}/reprocess", response_model=DocumentDetailOut)
+async def reprocess_document(
+    doc_id: int,
+    session: SessionDep,
+) -> DocumentDetailOut:
+    enqueued = False
+    try:
+        await worker_service.enqueue_reprocess(session, doc_id, wake=False)
+        enqueued = True
+        detail = await documents_service.get_document_detail_response(session, doc_id)
+    except Exception as exc:
+        _raise_http(exc)
+    finally:
+        if enqueued:
+            worker_service.wake_document(doc_id)
+    return detail
+
+
 @router.post(
     "/{doc_id}/utterances/{utterance_id}/retry",
     response_model=DocumentDetailOut,

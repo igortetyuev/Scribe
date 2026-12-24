@@ -399,7 +399,7 @@ async def delete_document(session: AsyncSession, doc_id: int) -> None:
     await session.execute(
         update(Version)
         .where(Version.document_id == doc_id)
-        .values(utterance_id=None)
+        .values(utterance_id=None, origin_utterance_id=None)
         .execution_options(synchronize_session=False)
     )
     await session.execute(
@@ -839,7 +839,15 @@ def document_detail_out(data: DocumentDetailData) -> DocumentDetailOut:
         head_version=version_out(data.head_version) if data.head_version else None,
         versions=[version_out(version) for version in data.versions],
         utterances=[
-            _utterance_out(utterance, data.edits_by_utterance.get(utterance.id, []))
+            _utterance_out(
+                utterance,
+                [
+                    edit
+                    for edit in data.edits_by_utterance.get(utterance.id, [])
+                    if utterance.version_id is not None
+                    and edit.version_id == utterance.version_id
+                ],
+            )
             for utterance in data.utterances
         ],
     )
