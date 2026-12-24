@@ -3,6 +3,7 @@ import { useEffect, useRef, useState, type FormEvent } from 'react'
 import {
   ApiError,
   createTextUtterance,
+  deleteUtterance,
   describeApiError,
   proofreadDocument,
   reprocessDocument,
@@ -123,6 +124,8 @@ function describeProofreadRequestError(err: unknown): string {
   return describeProofreadError(null)
 }
 
+const TERMINAL_UTTERANCE_STATUSES = new Set(['applied', 'noop', 'failed'])
+
 function fallbackSnapshot(connection: ConnectionState): ScribeSocketSnapshot {
   return {
     connection,
@@ -161,6 +164,8 @@ export function ReplicaPane({
   const [snapshot, setSnapshot] = useState<ScribeSocketSnapshot | null>(null)
   const [retryingIds, setRetryingIds] = useState<Set<number>>(() => new Set())
   const [retryErrors, setRetryErrors] = useState<Record<number, string>>({})
+  const [deletingIds, setDeletingIds] = useState<Set<number>>(() => new Set())
+  const [deleteErrors, setDeleteErrors] = useState<Record<number, string>>({})
   const proofreadLockRef = useRef(false)
   const proofreadRequestRef = useRef(0)
   const [proofreadPending, setProofreadPending] = useState(false)
@@ -194,6 +199,8 @@ export function ReplicaPane({
   useEffect(() => {
     setRetryingIds(new Set())
     setRetryErrors({})
+    setDeletingIds(new Set())
+    setDeleteErrors({})
     proofreadRequestRef.current += 1
     proofreadLockRef.current = false
     setProofreadPending(false)
@@ -249,6 +256,7 @@ export function ReplicaPane({
   const lastItemKey = lastUtterance
     ? `${lastUtterance.id}:${lastUtterance.seq}`
     : ''
+  const documentBusy = isDocumentBusy(utterances)
 
   useEffect(() => {
     const el = listRef.current
@@ -493,6 +501,59 @@ export function ReplicaPane({
     }
   }
 
+  async function handleDelete(utterance: UtteranceOut): Promise<void> {
+    if (documentId === null || deletingIds.has(utterance.id)) {
+      return
+    }
+    if (
+      !window.confirm(
+        'Удалить последний шаг истории? Если он изменял документ, состояние будет откачено. Действие необратимо.',
+      )
+    ) {
+      return
+    }
+    const targetDocumentId = documentId
+    setDeletingIds((previous) => {
+      const next = new Set(previous)
+      next.add(utterance.id)
+      return next
+    })
+    setDeleteErrors((previous) => {
+      if (!(utterance.id in previous)) {
+        return previous
+      }
+      const next = { ...previous }
+      delete next[utterance.id]
+      return next
+    })
+    try {
+      const updated = await withDocumentMutation(targetDocumentId, () =>
+        deleteUtterance(targetDocumentId, utterance.id),
+      )
+      if (currentDocument.get()?.id === targetDocumentId) {
+        setCurrentDocument(updated)
+      }
+    } catch (err) {
+      if (
+        mountedRef.current &&
+        currentDocument.get()?.id === targetDocumentId
+      ) {
+        setDeleteErrors((previous) => ({
+          ...previous,
+          [utterance.id]: describeApiError(err),
+        }))
+      }
+    } finally {
+      if (mountedRef.current) {
+        setDeletingIds((previous) => {
+          const next = new Set(previous)
+          next.delete(utterance.id)
+          return next
+        })
+      }
+    }
+  }
+
   if (!document || documentId === null) {
     return (
       <div className="pane-placeholder pane-placeholder--replica">
@@ -546,7 +607,7 @@ export function ReplicaPane({
               }}
             />
             <ReprocessAction
-              disabled={reprocessPending || isDocumentBusy(utterances)}
+              disabled={reprocessPending || documentBusy}
               pending={reprocessPending}
               onReprocess={() => {
                 void handleReprocess()
@@ -595,9 +656,19 @@ export function ReplicaPane({
                 selected={utterance.id === selectedUtteranceId}
                 retrying={retryingIds.has(utterance.id)}
                 retryError={retryErrors[utterance.id] ?? null}
+                deletable={
+                  lastUtterance?.id === utterance.id &&
+                  TERMINAL_UTTERANCE_STATUSES.has(utterance.status) &&
+                  !documentBusy
+                }
+                deleting={deletingIds.has(utterance.id)}
+                deleteError={deleteErrors[utterance.id] ?? null}
                 onSelect={handleSelect}
                 onRetry={(item) => {
                   void handleRetry(item)
+                }}
+                onDelete={(item) => {
+                  void handleDelete(item)
                 }}
               />
             ))}

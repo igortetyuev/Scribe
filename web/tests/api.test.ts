@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   ApiError,
   createTextUtterance,
+  deleteUtterance,
   describeApiError,
   proofreadDocument,
   withBasePath,
@@ -95,6 +96,33 @@ describe('proofreadDocument', () => {
     )
     expect(displayed).not.toContain('secret raw backend body')
     expect(displayed).not.toContain('unknown_proofread_error')
+  })
+})
+
+describe('deleteUtterance', () => {
+  it('deletes the utterance endpoint and returns the updated document', async () => {
+    const detail = { id: 42, utterances: [] } as unknown as DocumentDetailOut
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify(detail), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    const controller = new AbortController()
+
+    const result = await deleteUtterance(42, 7, controller.signal)
+
+    expect(result).toEqual(detail)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit]
+    expect(url).toBe(withBasePath('/api/documents/42/utterances/7'))
+    expect(init.method).toBe('DELETE')
+    expect(init.body).toBeUndefined()
+    expect(init.signal).toBe(controller.signal)
+    const headers = new Headers(init.headers)
+    expect(headers.get('X-Scribe')).toBe('1')
+    expect(headers.get('Content-Type')).toBeNull()
   })
 })
 

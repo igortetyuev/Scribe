@@ -1,4 +1,5 @@
 import type { UtteranceOut } from '../types'
+import { Icon } from './Icon'
 import { ThoughtBlock } from './ThoughtBlock'
 
 export interface ReplicaItemProps {
@@ -6,8 +7,12 @@ export interface ReplicaItemProps {
   selected: boolean
   retrying?: boolean
   retryError?: string | null
+  deletable?: boolean
+  deleting?: boolean
+  deleteError?: string | null
   onSelect: (id: number) => void
   onRetry?: (utterance: UtteranceOut) => void
+  onDelete?: (utterance: UtteranceOut) => void
 }
 
 const TIME_FORMATTER = new Intl.DateTimeFormat('ru', {
@@ -95,8 +100,12 @@ export function ReplicaItem({
   selected,
   retrying = false,
   retryError = null,
+  deletable = false,
+  deleting = false,
+  deleteError = null,
   onSelect,
   onRetry,
+  onDelete,
 }: ReplicaItemProps) {
   const timestamp = utterance.started_at ?? utterance.created_at
   const formattedTime = formatUtteranceTime(timestamp)
@@ -155,7 +164,7 @@ export function ReplicaItem({
           <button
             type="button"
             className="btn btn--small btn--danger replica-item__retry"
-            disabled={retrying}
+            disabled={retrying || deleting}
             onClick={(event) => {
               event.stopPropagation()
               onRetry(utterance)
@@ -164,6 +173,21 @@ export function ReplicaItem({
             title="Повторить обработку реплики"
           >
             {retrying ? 'Повтор…' : 'Повторить'}
+          </button>
+        )}
+        {deletable && onDelete && (
+          <button
+            type="button"
+            className="btn btn--small btn--icon btn--danger replica-item__delete"
+            disabled={deleting || retrying}
+            onClick={(event) => {
+              event.stopPropagation()
+              onDelete(utterance)
+            }}
+            aria-label={`Удалить последний шаг истории ${utterance.seq}`}
+            title="Удалить последний шаг истории"
+          >
+            <Icon name={deleting ? 'loader' : 'trash'} size={14} />
           </button>
         )}
       </div>
@@ -176,6 +200,11 @@ export function ReplicaItem({
       {retryError && (
         <div className="error-text replica-item__error" role="alert">
           {retryError}
+        </div>
+      )}
+      {deleteError && (
+        <div className="error-text replica-item__error" role="alert">
+          {deleteError}
         </div>
       )}
       <ThoughtBlock utterance={utterance} />

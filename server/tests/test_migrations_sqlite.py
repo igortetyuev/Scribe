@@ -257,3 +257,52 @@ def test_0004_downgrade_converts_manual_trigger_rows_and_reupgrade(
 
     _run_alembic(db_url, "upgrade", "head")
     _insert_utterance(db_path, seq=8, kind="manual_trigger", status="pending")
+
+
+def test_0005_backfills_version_counter_and_downgrade_removes_it(
+    db_path: Path, db_url: str
+) -> None:
+    _run_alembic(db_url, "upgrade", "0004")
+
+    conn = _connect(db_path)
+    try:
+        conn.execute(
+            "INSERT INTO documents "
+            "(id, title, next_seq, created_at, updated_at) "
+            "VALUES (1, 'migration-test', 0, '2026-01-01T00:00:00Z', "
+            "'2026-01-01T00:00:00Z')"
+        )
+        conn.execute(
+            "INSERT INTO versions "
+            "(id, document_id, seq, parent_id, utterance_id, content, created_at) "
+            "VALUES (10, 1, 0, NULL, NULL, '{}', '2026-01-01T00:00:00Z')"
+        )
+        conn.execute(
+            "INSERT INTO versions "
+            "(id, document_id, seq, parent_id, utterance_id, content, created_at) "
+            "VALUES (11, 1, 2, 10, NULL, '{}', '2026-01-01T00:01:00Z')"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    _run_alembic(db_url, "upgrade", "head")
+
+    conn = _connect(db_path)
+    try:
+        columns = [row[1] for row in conn.execute("PRAGMA table_info(documents)")]
+        counter = conn.execute(
+            "SELECT next_version_seq FROM documents WHERE id = 1"
+        ).fetchone()[0]
+    finally:
+        conn.close()
+    assert "next_version_seq" in columns
+    assert counter == 2
+
+    _run_alembic(db_url, "downgrade", "0004")
+    conn = _connect(db_path)
+    try:
+        columns = [row[1] for row in conn.execute("PRAGMA table_info(documents)")]
+    finally:
+        conn.close()
+    assert "next_version_seq" not in columns

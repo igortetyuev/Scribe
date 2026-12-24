@@ -5,7 +5,7 @@ from typing import Any
 
 import pytest
 from httpx import AsyncClient
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from scribe import db
@@ -608,6 +608,214 @@ async def test_restore_creates_new_head_and_historical_export(
         json={"base_version_id": v1},
     )
     assert stale_restore.status_code == 409
+
+
+async def test_delete_last_utterance_rolls_back_produced_head(
+    client: AsyncClient,
+) -> None:
+    created = await _create_document(client, "Undo history")
+    doc_id = created["id"]
+    v0 = created["head_version_id"]
+
+    async with db.get_sessionmaker()() as session:
+        first_version = await documents_service.update_document_content(
+            session,
+            doc_id,
+            "First\n",
+            v0,
+            enqueue_trigger=False,
+        )
+    async with db.get_sessionmaker()() as session:
+        second_version = await documents_service.update_document_content(
+            session,
+            doc_id,
+            "First changed\n",
+            first_version.id,
+            enqueue_trigger=False,
+        )
+
+    detail = await client.get(f"/api/documents/{doc_id}")
+    rows = detail.json()["utterances"]
+    assert len(rows) == 2
+    assert rows[-1]["version_id"] == second_version.id
+
+    deleted = await client.delete(
+        f"/api/documents/{doc_id}/utterances/{rows[-1]['id']}",
+        headers=JSON_HEADERS,
+    )
+    assert deleted.status_code == 200, deleted.text
+    data = deleted.json()
+    assert data["head_version_id"] == first_version.id
+    assert [version["seq"] for version in data["versions"]] == [0, 1]
+    assert len(data["utterances"]) == 1
+    assert data["utterances"][0]["version_id"] == first_version.id
+    assert len(data["utterances"][0]["edits"]) == 1
+    exported = await client.get(f"/api/documents/{doc_id}/export")
+    assert exported.text == "First\n"
+
+    deleted_first = await client.delete(
+        f"/api/documents/{doc_id}/utterances/{data['utterances'][0]['id']}",
+        headers=JSON_HEADERS,
+    )
+    assert deleted_first.status_code == 200, deleted_first.text
+    empty = deleted_first.json()
+    assert empty["head_version_id"] == v0
+    assert empty["head_version"]["content"] == {"schema": 1, "blocks": []}
+    assert empty["versions"] == [empty["head_version"]]
+    assert empty["utterances"] == []
+    exported_empty = await client.get(f"/api/documents/{doc_id}/export")
+    assert exported_empty.text == "\n"
+
+
+async def test_version_seq_is_not_reused_after_deleting_last_utterance(
+    client: AsyncClient,
+) -> None:
+    created = await _create_document(client, "Undo sequence")
+    doc_id = created["id"]
+    v0 = created["head_version_id"]
+
+    async with db.get_sessionmaker()() as session:
+        first_version = await documents_service.update_document_content(
+            session,
+            doc_id,
+            "First\n",
+            v0,
+            enqueue_trigger=False,
+        )
+    async with db.get_sessionmaker()() as session:
+        second_version = await documents_service.update_document_content(
+            session,
+            doc_id,
+            "First changed\n",
+            first_version.id,
+            enqueue_trigger=False,
+        )
+
+    detail = await client.get(f"/api/documents/{doc_id}")
+    rows = detail.json()["utterances"]
+    deleted = await client.delete(
+        f"/api/documents/{doc_id}/utterances/{rows[-1]['id']}",
+        headers=JSON_HEADERS,
+    )
+    assert deleted.status_code == 200, deleted.text
+
+    async with db.get_sessionmaker()() as session:
+        replacement = await documents_service.update_document_content(
+            session,
+            doc_id,
+            "First replacement\n",
+            first_version.id,
+            enqueue_trigger=False,
+        )
+
+    assert replacement.seq == second_version.seq + 1
+    detail_after = await client.get(f"/api/documents/{doc_id}")
+    assert detail_after.status_code == 200
+    assert [version["seq"] for version in detail_after.json()["versions"]] == [
+        0,
+        1,
+        3,
+    ]
+
+
+async def test_delete_imported_only_step_resets_document_to_empty_baseline(
+    client: AsyncClient,
+) -> None:
+    imported = await _import_document(client, "single.md", "Imported text\n")
+    doc_id = imported["id"]
+    version_id = imported["head_version_id"]
+    utterance_id = imported["utterances"][0]["id"]
+
+    deleted = await client.delete(
+        f"/api/documents/{doc_id}/utterances/{utterance_id}",
+        headers=JSON_HEADERS,
+    )
+
+    assert deleted.status_code == 200, deleted.text
+    data = deleted.json()
+    assert data["head_version_id"] == version_id
+    assert data["head_version"]["content"] == {"schema": 1, "blocks": []}
+    assert data["versions"] == [data["head_version"]]
+    assert data["utterances"] == []
+    exported = await client.get(f"/api/documents/{doc_id}/export")
+    assert exported.text == "\n"
+
+
+async def test_delete_last_terminal_step_without_version_keeps_document_state(
+    client: AsyncClient,
+) -> None:
+    imported = await _import_document(client, "noop.md", "Unchanged\n")
+    doc_id = imported["id"]
+    head_id = imported["head_version_id"]
+    created_text = await client.post(
+        f"/api/documents/{doc_id}/utterances",
+        headers=JSON_HEADERS,
+        json={"text": "без изменений"},
+    )
+    assert created_text.status_code == 200, created_text.text
+    row = created_text.json()["utterances"][-1]
+    async with db.get_sessionmaker()() as session:
+        await session.execute(
+            update(Utterance)
+            .where(Utterance.id == row["id"])
+            .values(status="failed", version_id=head_id, ended_at=db.utcnow())
+        )
+        await session.commit()
+
+    deleted = await client.delete(
+        f"/api/documents/{doc_id}/utterances/{row['id']}",
+        headers=JSON_HEADERS,
+    )
+
+    assert deleted.status_code == 200, deleted.text
+    data = deleted.json()
+    assert data["head_version_id"] == head_id
+    assert data["head_version"]["content"] == imported["head_version"]["content"]
+    assert [item["id"] for item in data["utterances"]] == [
+        imported["utterances"][0]["id"]
+    ]
+    exported = await client.get(f"/api/documents/{doc_id}/export")
+    assert exported.text == "Unchanged\n"
+
+
+async def test_delete_last_utterance_rejects_non_last_and_busy_rows(
+    client: AsyncClient,
+) -> None:
+    imported = await _import_document(client, "order.md", "One\n")
+    doc_id = imported["id"]
+    v0 = imported["head_version_id"]
+    async with db.get_sessionmaker()() as session:
+        await documents_service.update_document_content(
+            session,
+            doc_id,
+            "One changed\n",
+            v0,
+            enqueue_trigger=False,
+        )
+
+    detail = await client.get(f"/api/documents/{doc_id}")
+    rows = detail.json()["utterances"]
+    assert len(rows) == 2
+    non_last = await client.delete(
+        f"/api/documents/{doc_id}/utterances/{rows[0]['id']}",
+        headers=JSON_HEADERS,
+    )
+    assert non_last.status_code == 409
+    assert non_last.json()["detail"]["code"] == "utterance_not_last"
+
+    created_text = await client.post(
+        f"/api/documents/{doc_id}/utterances",
+        headers=JSON_HEADERS,
+        json={"text": "ещё текст"},
+    )
+    assert created_text.status_code == 200, created_text.text
+    pending_row = created_text.json()["utterances"][-1]
+    busy = await client.delete(
+        f"/api/documents/{doc_id}/utterances/{pending_row['id']}",
+        headers=JSON_HEADERS,
+    )
+    assert busy.status_code == 409
+    assert busy.json()["detail"]["code"] == "document_busy"
 
 
 async def test_edit_lease_create_heartbeat_delete_expiry(

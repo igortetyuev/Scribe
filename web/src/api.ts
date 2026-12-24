@@ -52,6 +52,9 @@ const ERROR_MESSAGES: Record<string, string> = {
   version_not_found: 'Версия не найдена.',
   utterance_not_found: 'Реплика не найдена.',
   utterance_not_failed: 'Повторить можно только неудачную реплику.',
+  utterance_not_last: 'Можно удалить только последний шаг истории.',
+  utterance_not_deletable:
+    'Этот шаг нельзя удалить без нарушения истории документа.',
   head_moved: 'Документ уже изменился. Обновите данные и повторите действие.',
   title_too_long: 'Название слишком длинное (максимум 200 символов).',
   invalid_title: 'Название содержит недопустимые символы.',
@@ -317,6 +320,20 @@ export async function retryUtterance(
     `/api/documents/${documentId}/utterances/${utteranceId}/retry`,
     {
       method: 'POST',
+      signal,
+    },
+  )
+}
+
+export async function deleteUtterance(
+  documentId: number,
+  utteranceId: number,
+  signal?: AbortSignal,
+): Promise<DocumentDetailOut> {
+  return apiFetch<DocumentDetailOut>(
+    `/api/documents/${documentId}/utterances/${utteranceId}`,
+    {
+      method: 'DELETE',
       signal,
     },
   )

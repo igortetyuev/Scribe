@@ -10,7 +10,7 @@ from datetime import datetime
 from typing import Annotated, Any, Literal, cast
 
 from pydantic import BaseModel, ConfigDict, Field, RootModel, field_validator
-from sqlalchemy import CursorResult, delete, select, update
+from sqlalchemy import CursorResult, delete, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -56,6 +56,14 @@ class UtteranceNotFoundError(LookupError):
 
 class HeadMovedError(Exception):
     """A version commit lost the compare-and-swap on the document head."""
+
+
+class UtteranceDeletionError(Exception):
+    """A history utterance cannot be deleted safely."""
+
+    def __init__(self, code: str) -> None:
+        self.code = code
+        super().__init__(code)
 
 
 class DocumentValidationError(ValueError):
@@ -476,6 +484,20 @@ async def allocate_utterance_seq(session: AsyncSession, doc_id: int) -> int:
     return int(seq)
 
 
+async def allocate_version_seq(session: AsyncSession, doc_id: int) -> int:
+    result = await session.execute(
+        update(Document)
+        .where(Document.id == doc_id)
+        .values(next_version_seq=Document.next_version_seq + 1)
+        .returning(Document.next_version_seq)
+        .execution_options(synchronize_session=False)
+    )
+    seq = result.scalar_one_or_none()
+    if seq is None:
+        raise DocumentNotFoundError(doc_id)
+    return int(seq)
+
+
 async def _create_utterance(
     session: AsyncSession,
     doc_id: int,
@@ -641,9 +663,10 @@ async def commit_version(
     if utterance is None or utterance.document_id != doc_id:
         raise UtteranceNotFoundError(utterance_id)
 
+    version_seq = await allocate_version_seq(session, doc_id)
     version = Version(
         document_id=doc_id,
-        seq=(parent.seq + 1) if parent is not None else 0,
+        seq=version_seq,
         parent_id=parent.id if parent is not None else None,
         utterance_id=utterance_id,
         content=serialized_content,
@@ -829,6 +852,161 @@ async def restore_document_version(
     )
 
 
+async def delete_last_utterance(
+    session: AsyncSession, doc_id: int, utterance_id: int
+) -> None:
+    """Delete the newest terminal utterance and roll back the head it produced."""
+    doc_result = await session.execute(
+        select(Document)
+        .where(Document.id == doc_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    doc = doc_result.scalar_one_or_none()
+    if doc is None:
+        raise DocumentNotFoundError(doc_id)
+
+    utterance_result = await session.execute(
+        select(Utterance)
+        .where(
+            Utterance.id == utterance_id,
+            Utterance.document_id == doc_id,
+        )
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    utterance = utterance_result.scalar_one_or_none()
+    if utterance is None:
+        raise UtteranceNotFoundError(utterance_id)
+
+    max_seq = await session.scalar(
+        select(func.max(Utterance.seq)).where(Utterance.document_id == doc_id)
+    )
+    if max_seq is None or utterance.seq != int(max_seq):
+        raise UtteranceDeletionError("utterance_not_last")
+
+    busy_id = await session.scalar(
+        select(Utterance.id)
+        .where(
+            Utterance.document_id == doc_id,
+            Utterance.status.in_(("collecting", "pending", "processing")),
+        )
+        .limit(1)
+    )
+    if busy_id is not None:
+        raise UtteranceDeletionError("document_busy")
+    if utterance.kind == "reprocess":
+        raise UtteranceDeletionError("utterance_not_deletable")
+
+    produced = await session.scalar(
+        select(Version)
+        .where(
+            Version.document_id == doc_id,
+            Version.utterance_id == utterance.id,
+        )
+        .with_for_update()
+    )
+    if utterance.status == "applied" and produced is None:
+        raise UtteranceDeletionError("utterance_not_deletable")
+
+    now = utcnow()
+    if produced is not None:
+        if doc.head_version_id != produced.id:
+            raise UtteranceDeletionError("utterance_not_deletable")
+        child_id = await session.scalar(
+            select(Version.id).where(Version.parent_id == produced.id).limit(1)
+        )
+        if child_id is not None:
+            raise UtteranceDeletionError("utterance_not_deletable")
+
+        parent_id = produced.parent_id
+        if parent_id is not None:
+            parent = await session.get(Version, parent_id)
+            if parent is None or parent.document_id != doc_id:
+                raise VersionNotFoundError(parent_id)
+        elif produced.seq != 0:
+            raise UtteranceDeletionError("utterance_not_deletable")
+
+        await session.execute(
+            update(Utterance)
+            .where(Utterance.version_id == produced.id)
+            .values(version_id=None)
+            .execution_options(synchronize_session=False)
+        )
+        await session.execute(
+            update(Version)
+            .where(Version.id == produced.id)
+            .values(utterance_id=None)
+            .execution_options(synchronize_session=False)
+        )
+        await session.execute(
+            delete(Edit)
+            .where(Edit.version_id == produced.id)
+            .execution_options(synchronize_session=False)
+        )
+
+        if parent_id is None:
+            await session.execute(
+                update(Version)
+                .where(Version.id == produced.id)
+                .values(content=serialize_blocks([]), parent_id=None)
+                .execution_options(synchronize_session=False)
+            )
+            next_head_id = produced.id
+        else:
+            next_head_id = parent_id
+
+        await session.execute(
+            update(Document)
+            .where(Document.id == doc_id)
+            .values(head_version_id=next_head_id, updated_at=now)
+            .execution_options(synchronize_session=False)
+        )
+        if parent_id is not None:
+            await session.execute(
+                delete(Version)
+                .where(Version.id == produced.id)
+                .execution_options(synchronize_session=False)
+            )
+    else:
+        await session.execute(
+            update(Document)
+            .where(Document.id == doc_id)
+            .values(updated_at=now)
+            .execution_options(synchronize_session=False)
+        )
+
+    await session.execute(
+        update(Version)
+        .where(Version.origin_utterance_id == utterance.id)
+        .values(origin_utterance_id=None)
+        .execution_options(synchronize_session=False)
+    )
+    await session.execute(
+        update(Utterance)
+        .where(Utterance.source_utterance_id == utterance.id)
+        .values(source_utterance_id=None)
+        .execution_options(synchronize_session=False)
+    )
+    await session.execute(
+        delete(Edit)
+        .where(Edit.utterance_id == utterance.id)
+        .execution_options(synchronize_session=False)
+    )
+    await session.execute(
+        delete(Utterance)
+        .where(Utterance.id == utterance.id)
+        .execution_options(synchronize_session=False)
+    )
+    await session.commit()
+    logger.info(
+        "utterance_deleted doc_id=%s utterance_id=%s version_id=%s",
+        doc_id,
+        utterance_id,
+        produced.id if produced is not None else None,
+    )
+
+
 async def export_document_markdown(
     session: AsyncSession, doc_id: int, version_id: int | None = None
 ) -> str:
@@ -987,6 +1165,7 @@ __all__ = [
     "ManualOpRequest",
     "ManualReplaceRequest",
     "RestoreRequest",
+    "UtteranceDeletionError",
     "UtteranceNotFoundError",
     "UtteranceOut",
     "VersionNotFoundError",
@@ -997,6 +1176,7 @@ __all__ = [
     "commit_version",
     "create_document",
     "delete_document",
+    "delete_last_utterance",
     "document_detail_out",
     "document_out",
     "edit_leases",

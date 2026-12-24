@@ -27,6 +27,7 @@ from scribe.services.documents import (
     ManualOpRequest,
     RestoreRequest,
     TextUtteranceCreateRequest,
+    UtteranceDeletionError,
     UtteranceNotFoundError,
     VersionNotFoundError,
     VersionOut,
@@ -53,6 +54,8 @@ def _raise_http(exc: Exception) -> NoReturn:
         ) from exc
     if isinstance(exc, HeadMovedError):
         raise HTTPException(status_code=409, detail={"code": "head_moved"}) from exc
+    if isinstance(exc, UtteranceDeletionError):
+        raise HTTPException(status_code=409, detail={"code": exc.code}) from exc
     if isinstance(exc, worker_service.UtteranceStateError):
         logger.info("utterance_state_error code=%s", exc.code)
         raise HTTPException(status_code=409, detail={"code": exc.code}) from exc
@@ -307,6 +310,22 @@ async def create_text_utterance(
         if enqueued:
             worker_service.wake_document(doc_id)
     return detail
+
+
+@router.delete(
+    "/{doc_id}/utterances/{utterance_id}",
+    response_model=DocumentDetailOut,
+)
+async def delete_utterance(
+    doc_id: int,
+    utterance_id: int,
+    session: SessionDep,
+) -> DocumentDetailOut:
+    try:
+        await documents_service.delete_last_utterance(session, doc_id, utterance_id)
+        return await documents_service.get_document_detail_response(session, doc_id)
+    except Exception as exc:
+        _raise_http(exc)
 
 
 @router.post(

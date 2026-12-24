@@ -1314,7 +1314,8 @@ textarea:focus-visible {
   color: var(--warning);
 }
 
-.replica-item__retry {
+.replica-item__retry,
+.replica-item__delete {
   flex: 0 0 auto;
 }
 
