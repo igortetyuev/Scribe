@@ -1283,3 +1283,113 @@ def test_origin_helper_matches_host_port_and_vite_rules() -> None:
     assert scribing.origin_allowed("http://[::1]:5173", "scribe.test:9443") is True
     assert scribing.origin_allowed("http://evil.com", "scribe.test:9443") is False
     assert scribing.origin_allowed("https://scribe.test:9444", "scribe.test:9443") is False
+
+
+async def test_file_upload_emits_upload_complete_with_pending_utterance_ids(
+    fake_stt: FakeSttServer,
+    make_service: Any,
+    wake_spy: list[int],
+) -> None:
+    fake_stt.default_stream_text = "uploaded file text"
+    clock = FakeClock()
+    make_service(fake_stt, monotonic_clock=clock.monotonic)
+    app = create_app()
+    doc_id = await create_document()
+    client, _ = await open_ws(app, doc_id)
+    pcm = tone_pcm(1.0) + silence_pcm(5.0)
+
+    await client.send_json(
+        {
+            "type": "start",
+            "encoding": "pcm_s16le",
+            "sample_rate": 16000,
+            "source": "file",
+            "expected_bytes": len(pcm),
+        }
+    )
+    state = await client.receive_until(lambda ev: ev["type"] == "state")
+    assert state == {"type": "state", "recording": True, "paused": False}
+
+    await send_audio_timed(client, pcm, clock)
+    await client.send_json({"type": "stop"})
+    seen: list[dict[str, Any]] = []
+    complete = await client.receive_until(
+        lambda ev: ev["type"] == "upload_complete",
+        timeout=3.0,
+        seen=seen,
+    )
+    assert any(
+        event["type"] == "state" and event["recording"] is False for event in seen
+    )
+    assert complete["utterance_ids"]
+
+    rows = await wait_for_utterances(doc_id, status="pending", timeout=3.0)
+    assert [row["id"] for row in rows] == complete["utterance_ids"]
+    assert rows[0]["text"] == "uploaded file text"
+    assert rows[0]["status"] == "pending"
+    assert wake_spy == [doc_id]
+    await client.disconnect()
+
+
+async def test_file_upload_rejects_invalid_expected_bytes(
+    fake_stt: FakeSttServer,
+    make_service: Any,
+) -> None:
+    make_service(fake_stt)
+    app = create_app()
+    doc_id = await create_document()
+    client, _ = await open_ws(app, doc_id)
+
+    await client.send_json(
+        {
+            "type": "start",
+            "encoding": "pcm_s16le",
+            "sample_rate": 16000,
+            "source": "file",
+            "expected_bytes": scribing.MAX_UPLOAD_AUDIO_BYTES + 2,
+        }
+    )
+    error = await client.receive_until(lambda ev: ev["type"] == "error")
+    assert error["code"] == "upload_too_large"
+
+    await client.send_json(
+        {
+            "type": "start",
+            "encoding": "pcm_s16le",
+            "sample_rate": 16000,
+            "expected_bytes": 3200,
+        }
+    )
+    error = await client.receive_until(lambda ev: ev["type"] == "error")
+    assert error["code"] == "invalid_start"
+    await client.disconnect()
+    assert await load_utterances(doc_id) == []
+
+
+async def test_file_upload_closes_when_expected_size_is_exceeded(
+    fake_stt: FakeSttServer,
+    make_service: Any,
+) -> None:
+    make_service(fake_stt)
+    app = create_app()
+    doc_id = await create_document()
+    client, _ = await open_ws(app, doc_id)
+
+    await client.send_json(
+        {
+            "type": "start",
+            "encoding": "pcm_s16le",
+            "sample_rate": 16000,
+            "source": "file",
+            "expected_bytes": 3200,
+        }
+    )
+    await client.receive_until(
+        lambda ev: ev["type"] == "state" and ev["recording"] is True
+    )
+    await client.send_bytes(b"\x00\x00" * 1601)
+    seen: list[dict[str, Any]] = []
+    close_code = await client.expect_close(seen=seen)
+    assert close_code == 1008
+    assert any(event.get("code") == "invalid_audio" for event in seen)
+    await client.finish()

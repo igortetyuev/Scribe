@@ -1068,6 +1068,109 @@ textarea:focus-visible {
   color: var(--success);
 }
 
+.audio-uploads {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+  flex: 0 0 auto;
+  max-height: 190px;
+  overflow-y: auto;
+}
+
+.audio-uploads__item {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.audio-uploads__topline {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.audio-uploads__name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.86rem;
+  font-weight: 600;
+}
+
+.audio-uploads__size {
+  flex: 0 0 auto;
+  color: var(--text-muted);
+  font-size: 0.76rem;
+}
+
+.audio-uploads__status {
+  margin-left: auto;
+  flex: 0 0 auto;
+}
+
+.audio-uploads__status--done {
+  border-color: #b9dfc6;
+  background: var(--success-bg);
+  color: var(--success);
+}
+
+.audio-uploads__status--error {
+  border-color: #f3c4bf;
+  background: var(--danger-bg);
+  color: var(--danger);
+}
+
+.audio-uploads__status--sending,
+.audio-uploads__status--transcribing,
+.audio-uploads__status--processing,
+.audio-uploads__status--decoding {
+  border-color: #efcf99;
+  background: var(--warning-bg);
+  color: var(--warning);
+}
+
+.audio-uploads__progress {
+  height: 6px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--surface-muted);
+  border: 1px solid var(--border);
+}
+
+.audio-uploads__progress-fill {
+  height: 100%;
+  border-radius: inherit;
+  background: var(--accent);
+  transition: width 160ms ease;
+}
+
+.audio-uploads__item--done .audio-uploads__progress-fill {
+  background: var(--success);
+}
+
+.audio-uploads__item--error .audio-uploads__progress-fill {
+  background: var(--danger);
+}
+
+.audio-uploads__meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  color: var(--text-muted);
+  font-size: 0.76rem;
+}
+
+.audio-uploads__error {
+  margin: 0;
+  font-size: 0.8rem;
+}
+
 .replica-pane__action-errors {
   display: flex;
   flex-direction: column;

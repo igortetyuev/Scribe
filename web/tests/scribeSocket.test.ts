@@ -9,6 +9,7 @@ import {
   withDocumentMutation,
   type CaptureHandle,
   type ScribeSocketOptions,
+  type UploadCompleteEvent,
   type WebSocketLike,
 } from '../src/audio/scribeSocket'
 import {
@@ -1426,6 +1427,108 @@ describe('scribeSocket reducer and protocol manager', () => {
     expect(harness.manager.getSnapshot().error).not.toContain(
       'document_already_recording',
     )
+    harness.manager.dispose()
+  })
+})
+
+describe('audio file upload socket support', () => {
+  it('starts an external file session without microphone capture and forwards completion', async () => {
+    let captureCalls = 0
+    const completions: UploadCompleteEvent[] = []
+    const harness = createHarness({
+      createCapture: async () => {
+        captureCalls += 1
+        return { stop: () => undefined }
+      },
+      onUploadComplete: (event) => {
+        completions.push(event)
+      },
+    })
+    const socket = harness.connectReady()
+
+    expect(harness.manager.startExternal(6400)).toBe(true)
+    expect(captureCalls).toBe(0)
+    expect(harness.manager.getSnapshot().inputSource).toBe('file')
+    expect(harness.manager.getSnapshot().desiredRecording).toBe(true)
+    expect(socket.sentJson().filter((message) => message.type === 'start')).toEqual([
+      {
+        type: 'start',
+        encoding: 'pcm_s16le',
+        sample_rate: 16000,
+        source: 'file',
+        expected_bytes: 6400,
+      },
+    ])
+
+    socket.json({ type: 'state', recording: true, paused: false })
+    harness.manager.feedPcm(new Uint8Array(3200))
+    expect(socket.sentBinary()).toHaveLength(1)
+
+    harness.manager.stop()
+    expect(socket.sentJson().filter((message) => message.type === 'stop')).toHaveLength(1)
+
+    socket.json({ type: 'upload_complete', utterance_ids: [7, 9] })
+    expect(completions).toEqual([{ type: 'upload_complete', utteranceIds: [7, 9] }])
+    harness.manager.dispose()
+  })
+
+  it('keeps microphone starts free of file-upload fields', async () => {
+    const harness = createHarness()
+    const socket = harness.connectReady()
+    await harness.manager.start()
+
+    expect(socket.sentJson().filter((message) => message.type === 'start')).toEqual([
+      {
+        type: 'start',
+        encoding: 'pcm_s16le',
+        sample_rate: 16000,
+      },
+    ])
+    expect(harness.manager.getSnapshot().inputSource).toBe('microphone')
+    harness.manager.dispose()
+  })
+
+  it('treats file-upload rejection as terminal for the external session', () => {
+    const harness = createHarness()
+    const socket = harness.connectReady()
+    expect(harness.manager.startExternal(3200)).toBe(true)
+
+    socket.json({ type: 'error', code: 'upload_too_large', detail: 'upload_audio_too_large' })
+    const snapshot = harness.manager.getSnapshot()
+    expect(snapshot.desiredRecording).toBe(false)
+    expect(snapshot.error).toContain('слишком длинный')
+    harness.manager.dispose()
+  })
+
+  it('renders file-upload state without microphone pause controls', () => {
+    const harness = createHarness()
+    harness.connectReady()
+    expect(harness.manager.startExternal(3200)).toBe(true)
+    const snapshot = {
+      ...harness.manager.getSnapshot(),
+      ready: true,
+      recording: true,
+      documentRecording: true,
+      ownedRecording: true,
+    }
+    expect(recordingStateLabel(snapshot)).toBe('Загрузка аудиофайла')
+
+    const noop = (): void => undefined
+    const markup = renderToStaticMarkup(
+      createElement(RecordControls, {
+        snapshot,
+        onStart: noop,
+        onPause: noop,
+        onResume: noop,
+        onStop: noop,
+        uploadAction: createElement('span', { className: 'upload-slot' }, 'upload'),
+      }),
+    )
+    expect(markup).toContain('Загрузка аудиофайла')
+    expect(markup).toContain('upload-slot')
+    expect(markup).not.toContain('aria-label="Приостановить запись"')
+    expect(markup).not.toContain('aria-label="Продолжить запись"')
+    expect(markup).toContain('aria-label="Остановить загрузку аудиофайла"')
     harness.manager.dispose()
   })
 })

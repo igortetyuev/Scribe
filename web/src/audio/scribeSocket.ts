@@ -67,6 +67,7 @@ export interface ScribeSocketSnapshot {
   connection: ConnectionState
   ready: boolean
   recording: boolean
+  inputSource: 'microphone' | 'file'
   documentRecording: boolean
   documentPaused: boolean
   ownedRecording: boolean
@@ -81,6 +82,11 @@ export interface ScribeSocketSnapshot {
   errorCode: string | null
 }
 
+export interface UploadCompleteEvent {
+  type: 'upload_complete'
+  utteranceIds: number[]
+}
+
 export interface ScribeSocketOptions {
   url?: string
   createWebSocket?: (url: string) => WebSocketLike
@@ -92,6 +98,7 @@ export interface ScribeSocketOptions {
   applyDocument?: (detail: DocumentDetailOut) => void
   onUtterance?: (utterance: UtteranceOut) => void
   onVersion?: (version: VersionOut) => void
+  onUploadComplete?: (event: UploadCompleteEvent) => void
   getKnownMaxVersionSeq?: (documentId: number) => number
   setTimer?: (callback: () => void, delayMs: number) => unknown
   clearTimer?: (handle: unknown) => void
@@ -270,6 +277,10 @@ export function describeSocketError(code: string): string {
       return 'Ошибка авторизации STT. Проверьте ключ и настройки.'
     case 'stt_failed':
       return 'Не удалось распознать речь. Попробуйте повторить.'
+    case 'upload_too_large':
+      return 'Аудиофайл слишком длинный для загрузки (максимум 2 часа).'
+    case 'invalid_audio':
+      return 'Сервер отклонил аудиоданные файла.'
     case 'bad_message':
       return 'Сервер отклонил сообщение.'
     case 'not_recording':
@@ -618,6 +629,7 @@ export class ScribeSocket {
   private readonly applyDocument: (detail: DocumentDetailOut) => void
   private readonly onUtterance: (utterance: UtteranceOut) => void
   private readonly onVersion: (version: VersionOut) => void
+  private readonly onUploadComplete: ((event: UploadCompleteEvent) => void) | null
   private readonly getKnownMaxVersionSeq: (documentId: number) => number
   private readonly setTimer: (
     callback: () => void,
@@ -650,6 +662,8 @@ export class ScribeSocket {
   private resumePending = false
   private stopPending = false
   private pending = new Uint8Array(0)
+  private startSource: 'microphone' | 'file' = 'microphone'
+  private startExpectedBytes: number | null = null
   private highestVersionSeq = -1
   private capture: CaptureHandle | null = null
   private captureToken = 0
@@ -676,6 +690,7 @@ export class ScribeSocket {
     this.applyDocument = options.applyDocument ?? setCurrentDocument
     this.onUtterance = options.onUtterance ?? upsertUtteranceStore
     this.onVersion = options.onVersion ?? upsertVersionStore
+    this.onUploadComplete = options.onUploadComplete ?? null
     this.getKnownMaxVersionSeq =
       options.getKnownMaxVersionSeq ?? defaultGetKnownMaxVersionSeq
     this.setTimer = options.setTimer ?? defaultSetTimer
@@ -724,6 +739,8 @@ export class ScribeSocket {
     if (this.disposed || this.desiredRecording) {
       return
     }
+    this.startSource = 'microphone'
+    this.startExpectedBytes = null
     this.desiredRecording = true
     this.desiredPaused = false
     this.lostBytes = 0
@@ -776,6 +793,34 @@ export class ScribeSocket {
     this.starting = false
     this.maybeSendStart()
     this.notify()
+  }
+
+  startExternal(expectedBytes?: number): boolean {
+    if (this.disposed || this.desiredRecording) {
+      return false
+    }
+    this.startSource = 'file'
+    this.startExpectedBytes =
+      typeof expectedBytes === 'number' &&
+      Number.isFinite(expectedBytes) &&
+      expectedBytes > 0
+        ? Math.floor(expectedBytes)
+        : null
+    this.desiredRecording = true
+    this.desiredPaused = false
+    this.lostBytes = 0
+    this.error = null
+    this.errorCode = null
+    this.startPending = false
+    this.pausePending = false
+    this.resumePending = false
+    this.stopPending = false
+    this.starting = false
+    this.speech = false
+    this.notify()
+    this.connect()
+    this.maybeSendStart()
+    return true
   }
 
   pause(): void {
@@ -947,6 +992,7 @@ export class ScribeSocket {
       connection: this.connection,
       ready: this.ready,
       recording: this.documentRecording,
+      inputSource: this.startSource,
       documentRecording: this.documentRecording,
       documentPaused: this.documentRecording ? this.documentPaused : false,
       ownedRecording: this.serverRecording,
@@ -1214,11 +1260,18 @@ export class ScribeSocket {
     if (this.startPending) {
       return
     }
-    this.startPending = this.sendControl({
+    const message: Record<string, unknown> = {
       type: 'start',
       encoding: 'pcm_s16le',
       sample_rate: PCM_SAMPLE_RATE,
-    })
+    }
+    if (this.startSource === 'file') {
+      message.source = 'file'
+      if (this.startExpectedBytes !== null) {
+        message.expected_bytes = this.startExpectedBytes
+      }
+    }
+    this.startPending = this.sendControl(message)
   }
 
   private requestPause(): void {
@@ -1268,6 +1321,9 @@ export class ScribeSocket {
         break
       case 'utterance':
         this.handleUtterance(event)
+        break
+      case 'upload_complete':
+        this.handleUploadComplete(event)
         break
       case 'version':
         this.handleVersionNotification(event)
@@ -1396,8 +1452,10 @@ export class ScribeSocket {
       'recording_unavailable',
       'document_not_found',
     ])
+    const fatalUploadCodes = new Set(['upload_too_large', 'invalid_audio'])
     if (
       code === 'busy' ||
+      fatalUploadCodes.has(code) ||
       (this.startPending && fatalStartCodes.has(code))
     ) {
       this.desiredRecording = false
@@ -1417,6 +1475,23 @@ export class ScribeSocket {
       safeStopCapture(capture)
     }
     this.notify()
+  }
+
+  private handleUploadComplete(event: ServerEvent): void {
+    if (!this.onUploadComplete) {
+      return
+    }
+    const rawIds = event.utterance_ids
+    const utteranceIds = Array.isArray(rawIds)
+      ? rawIds.filter(
+          (value): value is number =>
+            typeof value === 'number' && Number.isFinite(value),
+        )
+      : []
+    this.onUploadComplete({
+      type: 'upload_complete',
+      utteranceIds,
+    })
   }
 
   private handleUtterance(event: ServerEvent): void {

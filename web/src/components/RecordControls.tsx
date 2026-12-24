@@ -14,6 +14,7 @@ export interface RecordControlsProps {
   onPause: () => void
   onResume: () => void
   onStop: () => void
+  uploadAction?: ReactNode
   extraActions?: ReactNode
 }
 
@@ -39,6 +40,9 @@ export function formatLostSeconds(lostBytes: number): string {
 
 export function recordingStateLabel(snapshot: ScribeSocketSnapshot): string {
   if (snapshot.desiredRecording) {
+    if (snapshot.inputSource === 'file') {
+      return 'Загрузка аудиофайла'
+    }
     if (snapshot.ownedRecording) {
       return snapshot.paused ? 'Пауза' : 'Идёт запись'
     }
@@ -64,6 +68,7 @@ export function RecordControls({
   onPause,
   onResume,
   onStop,
+  uploadAction,
   extraActions,
 }: RecordControlsProps) {
   const blockedReason = microphoneBlockedReason()
@@ -73,6 +78,11 @@ export function RecordControls({
   const isActive = snapshot.desiredRecording
   const paused = snapshot.desiredPaused
   const speech = snapshot.speech
+  const isFileUpload = snapshot.inputSource === 'file'
+  const stopLabel =
+    isFileUpload && isActive
+      ? 'Остановить загрузку аудиофайла'
+      : 'Остановить запись и освободить микрофон'
   const startDisabled =
     blockedReason !== null || snapshot.starting || connecting
 
@@ -124,7 +134,8 @@ export function RecordControls({
             <Icon name="mic" />
           </button>
         )}
-        {isActive && !paused && (
+        {uploadAction}
+        {isActive && !paused && !isFileUpload && (
           <button
             type="button"
             className="btn"
@@ -136,7 +147,7 @@ export function RecordControls({
             Пауза
           </button>
         )}
-        {isActive && paused && (
+        {isActive && paused && !isFileUpload && (
           <button
             type="button"
             className="btn btn--primary"
@@ -153,8 +164,8 @@ export function RecordControls({
             type="button"
             className="btn btn--danger"
             onClick={onStop}
-            aria-label="Остановить запись и освободить микрофон"
-            title="Остановить запись и освободить микрофон"
+            aria-label={stopLabel}
+            title={stopLabel}
           >
             Стоп
           </button>

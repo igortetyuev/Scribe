@@ -11,7 +11,9 @@ import {
   ScribeSocket,
   withDocumentMutation,
   type ScribeSocketSnapshot,
+  type UploadCompleteEvent,
 } from '../audio/scribeSocket'
+import { useAudioUploads } from '../audio/useAudioUploads'
 import {
   describeProofreadError,
   isProofreadInFlight,
@@ -28,6 +30,7 @@ import {
   type ConnectionState,
 } from '../store'
 import type { DocumentDetailOut, UtteranceOut } from '../types'
+import { AudioUploadButton, AudioUploadList } from './AudioUploads'
 import { Icon } from './Icon'
 import { RecordControls } from './RecordControls'
 import { ReplicaItem } from './ReplicaItem'
@@ -124,6 +127,7 @@ function fallbackSnapshot(connection: ConnectionState): ScribeSocketSnapshot {
     connection,
     ready: false,
     recording: false,
+    inputSource: 'microphone',
     documentRecording: false,
     documentPaused: false,
     ownedRecording: false,
@@ -163,6 +167,14 @@ export function ReplicaPane({
   const reprocessRequestRef = useRef(0)
   const [reprocessPending, setReprocessPending] = useState(false)
   const [reprocessError, setReprocessError] = useState<string | null>(null)
+  const uploadCompleteHandlerRef = useRef<
+    ((event: UploadCompleteEvent) => void) | null
+  >(null)
+  const uploads = useAudioUploads(documentId, () => managerRef.current)
+
+  useEffect(() => {
+    uploadCompleteHandlerRef.current = uploads.handleUploadComplete
+  }, [uploads.handleUploadComplete])
 
   useEffect(() => {
     mountedRef.current = true
@@ -195,6 +207,9 @@ export function ReplicaPane({
     setSnapshot(null)
     const manager = new ScribeSocket(documentId, {
       heartbeatMs: 25_000,
+      onUploadComplete: (event) => {
+        uploadCompleteHandlerRef.current?.(event)
+      },
     })
     managerRef.current = manager
     const unsubscribe = manager.subscribe((next) => {
@@ -413,6 +428,13 @@ export function ReplicaPane({
         onPause={() => managerRef.current?.pause()}
         onResume={() => managerRef.current?.resume()}
         onStop={() => managerRef.current?.stop()}
+        uploadAction={
+          <AudioUploadButton
+            onFiles={(files) => {
+              uploads.addFiles(files)
+            }}
+          />
+        }
         extraActions={
           <>
             <ProofreadAction
@@ -434,6 +456,7 @@ export function ReplicaPane({
           </>
         }
       />
+      <AudioUploadList items={uploads.items} />
       {(proofreadError || reprocessError) && (
         <div className="replica-pane__action-errors">
           {proofreadError && (
@@ -462,7 +485,7 @@ export function ReplicaPane({
       >
         {sortedUtterances.length === 0 ? (
           <div className="empty-state replica-list__empty">
-            Реплик пока нет. Нажмите «Начать запись», чтобы добавить первую.
+            Реплик пока нет. Начните запись с микрофона или загрузите аудиофайл.
           </div>
         ) : (
           <ul className="replica-list__items">

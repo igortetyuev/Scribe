@@ -58,6 +58,9 @@ MAX_BINARY_FRAME_BYTES = 32 * 1024
 MAX_TEXT_FRAME_BYTES = 4 * 1024
 RATE_LIMIT_FACTOR = 1.5
 RATE_LIMIT_GRACE_S = 5.0
+UPLOAD_RATE_LIMIT_FACTOR = 8.0
+UPLOAD_RATE_LIMIT_GRACE_S = 10.0
+MAX_UPLOAD_AUDIO_BYTES = PCM_BYTES_PER_SECOND * 2 * 60 * 60
 BACKSTOP_EXTRA_S = 2.0
 LOOPBACK_VITE_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 LOOPBACK_VITE_PORT = 5173
@@ -326,6 +329,8 @@ class RecordingSession:
         owner: ConnectionState,
         config: SessionConfig,
         now: float,
+        input_source: str = "microphone",
+        upload_expected_bytes: int | None = None,
     ) -> None:
         self.doc_id = doc_id
         self.owner = owner
@@ -336,6 +341,10 @@ class RecordingSession:
         self.streaming_supported = config.streaming_supported
         self.pause_s = config.vad_settings.pause_s
         self.auto_pause_s = config.auto_pause_s
+        self.input_source = input_source
+        self.upload_expected_bytes = upload_expected_bytes
+        self.upload_received_bytes = 0
+        self.upload_utterance_ids: list[int] = []
         self.paused = False
         self.active = True
         self.deleted = False
@@ -582,6 +591,43 @@ class ScribingService:
             )
             return
 
+        input_source = payload.get("source", "microphone")
+        expected_bytes_raw = payload.get("expected_bytes")
+        upload_expected_bytes: int | None = None
+        if (
+            not isinstance(input_source, str)
+            or input_source not in {"microphone", "file"}
+        ):
+            await connection.send_event(
+                _error_event("invalid_start", "invalid_input_source")
+            )
+            return
+        if expected_bytes_raw is not None:
+            if (
+                not isinstance(expected_bytes_raw, int)
+                or isinstance(expected_bytes_raw, bool)
+                or expected_bytes_raw <= 0
+            ):
+                await connection.send_event(
+                    _error_event("invalid_start", "invalid_expected_bytes")
+                )
+                return
+            upload_expected_bytes = expected_bytes_raw
+        if input_source == "file":
+            if (
+                upload_expected_bytes is not None
+                and upload_expected_bytes > MAX_UPLOAD_AUDIO_BYTES
+            ):
+                await connection.send_event(
+                    _error_event("upload_too_large", "upload_audio_too_large")
+                )
+                return
+        elif upload_expected_bytes is not None:
+            await connection.send_event(
+                _error_event("invalid_start", "expected_bytes_requires_file_source")
+            )
+            return
+
         doc_id = connection.doc_id
         async with self._doc_lock(doc_id):
             if connection.closed or connection.closing or self._shutting_down:
@@ -631,6 +677,8 @@ class ScribingService:
                 owner=connection,
                 config=config,
                 now=now,
+                input_source=input_source,
+                upload_expected_bytes=upload_expected_bytes,
             )
             self._sessions[doc_id] = session
             session.backstop_task = asyncio.create_task(
@@ -750,6 +798,11 @@ class ScribingService:
                 session.backstop_task = None
                 events = session.segmenter.stop()
                 await self._process_events(session, events)
+                if session.input_source == "file":
+                    self._enqueue_ordered(
+                        doc_id,
+                        partial(self._finish_file_upload, session),
+                    )
                 session.active = False
                 session.paused = False
             if self._sessions.get(doc_id) is session:
@@ -790,13 +843,37 @@ class ScribingService:
                 )
                 return None
             now = self._monotonic()
+            is_file_upload = session.input_source == "file"
+            if is_file_upload:
+                session.upload_received_bytes += len(data)
+                if (
+                    session.upload_expected_bytes is not None
+                    and session.upload_received_bytes > session.upload_expected_bytes
+                ):
+                    await connection.send_event(
+                        _error_event("invalid_audio", "upload_size_mismatch")
+                    )
+                    return 1008
+                if session.upload_received_bytes > MAX_UPLOAD_AUDIO_BYTES:
+                    await connection.send_event(
+                        _error_event("upload_too_large", "upload_audio_too_large")
+                    )
+                    return 1008
             session.rate_bytes += len(data)
             elapsed = max(0.0, now - session.rate_started_at)
-            allowed_bytes = (
-                elapsed * RATE_LIMIT_FACTOR + RATE_LIMIT_GRACE_S
-            ) * PCM_BYTES_PER_SECOND
+            rate_factor = (
+                UPLOAD_RATE_LIMIT_FACTOR if is_file_upload else RATE_LIMIT_FACTOR
+            )
+            grace_s = (
+                UPLOAD_RATE_LIMIT_GRACE_S if is_file_upload else RATE_LIMIT_GRACE_S
+            )
+            allowed_bytes = (elapsed * rate_factor + grace_s) * PCM_BYTES_PER_SECOND
             if session.rate_bytes > allowed_bytes:
-                logger.warning("audio_rate_limit doc_id=%s", doc_id)
+                logger.warning(
+                    "audio_rate_limit doc_id=%s source=%s",
+                    doc_id,
+                    session.input_source,
+                )
                 return 1008
             session.last_audio_at = now
             try:
@@ -1187,6 +1264,16 @@ class ScribingService:
         self._tails[doc_id] = task
         return task
 
+    async def _finish_file_upload(self, session: RecordingSession) -> None:
+        if session.deleted or self._shutting_down:
+            return
+        await session.owner.send_event(
+            {
+                "type": "upload_complete",
+                "utterance_ids": list(session.upload_utterance_ids),
+            }
+        )
+
     async def _finalize_segment(self, job: SegmentJob) -> None:
         session = job.session
         if session.deleted or self._shutting_down:
@@ -1441,6 +1528,11 @@ class ScribingService:
             generation.utterance_id = utterance_id
             generation.text = new_text
             generation.started_once = True
+            if (
+                session.input_source == "file"
+                and utterance_id not in session.upload_utterance_ids
+            ):
+                session.upload_utterance_ids.append(utterance_id)
             self.hub.publish(session.doc_id, event)
             logger.info(
                 "utterance_created doc_id=%s utterance_id=%s seq=%s chars=%s",
