@@ -254,6 +254,71 @@ Both settings are in the «Вычитка» group of the settings UI and in `GET
   - Automatic log-only skips (`proofread_auto_skipped`): `disabled`, `in_progress`, `up_to_date`, `document_empty`, `doc_too_large`, `llm_key_missing`, `document_not_found`. Skips create no utterance row and no error event.
   - Failed proofread rows use the existing error codes such as `doc_too_large`, `llm_key_missing`, `llm_key_unreadable`, `llm_auth`, `llm_bad_request`, `llm_unavailable` (timeouts/rate limits/server errors), `llm_protocol`, `llm_invalid_output`, `conflict`, or `editor_error`; details avoid keys, prompts, transcripts, and document text. Failed rows can be retried once the cause (key, cap, document size) is fixed.
 
+## Multi-provider verification CLI
+
+`server/src/scribe/provider_verify.py` is an operator tool that proves, against real providers, that the editor/replica contract and whole-document proofreading work for each configured LLM provider. It never prints, logs, or persists key material, prompts, document/replica text, model reasoning, or raw provider bodies; the JSON report is recursively scanned for exact key strings before it is written.
+
+### Modes
+
+- `direct` — read-only. Reconstructs the newest applied edited speech replica from the current document, runs the editor contract per provider (must produce at least one non-`noop` operation; never commits), plus a cheap one-block proofread smoke that only proves transport/contract behavior (not whole-document validation). No production mutation.
+- `full` — mutates production. Refuses to start while any utterance across documents is `collecting`/`pending`/`processing` (override: `--allow-in-flight`, recorded in the report). Requires `--state` at CLI validation time (missing `--state` exits with `state_required` before any mutation), because production mutation without a recovery-state path contradicts the runbook's safety expectation. Snapshots settings/key status, writes a mode-0600 recovery state file (settings only, never keys), creates one retained copy of the current document per provider, verifies byte-exact re-export before proofreading, then per provider sequentially: PUT merged settings (only `base_url`, `model`, `max_tokens`, `timeout_s` overridden; prompt/temperature/context preserved), PUT the provider key, require `origin_matches=true`, enqueue proofread on that provider's copy, and poll until the newest proofread utterance is terminal (`applied`/`noop` pass, `failed` fails with capped code/detail). Finally restores the original settings first, then the key (or deletes the DB key when the original state was `env`/`none`), or re-applies a valid `--final-provider` as the deliberate end state. After restoration or final-provider application the verifier reads back `GET /api/settings` and verifies the effective `llm` mapping and key-status semantics (`configured`, `source`, `origin_matches`) against the expected end state; any mismatch or readback failure fails the whole run truthfully with bounded, non-secret details (mismatched field names only — never values, prompts, or key material). Any unexpected failure after the first mutation (transport/JSON/data errors, not just API errors) still triggers the compensating restore/final-provider path and is classified in the report as `internal_error` with the exception class name only. Requires `--confirm-production-mutation`.
+- `restore` — compensating restore from an interrupted run: `python -m scribe.provider_verify --mode restore --state <state-file>`. Restores settings before the key; aborts before any mutation if an original DB key cannot be restored. Verifies the effective end state by readback and fails truthfully on mismatch (`end_state_mismatch` with mismatched field names) or readback error; ordinary transport/JSON/unexpected exceptions are classified in the structured report as bounded `internal_error:<ExceptionClass>` rather than an uncaught traceback.
+
+### Provider profile environment shape
+
+Profiles come only from environment/CLI (placeholders only; never commit real hostnames or key paths):
+
+```bash
+SCRIBE_VERIFY_<NAME>_BASE_URL=http://<provider-host>:<port>/v2
+SCRIBE_VERIFY_<NAME>_MODEL=<exact-case-sensitive-model-id>
+SCRIBE_VERIFY_<NAME>_KEY_FILE=/path/to/key-file
+SCRIBE_VERIFY_RESTORE_KEY_FILE=/path/to/restore-key  # optional explicit restore key
+```
+
+`<NAME>` is the provider name as passed to `--providers`, uppercased with non-alphanumerics replaced by `_` (for example a provider named `alpha-beta` uses `SCRIBE_VERIFY_ALPHA_BETA_*`). Model ids are exact and case-sensitive. For gpt2giga, use the proxy API key, never upstream GigaChat credentials. A missing/unreadable/invalid key file is a provider setup failure with no settings mutation.
+
+### Runbook
+
+```bash
+cd server && uv run python -m scribe.provider_verify \
+  --api-base http://127.0.0.1:18765 \
+  --mode full \
+  --providers <name1>,<name2> \
+  --timeout-s 180 \
+  --max-tokens 8192 \
+  --report ../.tmp/llm-provider-report.json \
+  --state ../.tmp/llm-provider-state.json \
+  --confirm-production-mutation
+```
+
+- `--document-id` wins; otherwise the first row from `GET /api/documents` (UI auto-open order) is used.
+- `--final-provider <name>` must name a provider from `--providers` (validated before any mutation). After all provider validations, that provider's settings and key are re-applied as the deliberate final state and verified by effective-settings readback; if applying it fails or the readback diverges, the run falls back to the compensating restoration path and is marked failed. Default is exact restoration.
+- `--allow-in-flight` overrides the in-flight utterance refusal for exceptional operator use; the default is refusal. Usage is recorded in the report.
+- `--poll-timeout-s` (default: `--timeout-s`) and `--poll-interval-s` (default `2`) control worker terminal-state polling; both must be positive (`invalid_poll_timeout_s`/`invalid_poll_interval_s` otherwise). Raise `--poll-timeout-s` for slow local models (for example qwen) where corrective retries can exceed a single LLM timeout.
+- Exit codes: `0` passed, `1` validation failed, `2` setup/confirmation/redaction error.
+
+### Maintenance window and secret handling
+
+- Run `full` in a maintenance window: LLM settings are global and providers are serialized. The verifier refuses to mutate while any utterance is `collecting`/`pending`/`processing` (abort `in_flight_utterances`, zero mutating calls); use `--allow-in-flight` only for exceptional operator use. Do not run concurrently with recording or automatic proofreading; a proofread enqueue that collides with an in-flight pass returns `proofread_in_progress` (409), which fails that provider and triggers restore.
+- Key files are read once, injected into LLM calls only, and never echoed. The recovery state file is mode 0600 and contains settings but never keys. The report contains provider statuses, durations, copy ids, capped (200 char) error code/detail, op counts, terminal outcomes, restoration state, and copy equality — never keys, key paths, prompts, replica/document text, reasoning, attempts, or raw provider bodies.
+- If the original key source was `db`, the original key must be restorable from a provider-profile key file whose origin matches the original base URL, or from `--restore-key-file`/`SCRIBE_VERIFY_RESTORE_KEY_FILE`; otherwise the run aborts before the first mutation.
+
+### Troubleshooting interpretation
+
+- `restore_key_unavailable` (aborted): original DB key not restorable; supply the matching key file and re-run. No mutation occurred.
+- `in_flight_utterances` (aborted): an utterance was `collecting`/`pending`/`processing`; wait for the queue to drain or use `--allow-in-flight`. No mutation occurred.
+- `final_provider_not_in_providers` (setup error): `--final-provider` did not name a `--providers` entry; no mutation occurred.
+- `state_required` (exit 2): `full` mode requires `--state` (recovery-state path) and `restore` mode requires the state file; no mutation occurred.
+- `end_state_mismatch`: the effective-settings readback after restoration or final-provider application diverged from the expected end state (for example a concurrent/lost update); the report lists bounded mismatched field names only. The whole run fails even if all provider calls passed. Investigate the divergence before re-running.
+- Readback failure during end-state verification (`settings_unavailable`, `internal_error:<ExceptionClass>`, ...): the end state could not be proven; the run fails truthfully and restoration is not reported as successful.
+- `internal_error` (loop or restoration): an unexpected transport/JSON/data failure after the first mutation; the report carries the exception class name only (no message, which may contain URLs/key material). Compensating restoration still runs; check the restoration state before re-running.
+- `copy_fidelity`: copy re-export differs from source export; the provider is not counted as passed and proofread was not enqueued.
+- `key_origin_mismatch`: key bound to a different origin than the provider base URL; no proofread enqueued.
+- `poll_timeout`: operational timeout waiting for the worker terminal state — distinct from an LLM contract failure; restore still occurs.
+- Terminal `failed` rows carry the worker's capped error code/detail (for example `llm_bad_request`, `llm_auth`, `doc_too_large`); `doc_too_large` means the document exceeds `proofread.max_doc_chars` and the cap is never silently raised.
+- `report_redaction_failed`: a loaded key string was detected in the report; the report was not written. Investigate before re-running.
+- Final restore mismatch fails the whole validation even if all provider calls passed; the report's `restoration.verification` block carries the bounded mismatched field names.
+
 ## systemd startup, status, and logs
 
 ```bash

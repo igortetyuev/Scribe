@@ -36,9 +36,17 @@ _MODE_RANK = {mode: rank for rank, mode in enumerate(_STRUCTURED_OUTPUT_MODES)}
 _SAFE_ERROR_TOKEN_RE = re.compile(
     r"^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)*$"
 )
-_UNSUPPORTED_MESSAGE_RE = re.compile(
-    r"\b(?:unsupported|not[\s_-]+support(?:ed)?|does(?:n't|\s+not)\s+support)\b",
+_RESPONSE_FORMAT_TEXT_RE = re.compile(
+    r"\bresponse_format\b|\bjson_schema\b|\bstructured\s+output\b",
     re.IGNORECASE,
+)
+_RESPONSE_FORMAT_NEGATIVE_RE = re.compile(
+    r"\b(?:unsupported|not[\s_-]+support(?:ed)?|unknown|unexpected|unrecognized"
+    r"|additional|extra|invalid)\b",
+    re.IGNORECASE,
+)
+_RESPONSE_FORMAT_CODES = frozenset(
+    {"unsupported_response_format", "invalid_response_format"}
 )
 _structured_output_capability_cache: dict[tuple[str, str], str] = {}
 
@@ -121,30 +129,78 @@ def _safe_error_token(value: object) -> str | None:
     return value
 
 
+def _has_response_format_text_signal(text: str) -> bool:
+    return (
+        _RESPONSE_FORMAT_TEXT_RE.search(text) is not None
+        and _RESPONSE_FORMAT_NEGATIVE_RE.search(text) is not None
+    )
+
+
+def _detail_rejects_response_format(detail: object) -> bool:
+    if isinstance(detail, str):
+        return _has_response_format_text_signal(detail)
+    if not isinstance(detail, list):
+        return False
+    for item in detail:
+        if not isinstance(item, dict):
+            continue
+        loc = item.get("loc")
+        if not isinstance(loc, list):
+            continue
+        if any(part == "response_format" for part in loc if isinstance(part, str)):
+            return True
+    return False
+
+
+def _error_dict_signal(
+    error: dict[str, Any], status: int
+) -> tuple[str | None, str | None, bool]:
+    code = _safe_error_token(error.get("code"))
+    param = _safe_error_token(error.get("param"))
+    unsupported = False
+    if status in {400, 422}:
+        message = error.get("message")
+        unsupported = (
+            code is not None and code.lower() in _RESPONSE_FORMAT_CODES
+        ) or (
+            param is not None
+            and (param == "response_format" or param.startswith("response_format."))
+        ) or (
+            isinstance(message, str) and _has_response_format_text_signal(message)
+        )
+    return code, param, unsupported
+
+
 def _parse_error_diagnostics(status: int, raw: bytes) -> _ErrorDiagnostics:
     if not raw:
         return _ErrorDiagnostics()
+    text = raw.decode("utf-8", errors="replace")
     try:
-        payload = json.loads(raw.decode("utf-8", errors="replace"))
-    except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
-        return _ErrorDiagnostics()
+        payload = json.loads(text)
+    except (json.JSONDecodeError, ValueError):
+        return _ErrorDiagnostics(
+            unsupported_response_format=(
+                status in {400, 422} and _has_response_format_text_signal(text)
+            )
+        )
     if not isinstance(payload, dict):
         return _ErrorDiagnostics()
     error = payload.get("error")
     if not isinstance(error, dict):
-        return _ErrorDiagnostics()
-    code = _safe_error_token(error.get("code"))
-    param = _safe_error_token(error.get("param"))
-    message = error.get("message")
+        detail = payload.get("detail")
+        if isinstance(detail, dict):
+            nested_error = detail.get("error")
+            if isinstance(nested_error, dict):
+                error = nested_error
+    code: str | None = None
+    param: str | None = None
     unsupported = False
-    if status in {400, 422}:
-        unsupported = (
-            code is not None and code.lower() == "unsupported_response_format"
-        ) or (
-            param is not None
-            and (param == "response_format" or param.startswith("response_format."))
-            and isinstance(message, str)
-            and _UNSUPPORTED_MESSAGE_RE.search(message) is not None
+    if isinstance(error, dict):
+        code, param, unsupported = _error_dict_signal(error, status)
+    elif status in {400, 422}:
+        error_text = payload.get("error")
+        unsupported = _detail_rejects_response_format(payload.get("detail")) or (
+            isinstance(error_text, str) and _has_response_format_text_signal(error_text)
         )
     return _ErrorDiagnostics(
         code=code,

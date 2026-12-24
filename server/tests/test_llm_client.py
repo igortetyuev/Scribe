@@ -546,14 +546,275 @@ async def test_response_format_param_and_unsupported_message_without_code_falls_
     assert sleep.calls == []
 
 
-async def test_unsupported_message_without_code_or_param_does_not_fallback() -> None:
+@pytest.mark.parametrize("status", [400, 422])
+async def test_invalid_response_format_code_falls_back(status: int) -> None:
+    requests: list[httpx.Request] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if len(requests) == 1:
+            return httpx.Response(
+                status,
+                json={
+                    "error": {
+                        "code": "invalid_response_format",
+                        "message": "bad response_format",
+                    }
+                },
+            )
+        return _ok()
+
+    client, sleep = _client(handler, structured_output=TEST_STRUCTURED)
+    result = await client.chat_json([{"role": "user", "content": "x"}])
+
+    assert result.content is not None
+    assert len(requests) == 2
+    assert json.loads(requests[1].content)["response_format"]["type"] == "json_schema"
+    assert sleep.calls == []
+
+
+async def test_response_format_param_without_unsupported_wording_falls_back() -> None:
+    requests: list[httpx.Request] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if len(requests) == 1:
+            return httpx.Response(
+                400,
+                json={
+                    "error": {
+                        "code": "invalid_request_error",
+                        "param": "response_format",
+                        "message": "schema anyOf is invalid",
+                    }
+                },
+            )
+        return _ok()
+
+    client, sleep = _client(handler, structured_output=TEST_STRUCTURED)
+    result = await client.chat_json([{"role": "user", "content": "x"}])
+
+    assert result.content is not None
+    assert len(requests) == 2
+    assert json.loads(requests[1].content)["response_format"]["type"] == "json_schema"
+    assert sleep.calls == []
+
+
+async def test_nested_response_format_param_falls_back() -> None:
+    requests: list[httpx.Request] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if len(requests) == 1:
+            return httpx.Response(
+                400,
+                json={
+                    "error": {
+                        "param": "response_format.json_schema.schema",
+                        "message": "invalid schema",
+                    }
+                },
+            )
+        return _ok()
+
+    client, sleep = _client(handler, structured_output=TEST_STRUCTURED)
+    result = await client.chat_json([{"role": "user", "content": "x"}])
+
+    assert result.content is not None
+    assert len(requests) == 2
+    assert json.loads(requests[1].content)["response_format"]["type"] == "json_schema"
+    assert sleep.calls == []
+
+
+async def test_fastapi_detail_list_with_response_format_loc_falls_back() -> None:
+    requests: list[httpx.Request] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if len(requests) == 1:
+            return httpx.Response(
+                422,
+                json={
+                    "detail": [
+                        {
+                            "loc": ["body", "response_format"],
+                            "msg": "field required",
+                            "type": "missing",
+                        }
+                    ]
+                },
+            )
+        return _ok()
+
+    client, sleep = _client(handler, structured_output=TEST_STRUCTURED)
+    result = await client.chat_json([{"role": "user", "content": "x"}])
+
+    assert result.content is not None
+    assert len(requests) == 2
+    assert json.loads(requests[1].content)["response_format"]["type"] == "json_schema"
+    assert sleep.calls == []
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        json.dumps({"detail": "response_format is not supported"}).encode(),
+        json.dumps({"error": "unknown field response_format"}).encode(),
+        b"response_format is not supported",
+    ],
+)
+async def test_textual_response_format_rejection_falls_back(content: bytes) -> None:
+    requests: list[httpx.Request] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if len(requests) == 1:
+            return httpx.Response(400, content=content)
+        return _ok()
+
+    client, sleep = _client(handler, structured_output=TEST_STRUCTURED)
+    result = await client.chat_json([{"role": "user", "content": "x"}])
+
+    assert result.content is not None
+    assert len(requests) == 2
+    assert json.loads(requests[1].content)["response_format"]["type"] == "json_schema"
+    assert sleep.calls == []
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "json_schema is not supported",
+        "structured output is invalid",
+        "json_schema unexpected field",
+    ],
+)
+async def test_json_schema_and_structured_output_text_rejection_falls_back(
+    text: str,
+) -> None:
+    requests: list[httpx.Request] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if len(requests) == 1:
+            return httpx.Response(400, content=text.encode())
+        return _ok()
+
+    client, sleep = _client(handler, structured_output=TEST_STRUCTURED)
+    result = await client.chat_json([{"role": "user", "content": "x"}])
+
+    assert result.content is not None
+    assert len(requests) == 2
+    assert sleep.calls == []
+
+
+async def test_textual_fallback_redacts_provider_text(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    secret = "SECRET response_format is not supported sk-test-client-key"
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(400, content=secret.encode())
+
+    client, sleep = _client(handler, structured_output=TEST_STRUCTURED)
+    with caplog.at_level(logging.DEBUG), pytest.raises(LlmError) as exc_info:
+        await client.chat_json([{"role": "user", "content": "x"}])
+
+    error = exc_info.value
+    assert error.code == "llm_bad_request"
+    assert secret not in str(error)
+    assert "sk-test-client-key" not in str(error)
+    assert secret not in caplog.text
+    assert "sk-test-client-key" not in caplog.text
+    assert sleep.calls == []
+
+
+async def test_messages_param_with_unsupported_wording_does_not_fallback() -> None:
     requests: list[httpx.Request] = []
 
     async def handler(request: httpx.Request) -> httpx.Response:
         requests.append(request)
         return httpx.Response(
             400,
-            json={"error": {"message": "unsupported response_format type"}},
+            json={
+                "error": {
+                    "code": "invalid_request_error",
+                    "param": "messages",
+                    "message": "unsupported content type",
+                }
+            },
+        )
+
+    client, sleep = _client(handler, structured_output=TEST_STRUCTURED)
+    with pytest.raises(LlmError) as exc_info:
+        await client.chat_json([{"role": "user", "content": "x"}])
+
+    assert exc_info.value.code == "llm_bad_request"
+    assert exc_info.value.detail == "http_400 invalid_request_error messages"
+    assert len(requests) == 1
+    assert sleep.calls == []
+
+
+async def test_generic_invalid_request_does_not_fallback() -> None:
+    requests: list[httpx.Request] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(
+            400,
+            json={
+                "error": {
+                    "code": "invalid_request_error",
+                    "message": "bad request",
+                }
+            },
+        )
+
+    client, sleep = _client(handler, structured_output=TEST_STRUCTURED)
+    with pytest.raises(LlmError) as exc_info:
+        await client.chat_json([{"role": "user", "content": "x"}])
+
+    assert exc_info.value.code == "llm_bad_request"
+    assert exc_info.value.detail == "http_400 invalid_request_error"
+    assert len(requests) == 1
+    assert sleep.calls == []
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        b"response_format accepted",
+        b"invalid request",
+        b"the request was processed",
+    ],
+)
+async def test_text_without_negative_response_format_signal_does_not_fallback(
+    content: bytes,
+) -> None:
+    requests: list[httpx.Request] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(400, content=content)
+
+    client, sleep = _client(handler, structured_output=TEST_STRUCTURED)
+    with pytest.raises(LlmError) as exc_info:
+        await client.chat_json([{"role": "user", "content": "x"}])
+
+    assert exc_info.value.code == "llm_bad_request"
+    assert exc_info.value.detail == "http_400"
+    assert len(requests) == 1
+    assert sleep.calls == []
+
+
+async def test_error_message_without_negative_keyword_pair_does_not_fallback() -> None:
+    requests: list[httpx.Request] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(
+            400,
+            json={"error": {"message": "response_format type accepted"}},
         )
 
     client, sleep = _client(handler, structured_output=TEST_STRUCTURED)
@@ -566,21 +827,155 @@ async def test_unsupported_message_without_code_or_param_does_not_fallback() -> 
     assert sleep.calls == []
 
 
+async def test_error_message_with_keyword_and_negative_falls_back() -> None:
+    requests: list[httpx.Request] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if len(requests) == 1:
+            return httpx.Response(
+                400,
+                json={"error": {"message": "response_format is not supported"}},
+            )
+        return _ok()
+
+    client, sleep = _client(handler, structured_output=TEST_STRUCTURED)
+    result = await client.chat_json([{"role": "user", "content": "x"}])
+
+    assert result.content is not None
+    assert len(requests) == 2
+    assert json.loads(requests[1].content)["response_format"]["type"] == "json_schema"
+    assert sleep.calls == []
+
+
+async def test_nested_detail_error_gpt2giga_shape_falls_back() -> None:
+    requests: list[httpx.Request] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if len(requests) == 1:
+            return httpx.Response(
+                400,
+                json={
+                    "detail": {
+                        "error": {
+                            "message": (
+                                "GigaChat does not support response_format."
+                                "type='json_object'. Use response_format."
+                                "type='json_schema' with a schema."
+                            ),
+                            "type": "invalid_request_error",
+                            "param": "response_format.type",
+                            "code": "unsupported_response_format",
+                        }
+                    }
+                },
+            )
+        return _ok()
+
+    client, sleep = _client(handler, structured_output=TEST_STRUCTURED)
+    result = await client.chat_json([{"role": "user", "content": "x"}])
+
+    assert result.content is not None
+    assert len(requests) == 2
+    assert json.loads(requests[1].content)["response_format"]["type"] == "json_schema"
+    assert sleep.calls == []
+
+
+async def test_nested_detail_error_param_only_falls_back() -> None:
+    requests: list[httpx.Request] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if len(requests) == 1:
+            return httpx.Response(
+                400,
+                json={
+                    "detail": {
+                        "error": {
+                            "message": "bad request",
+                            "param": "response_format.type",
+                        }
+                    }
+                },
+            )
+        return _ok()
+
+    client, sleep = _client(handler, structured_output=TEST_STRUCTURED)
+    result = await client.chat_json([{"role": "user", "content": "x"}])
+
+    assert result.content is not None
+    assert len(requests) == 2
+    assert json.loads(requests[1].content)["response_format"]["type"] == "json_schema"
+    assert sleep.calls == []
+
+
+async def test_nested_detail_error_non_format_param_does_not_fallback() -> None:
+    requests: list[httpx.Request] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(
+            400,
+            json={
+                "detail": {
+                    "error": {
+                        "message": "bad request",
+                        "param": "model",
+                        "code": "model_not_found",
+                    }
+                }
+            },
+        )
+
+    client, sleep = _client(handler, structured_output=TEST_STRUCTURED)
+    with pytest.raises(LlmError) as exc_info:
+        await client.chat_json([{"role": "user", "content": "x"}])
+
+    error = exc_info.value
+    assert error.code == "llm_bad_request"
+    assert error.detail == "http_400 model_not_found model"
+    assert len(requests) == 1
+    assert sleep.calls == []
+
+
+async def test_nested_detail_error_redacts_provider_text(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    secret = "SECRET GigaChat message sk-test-client-key"
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            400,
+            json={
+                "detail": {
+                    "error": {
+                        "message": secret,
+                        "param": "response_format.type",
+                        "code": "unsupported_response_format",
+                    }
+                }
+            },
+        )
+
+    client, sleep = _client(handler, structured_output=TEST_STRUCTURED)
+    with caplog.at_level(logging.DEBUG), pytest.raises(LlmError) as exc_info:
+        await client.chat_json([{"role": "user", "content": "x"}])
+
+    error = exc_info.value
+    assert error.code == "llm_bad_request"
+    assert secret not in str(error)
+    assert "sk-test-client-key" not in str(error)
+    assert secret not in caplog.text
+    assert "sk-test-client-key" not in caplog.text
+    assert sleep.calls == []
+
+
 @pytest.mark.parametrize(
     "content",
     [
         b"",
         b"<html><body>Bad Request</body></html>",
-        json.dumps(
-            {
-                "detail": [
-                    {
-                        "loc": ["body", "response_format"],
-                        "msg": "unsupported response_format type",
-                    }
-                ]
-            }
-        ).encode(),
     ],
 )
 async def test_empty_html_or_fastapi_error_body_has_status_only_detail(
@@ -609,11 +1004,11 @@ async def test_empty_html_or_fastapi_error_body_has_status_only_detail(
             {
                 "error": {
                     "code": "unsupported format / sk-test-client-key@example.com",
-                    "param": "response_format.type",
+                    "param": "max_tokens",
                     "message": "bad request",
                 }
             },
-            "http_400 response_format.type",
+            "http_400 max_tokens",
         ),
         (
             {

@@ -303,6 +303,135 @@ describe('ReplicaItem proofread rows', () => {
     expect(markup).not.toContain('disabled')
   })
 
+  it('renders a specific message and safe detail for llm_bad_request', () => {
+    const markup = renderToStaticMarkup(
+      createElement(ReplicaItem, {
+        utterance: makeUtterance({
+          status: 'failed',
+          error_code: 'llm_bad_request',
+          error_detail: 'model not found',
+        }),
+        selected: false,
+        onSelect: () => undefined,
+      }),
+    )
+    expect(markup).toContain('Запрос отклонён')
+    expect(markup).not.toContain('Ошибка обработки.')
+    expect(markup).toContain('model not found')
+  })
+
+  it('renders a specific message and detail for llm_unavailable', () => {
+    const markup = renderToStaticMarkup(
+      createElement(ReplicaItem, {
+        utterance: makeUtterance({
+          status: 'failed',
+          error_code: 'llm_unavailable',
+          error_detail: 'connection refused',
+        }),
+        selected: false,
+        onSelect: () => undefined,
+      }),
+    )
+    expect(markup).toContain('Эндпоинт недоступен')
+    expect(markup).toContain('connection refused')
+  })
+
+  it('renders a specific message and detail for llm_protocol', () => {
+    const markup = renderToStaticMarkup(
+      createElement(ReplicaItem, {
+        utterance: makeUtterance({
+          status: 'failed',
+          error_code: 'llm_protocol',
+          error_detail: 'unexpected chunk shape',
+        }),
+        selected: false,
+        onSelect: () => undefined,
+      }),
+    )
+    expect(markup).toContain('неожиданный формат протокола')
+    expect(markup).toContain('unexpected chunk shape')
+  })
+
+  it('bounds long error detail to 160 characters', () => {
+    const markup = renderToStaticMarkup(
+      createElement(ReplicaItem, {
+        utterance: makeUtterance({
+          status: 'failed',
+          error_code: 'llm_bad_request',
+          error_detail: 'x'.repeat(200),
+        }),
+        selected: false,
+        onSelect: () => undefined,
+      }),
+    )
+    expect(markup).toContain('x'.repeat(160))
+    expect(markup).not.toContain('x'.repeat(161))
+  })
+
+  it('renders a specific message without detail for conflict', () => {
+    const markup = renderToStaticMarkup(
+      createElement(ReplicaItem, {
+        utterance: makeUtterance({
+          status: 'failed',
+          error_code: 'conflict',
+          error_detail: 'version changed during processing',
+        }),
+        selected: false,
+        onSelect: () => undefined,
+      }),
+    )
+    expect(markup).toContain('Документ изменился во время обработки.')
+    expect(markup).not.toContain('version changed during processing')
+  })
+
+  it('renders a specific message without detail for editor_error', () => {
+    const markup = renderToStaticMarkup(
+      createElement(ReplicaItem, {
+        utterance: makeUtterance({
+          status: 'failed',
+          error_code: 'editor_error',
+          error_detail: 'internal traceback text',
+        }),
+        selected: false,
+        onSelect: () => undefined,
+      }),
+    )
+    expect(markup).toContain('Внутренняя ошибка обработки.')
+    expect(markup).not.toContain('internal traceback text')
+  })
+
+  it('renders a specific message without detail for llm_key_unreadable', () => {
+    const markup = renderToStaticMarkup(
+      createElement(ReplicaItem, {
+        utterance: makeUtterance({
+          status: 'failed',
+          error_code: 'llm_key_unreadable',
+          error_detail: 'key material snippet',
+        }),
+        selected: false,
+        onSelect: () => undefined,
+      }),
+    )
+    expect(markup).toContain('расшифровать')
+    expect(markup).not.toContain('key material snippet')
+  })
+
+  it('falls back to the generic message without detail for unknown codes', () => {
+    const markup = renderToStaticMarkup(
+      createElement(ReplicaItem, {
+        utterance: makeUtterance({
+          status: 'failed',
+          error_code: 'mystery_code',
+          error_detail: 'some detail',
+        }),
+        selected: false,
+        onSelect: () => undefined,
+      }),
+    )
+    expect(markup).toContain('Ошибка обработки.')
+    expect(markup).not.toContain('some detail')
+  })
+
   it('preserves the disabled retry state for a failed proofread row', () => {
     const markup = renderToStaticMarkup(
       createElement(ReplicaItem, {

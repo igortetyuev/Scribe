@@ -38,11 +38,41 @@ const FAILED_MESSAGES: Record<string, string> = {
   llm_failed: 'Не удалось получить ответ LLM.',
   llm_invalid_output: 'Некорректный ответ LLM.',
   llm_timeout: 'Превышено время ожидания LLM.',
+  llm_bad_request:
+    'Запрос отклонён. Проверьте точное имя модели, совместимость эндпоинта и лимиты.',
+  llm_unavailable: 'Эндпоинт недоступен или не отвечает.',
+  llm_protocol: 'Эндпоинт вернул неожиданный формат протокола.',
+  llm_key_unreadable: 'Сохранённый ключ не удалось расшифровать или прочитать.',
   invalid_operation: 'Операция LLM отклонена.',
   stt_failed: 'Не удалось распознать речь.',
   stt_auth: 'Ошибка авторизации STT.',
   doc_too_large:
     'Документ слишком большой для вычитки. Увеличьте лимит в настройках.',
+  conflict: 'Документ изменился во время обработки.',
+  editor_error: 'Внутренняя ошибка обработки.',
+}
+
+const DETAIL_LIMIT = 160
+const DETAIL_CODES = new Set([
+  'llm_bad_request',
+  'llm_unavailable',
+  'llm_protocol',
+])
+
+function formatFailureDetail(
+  errorCode: string | null,
+  errorDetail: string | null,
+): string | null {
+  if (!errorCode || !DETAIL_CODES.has(errorCode) || !errorDetail) {
+    return null
+  }
+  const trimmed = errorDetail.trim()
+  if (!trimmed) {
+    return null
+  }
+  return trimmed.length > DETAIL_LIMIT
+    ? `${trimmed.slice(0, DETAIL_LIMIT)}…`
+    : trimmed
 }
 
 export function formatUtteranceTime(iso: string | null | undefined): string {
@@ -72,6 +102,10 @@ export function ReplicaItem({
   const failedMessage = utterance.error_code
     ? (FAILED_MESSAGES[utterance.error_code] ?? 'Ошибка обработки.')
     : null
+  const failureDetail = formatFailureDetail(
+    utterance.error_code,
+    utterance.error_detail,
+  )
 
   return (
     <li
@@ -130,7 +164,10 @@ export function ReplicaItem({
         )}
       </div>
       {isFailed && failedMessage && (
-        <div className="replica-item__failure-note">{failedMessage}</div>
+        <div className="replica-item__failure-note">
+          {failedMessage}
+          {failureDetail ? ` ${failureDetail}` : ''}
+        </div>
       )}
       {retryError && (
         <div className="error-text replica-item__error" role="alert">
