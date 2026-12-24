@@ -14,6 +14,7 @@ import type {
   ManualOpRequest,
   RestoreRequest,
   SettingsUpdate,
+  TextUtteranceCreateRequest,
   VersionOut,
 } from './types'
 
@@ -59,6 +60,10 @@ const ERROR_MESSAGES: Record<string, string> = {
   document_too_large: 'Документ слишком большой (максимум 1 000 000 символов).',
   block_too_large: 'Блок слишком большой.',
   invalid_document_text: 'Текст документа содержит недопустимые символы.',
+  utterance_text_required: 'Введите текст реплики.',
+  utterance_text_too_large:
+    'Текст реплики слишком длинный (максимум 20 000 символов).',
+  invalid_utterance_text: 'Текст реплики содержит недопустимые символы.',
   invalid_api_key: 'Некорректный ключ API.',
   secret_key_not_configured:
     'Сервер не настроен для хранения ключей (не задан SCRIBE_SECRET_KEY).',
@@ -289,6 +294,18 @@ export async function restoreVersion(
       signal,
     },
   )
+}
+
+export async function createTextUtterance(
+  documentId: number,
+  payload: TextUtteranceCreateRequest,
+  signal?: AbortSignal,
+): Promise<DocumentDetailOut> {
+  return apiFetch<DocumentDetailOut>(`/api/documents/${documentId}/utterances`, {
+    method: 'POST',
+    body: payload,
+    signal,
+  })
 }
 
 export async function retryUtterance(

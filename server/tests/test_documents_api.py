@@ -803,3 +803,61 @@ async def test_concurrent_commit_unit_simulated_exactly_one_cas_winner(
         {"op": "delete", "id": block_id, "base_version_id": v0}
     )
     assert parsed.root.op == "delete"
+
+
+async def test_create_text_utterance_enqueues_typed_text_as_speech(
+    client: AsyncClient,
+) -> None:
+    created = await _create_document(client, "Typed input")
+    doc_id = created["id"]
+
+    response = await client.post(
+        f"/api/documents/{doc_id}/utterances",
+        headers=JSON_HEADERS,
+        json={"text": "  Первая строка" + "\r\n" + "Вторая строка  "},
+    )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert len(body["utterances"]) == 1
+    row = body["utterances"][0]
+    assert row["document_id"] == doc_id
+    assert row["seq"] == 1
+    assert row["kind"] == "speech"
+    assert row["status"] == "pending"
+    assert row["text"] == "Первая строка" + "\n" + "Вторая строка"
+    assert row["started_at"] is not None
+    assert row["ended_at"] is not None
+
+    missing = await client.post(
+        "/api/documents/999999/utterances",
+        headers=JSON_HEADERS,
+        json={"text": "текст"},
+    )
+    assert missing.status_code == 404
+    assert missing.json()["detail"]["code"] == "document_not_found"
+
+
+async def test_create_text_utterance_validation(
+    client: AsyncClient,
+) -> None:
+    created = await _create_document(client, "Typed validation")
+    doc_id = created["id"]
+
+    cases = [
+        ("   \n\t  ", "utterance_text_required"),
+        ("x" * 20_001, "utterance_text_too_large"),
+        ("bad\x01text", "invalid_utterance_text"),
+    ]
+    for text, code in cases:
+        response = await client.post(
+            f"/api/documents/{doc_id}/utterances",
+            headers=JSON_HEADERS,
+            json={"text": text},
+        )
+        assert response.status_code == 422
+        assert response.json()["detail"]["code"] == code
+
+    detail = await client.get(f"/api/documents/{doc_id}")
+    assert detail.status_code == 200
+    assert detail.json()["utterances"] == []

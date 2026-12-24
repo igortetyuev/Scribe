@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import {
   ApiError,
+  createTextUtterance,
   describeApiError,
   proofreadDocument,
   withBasePath,
@@ -94,5 +95,36 @@ describe('proofreadDocument', () => {
     )
     expect(displayed).not.toContain('secret raw backend body')
     expect(displayed).not.toContain('unknown_proofread_error')
+  })
+})
+
+describe('createTextUtterance', () => {
+  it('posts typed text to the utterances endpoint', async () => {
+    const detail = { id: 42, utterances: [] } as unknown as DocumentDetailOut
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify(detail), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    const controller = new AbortController()
+
+    const result = await createTextUtterance(
+      42,
+      { text: 'текстовая реплика' },
+      controller.signal,
+    )
+
+    expect(result).toEqual(detail)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit]
+    expect(url).toBe(withBasePath('/api/documents/42/utterances'))
+    expect(init.method).toBe('POST')
+    expect(init.body).toBe(JSON.stringify({ text: 'текстовая реплика' }))
+    expect(init.signal).toBe(controller.signal)
+    const headers = new Headers(init.headers)
+    expect(headers.get('X-Scribe')).toBe('1')
+    expect(headers.get('Content-Type')).toBe('application/json')
   })
 })

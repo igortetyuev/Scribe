@@ -490,6 +490,17 @@ textarea:focus-visible {
   width: min(100%, 860px);
 }
 
+.modal--text-utterance {
+  width: min(100%, 640px);
+}
+
+.text-utterance-dialog__field textarea {
+  min-height: 180px;
+  font-family: inherit;
+  font-size: 0.94rem;
+  line-height: 1.45;
+}
+
 .modal__header,
 .modal__footer {
   display: flex;

@@ -53,7 +53,7 @@ from scribe.stt.segmenter import Segmenter, SegmenterEvent
 logger = logging.getLogger(__name__)
 
 PCM_BYTES_PER_SECOND = SAMPLE_RATE * BYTES_PER_SAMPLE
-MAX_UTTERANCE_CHARS = 20_000
+MAX_UTTERANCE_CHARS = documents_service.MAX_UTTERANCE_CHARS
 MAX_BINARY_FRAME_BYTES = 32 * 1024
 MAX_TEXT_FRAME_BYTES = 4 * 1024
 RATE_LIMIT_FACTOR = 1.5

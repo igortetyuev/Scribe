@@ -19,6 +19,7 @@ from scribe.doc.blocks import (
     Block,
     BlockDocument,
     export_markdown,
+    normalize_text,
     parse_markdown,
     parse_text,
     reconcile,
@@ -37,6 +38,7 @@ logger = logging.getLogger(__name__)
 
 EDIT_LEASE_TTL_SECONDS = 30.0
 MAX_TITLE_LENGTH = 200
+MAX_UTTERANCE_CHARS = 20_000
 
 
 class DocumentNotFoundError(LookupError):
@@ -84,6 +86,19 @@ def validate_filename(filename: str) -> str:
         raise DocumentValidationError("filename_required")
     _check_controls(filename, "invalid_filename")
     return filename
+
+
+def validate_utterance_text(text: str) -> str:
+    try:
+        normalized = normalize_text(text)
+    except ValueError as exc:
+        raise DocumentValidationError("invalid_utterance_text") from exc
+    normalized = normalized.strip()
+    if not normalized:
+        raise DocumentValidationError("utterance_text_required")
+    if len(normalized) > MAX_UTTERANCE_CHARS:
+        raise DocumentValidationError("utterance_text_too_large")
+    return normalized
 
 
 def title_from_filename(filename: str) -> str:
@@ -212,6 +227,12 @@ class RestoreRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     base_version_id: int | None = Field(default=None, ge=1)
+
+
+class TextUtteranceCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    text: str
 
 
 class DocumentOut(BaseModel):

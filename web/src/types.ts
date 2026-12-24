@@ -110,6 +110,10 @@ export interface RestoreRequest {
   base_version_id?: number | null
 }
 
+export interface TextUtteranceCreateRequest {
+  text: string
+}
+
 export interface LeaseOut {
   document_id: number
   active: boolean

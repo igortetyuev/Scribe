@@ -217,6 +217,20 @@ async def rest_get(app: Any, path: str) -> Any:
         return response
 
 
+async def post_text_utterance(app: Any, doc_id: int, text: str) -> Any:
+    transport = ASGITransport(app=app)
+    async with AsyncClient(
+        transport=transport, base_url="http://127.0.0.1"
+    ) as client:
+        response = await client.post(
+            f"/api/documents/{doc_id}/utterances",
+            json={"text": text},
+            headers=JSON_HEADERS,
+        )
+        assert response.status_code == 200, response.text
+        return response
+
+
 async def speak_segment(
     client: WSClient, clock: FakeClock, *, speech_s: float = 1.0
 ) -> None:
@@ -784,4 +798,50 @@ async def test_pipeline_auto_proofread_after_pause_preserves_transcripts(
     await client.receive_until(
         lambda ev: ev["type"] == "state" and ev["recording"] is False
     )
+    await client.disconnect()
+
+
+async def test_pipeline_text_input_uses_speech_processing_pipeline(
+    pipeline: dict[str, Any],
+) -> None:
+    app = pipeline["app"]
+    editor: PipelineEditor = pipeline["editor"]
+
+    doc_id = await create_document_rest(app, "pipeline-text-input-e2e")
+    client, _ = await open_ws(app, doc_id)
+
+    await post_text_utterance(
+        app, doc_id, "  первое решение принято единогласно  "
+    )
+    first_applied = await client.receive_until(
+        lambda ev: ev["type"] == "utterance"
+        and ev.get("kind") == "speech"
+        and ev["status"] == "applied",
+        timeout=5.0,
+    )
+    assert first_applied["text"] == "первое решение принято единогласно"
+
+    await post_text_utterance(app, doc_id, "второе решение принято единогласно")
+    second_seen: list[dict[str, Any]] = []
+    second_applied = await client.receive_until(
+        lambda ev: ev["type"] == "utterance"
+        and ev.get("kind") == "speech"
+        and ev["status"] == "applied"
+        and ev["text"] == "второе решение принято единогласно",
+        timeout=5.0,
+        seen=second_seen,
+    )
+    assert second_applied["version_id"] is not None
+    assert any(event["type"] == "version" for event in second_seen)
+
+    assert [call["replica"] for call in editor.calls[:2]] == [
+        "первое решение принято единогласно",
+        "второе решение принято единогласно",
+    ]
+    assert editor.calls[1]["recent"] == ["первое решение принято единогласно"]
+
+    exported = await rest_get(app, f"/api/documents/{doc_id}/export")
+    assert "Первое решение зафиксировано" in exported.text
+    assert "Второе решение зафиксировано" in exported.text
+
     await client.disconnect()

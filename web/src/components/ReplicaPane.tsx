@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState, type FormEvent } from 'react'
 
 import {
   ApiError,
+  createTextUtterance,
   describeApiError,
   proofreadDocument,
   reprocessDocument,
@@ -154,6 +155,7 @@ export function ReplicaPane({
   const managerRef = useRef<ScribeSocket | null>(null)
   const mountedRef = useRef(true)
   const listRef = useRef<HTMLDivElement>(null)
+  const textAreaRef = useRef<HTMLTextAreaElement>(null)
   const nearBottomRef = useRef(true)
   const lastItemKeyRef = useRef('')
   const [snapshot, setSnapshot] = useState<ScribeSocketSnapshot | null>(null)
@@ -167,6 +169,12 @@ export function ReplicaPane({
   const reprocessRequestRef = useRef(0)
   const [reprocessPending, setReprocessPending] = useState(false)
   const [reprocessError, setReprocessError] = useState<string | null>(null)
+  const textSubmitLockRef = useRef(false)
+  const textRequestRef = useRef(0)
+  const [textDialogOpen, setTextDialogOpen] = useState(false)
+  const [textDraft, setTextDraft] = useState('')
+  const [textSubmitPending, setTextSubmitPending] = useState(false)
+  const [textSubmitError, setTextSubmitError] = useState<string | null>(null)
   const uploadCompleteHandlerRef = useRef<
     ((event: UploadCompleteEvent) => void) | null
   >(null)
@@ -194,6 +202,12 @@ export function ReplicaPane({
     reprocessLockRef.current = false
     setReprocessPending(false)
     setReprocessError(null)
+    textRequestRef.current += 1
+    textSubmitLockRef.current = false
+    setTextDialogOpen(false)
+    setTextDraft('')
+    setTextSubmitPending(false)
+    setTextSubmitError(null)
     nearBottomRef.current = true
     lastItemKeyRef.current = ''
   }, [documentId])
@@ -255,6 +269,20 @@ export function ReplicaPane({
     }
   }, [lastItemKey])
 
+  useEffect(() => {
+    if (!textDialogOpen) {
+      return
+    }
+    textAreaRef.current?.focus()
+    function handleKeyDown(event: globalThis.KeyboardEvent): void {
+      if (event.key === 'Escape' && !textSubmitPending) {
+        resetTextDialog()
+      }
+    }
+    window.addEventListener('keydown', handleKeyDown)
+    return () => window.removeEventListener('keydown', handleKeyDown)
+  }, [textDialogOpen, textSubmitPending])
+
   function handleListScroll(): void {
     const el = listRef.current
     if (!el) {
@@ -270,6 +298,67 @@ export function ReplicaPane({
       onSelectUtterance(next)
     } else {
       selectUtterance(next)
+    }
+  }
+
+  function resetTextDialog(): void {
+    setTextDialogOpen(false)
+    setTextDraft('')
+    setTextSubmitError(null)
+  }
+
+  function openTextDialog(): void {
+    if (textSubmitLockRef.current) {
+      return
+    }
+    setTextDraft('')
+    setTextSubmitError(null)
+    setTextDialogOpen(true)
+  }
+
+  async function handleTextSubmit(
+    event: FormEvent<HTMLFormElement>,
+  ): Promise<void> {
+    event.preventDefault()
+    if (documentId === null || textSubmitLockRef.current) {
+      return
+    }
+    const text = textDraft.trim()
+    if (!text) {
+      setTextSubmitError('Введите текст реплики.')
+      return
+    }
+    const targetDocumentId = documentId
+    const requestId = textRequestRef.current + 1
+    textRequestRef.current = requestId
+    textSubmitLockRef.current = true
+    setTextSubmitPending(true)
+    setTextSubmitError(null)
+    try {
+      const updated = await withDocumentMutation(targetDocumentId, () =>
+        createTextUtterance(targetDocumentId, { text }),
+      )
+      if (currentDocument.get()?.id === targetDocumentId) {
+        setCurrentDocument(updated)
+        if (mountedRef.current && textRequestRef.current === requestId) {
+          resetTextDialog()
+        }
+      }
+    } catch (err) {
+      if (
+        mountedRef.current &&
+        textRequestRef.current === requestId &&
+        currentDocument.get()?.id === targetDocumentId
+      ) {
+        setTextSubmitError(describeApiError(err))
+      }
+    } finally {
+      if (textRequestRef.current === requestId) {
+        textSubmitLockRef.current = false
+        if (mountedRef.current) {
+          setTextSubmitPending(false)
+        }
+      }
     }
   }
 
@@ -437,6 +526,16 @@ export function ReplicaPane({
         }
         extraActions={
           <>
+            <button
+              type="button"
+              className="btn btn--icon text-utterance-action__button"
+              disabled={textSubmitPending}
+              title="Добавить текстовую реплику"
+              aria-label="Добавить текстовую реплику"
+              onClick={openTextDialog}
+            >
+              <Icon name="pencil" />
+            </button>
             <ProofreadAction
               disabled={
                 proofreadPending || isProofreadInFlight(utterances)
@@ -505,6 +604,71 @@ export function ReplicaPane({
           </ul>
         )}
       </div>
+      {textDialogOpen && (
+        <div
+          className="modal-backdrop"
+          role="presentation"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget && !textSubmitPending) {
+              resetTextDialog()
+            }
+          }}
+        >
+          <div
+            className="modal modal--text-utterance"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="text-utterance-title"
+          >
+            <div className="modal__header">
+              <h2 id="text-utterance-title">Текстовая реплика</h2>
+            </div>
+            <div className="modal__body">
+              <form
+                id="text-utterance-form"
+                onSubmit={(event) => {
+                  void handleTextSubmit(event)
+                }}
+              >
+                <label className="field text-utterance-dialog__field">
+                  <span>Текст реплики</span>
+                  <textarea
+                    ref={textAreaRef}
+                    value={textDraft}
+                    onChange={(event) => setTextDraft(event.currentTarget.value)}
+                    rows={9}
+                    disabled={textSubmitPending}
+                    placeholder="Введите текст, который нужно обработать как речь"
+                  />
+                </label>
+              </form>
+              {textSubmitError && (
+                <div className="error-text" role="alert">
+                  {textSubmitError}
+                </div>
+              )}
+            </div>
+            <div className="modal__footer">
+              <button
+                type="button"
+                className="btn btn--ghost"
+                onClick={resetTextDialog}
+                disabled={textSubmitPending}
+              >
+                Отменить
+              </button>
+              <button
+                type="submit"
+                form="text-utterance-form"
+                className="btn btn--primary"
+                disabled={textSubmitPending || !textDraft.trim()}
+              >
+                {textSubmitPending ? 'Отправка…' : 'Отправить'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   )
 }

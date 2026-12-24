@@ -26,6 +26,7 @@ from scribe.services.documents import (
     LeaseOut,
     ManualOpRequest,
     RestoreRequest,
+    TextUtteranceCreateRequest,
     UtteranceNotFoundError,
     VersionNotFoundError,
     VersionOut,
@@ -256,6 +257,30 @@ async def reprocess_document(
     enqueued = False
     try:
         await worker_service.enqueue_reprocess(session, doc_id, wake=False)
+        enqueued = True
+        detail = await documents_service.get_document_detail_response(session, doc_id)
+    except Exception as exc:
+        _raise_http(exc)
+    finally:
+        if enqueued:
+            worker_service.wake_document(doc_id)
+    return detail
+
+
+@router.post("/{doc_id}/utterances", response_model=DocumentDetailOut)
+async def create_text_utterance(
+    doc_id: int,
+    payload: TextUtteranceCreateRequest,
+    session: SessionDep,
+) -> DocumentDetailOut:
+    enqueued = False
+    try:
+        await worker_service.enqueue_text_utterance(
+            session,
+            doc_id,
+            payload.text,
+            wake=False,
+        )
         enqueued = True
         detail = await documents_service.get_document_detail_response(session, doc_id)
     except Exception as exc:

@@ -1909,6 +1909,54 @@ async def _auto_proofread_skip(
     return reason
 
 
+async def enqueue_text_utterance(
+    session: AsyncSession,
+    doc_id: int,
+    text: str,
+    *,
+    manager: WorkerManager | None = None,
+    hub: Hub | None = None,
+    wake: bool = True,
+) -> Utterance:
+    """Create one pending typed utterance, broadcast, and optionally wake."""
+    doc_exists = await session.scalar(
+        select(Document.id).where(Document.id == doc_id)
+    )
+    if doc_exists is None:
+        raise documents_service.DocumentNotFoundError(doc_id)
+    clean_text = documents_service.validate_utterance_text(text)
+    seq = await documents_service.allocate_utterance_seq(session, doc_id)
+    now = utcnow()
+    utterance = Utterance(
+        document_id=doc_id,
+        seq=seq,
+        kind="speech",
+        status="pending",
+        text=clean_text,
+        started_at=now,
+        ended_at=now,
+    )
+    session.add(utterance)
+    try:
+        await session.commit()
+    except Exception:
+        await session.rollback()
+        raise
+    event = utterance_event(utterance, [])
+    active_manager = manager if manager is not None else worker_manager
+    active_hub = hub if hub is not None else active_manager.hub
+    active_hub.publish(doc_id, event)
+    logger.info(
+        "text_utterance_enqueued doc_id=%s utterance_id=%s chars=%s",
+        doc_id,
+        utterance.id,
+        len(clean_text),
+    )
+    if wake:
+        active_manager.wake(doc_id)
+    return utterance
+
+
 async def enqueue_proofread(
     session: AsyncSession,
     doc_id: int,
@@ -2111,6 +2159,7 @@ __all__ = [
     "enqueue_auto_proofread",
     "enqueue_proofread",
     "enqueue_reprocess",
+    "enqueue_text_utterance",
     "retry_failed_utterance",
     "try_claim_utterance",
     "wake_document",
