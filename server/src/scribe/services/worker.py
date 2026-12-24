@@ -16,7 +16,11 @@ from scribe.db import get_sessionmaker, utcnow
 from scribe.doc.blocks import Block, export_markdown, reconcile
 from scribe.doc.ops import Operation, OpError, apply_ops
 from scribe.llm.editor import Editor, EditorOutcome
-from scribe.llm.manual_transfer import ManualEditTransfer, ManualHunk
+from scribe.llm.manual_transfer import (
+    ManualEditPropagator,
+    ManualEditTransfer,
+    ManualHunk,
+)
 from scribe.llm.proofread import (
     DEFAULT_PROOFREAD_MAX_DOC_CHARS,
     EDITABLE_BLOCK_TYPES,
@@ -80,6 +84,17 @@ class ProofreaderProtocol(Protocol):
 
 class ManualTransferProtocol(Protocol):
     async def transfer(
+        self,
+        blocks: Sequence[Block | Mapping[str, Any]],
+        hunks: Sequence[ManualHunk],
+        settings: LlmSettings,
+        *,
+        title: str | None = None,
+    ) -> EditorOutcome: ...
+
+
+class ManualPropagationProtocol(Protocol):
+    async def propagate(
         self,
         blocks: Sequence[Block | Mapping[str, Any]],
         hunks: Sequence[ManualHunk],
@@ -263,6 +278,7 @@ class WorkerManager:
         editor_factory: EditorFactory | None = None,
         proofreader: ProofreaderProtocol | None = None,
         manual_transfer: ManualTransferProtocol | None = None,
+        manual_propagation: ManualPropagationProtocol | None = None,
         lease_active: LeaseCheck | None = None,
         sleep: SleepFn | None = None,
         lease_poll_interval: float = 0.1,
@@ -275,6 +291,7 @@ class WorkerManager:
         self._editor_factory = editor_factory
         self._proofreader = proofreader
         self._manual_transfer = manual_transfer
+        self._manual_propagation = manual_propagation
         self._lease_active = (
             lease_active
             if lease_active is not None
@@ -632,6 +649,29 @@ class WorkerManager:
         transfer = ManualEditTransfer(credentials_resolver=_resolve_credentials)
         return await transfer.transfer(blocks, hunks, settings, title=title)
 
+    async def _run_propagation(
+        self,
+        blocks: Sequence[Block],
+        hunks: Sequence[ManualHunk],
+        settings: LlmSettings,
+        title: str | None,
+    ) -> EditorOutcome:
+        if self._manual_propagation is not None:
+            return await self._manual_propagation.propagate(
+                blocks, hunks, settings, title=title
+            )
+        sessions = self._sessions()
+        snapshot_base_url = settings.base_url
+
+        async def _resolve_credentials() -> LlmCredentials:
+            async with sessions() as session:
+                return await settings_service.resolve_llm_credentials(
+                    session, expected_base_url=snapshot_base_url
+                )
+
+        propagator = ManualEditPropagator(credentials_resolver=_resolve_credentials)
+        return await propagator.propagate(blocks, hunks, settings, title=title)
+
     async def _run_llm(
         self, blocks: Sequence[Block], context: _WorkerContext
     ) -> EditorOutcome:
@@ -910,6 +950,9 @@ class WorkerManager:
         if kind == "manual":
             await self._process_replayed_manual(doc_id, utterance_id)
             return
+        if kind == "manual_trigger":
+            await self._process_manual_trigger(doc_id, utterance_id)
+            return
         if kind == "restore":
             await self._process_replayed_restore(doc_id, utterance_id)
             return
@@ -1170,6 +1213,73 @@ class WorkerManager:
                 title=doc.title,
             )
 
+    async def _load_manual_trigger_context(
+        self, doc_id: int, utterance_id: int
+    ) -> _ReplayedContext | None:
+        sessions = self._sessions()
+        async with sessions() as session:
+            trigger = await session.get(Utterance, utterance_id)
+            if trigger is None or trigger.document_id != doc_id:
+                return None
+            doc = await session.get(Document, doc_id)
+            if doc is None:
+                return None
+
+            source = (
+                await session.get(Utterance, trigger.source_utterance_id)
+                if trigger.source_utterance_id is not None
+                else None
+            )
+            direct: Version | None = None
+            if (
+                source is not None
+                and source.document_id == doc_id
+                and source.kind == "manual"
+            ):
+                if source.version_id is not None:
+                    candidate = await session.get(Version, source.version_id)
+                    if (
+                        candidate is not None
+                        and candidate.document_id == doc_id
+                        and (
+                            candidate.utterance_id == source.id
+                            or candidate.origin_utterance_id == source.id
+                        )
+                    ):
+                        direct = candidate
+                if direct is None:
+                    direct = await session.scalar(
+                        select(Version)
+                        .where(
+                            Version.document_id == doc_id,
+                            Version.origin_utterance_id == source.id,
+                        )
+                        .order_by(Version.seq.desc())
+                        .limit(1)
+                    )
+
+            parent = (
+                await session.get(Version, direct.parent_id)
+                if direct is not None and direct.parent_id is not None
+                else None
+            )
+            effective = await settings_service.get_effective_settings(session)
+            return _ReplayedContext(
+                old_seq=int(direct.seq) if direct is not None else None,
+                before=(
+                    documents_service.parse_blocks(parent.content)
+                    if parent is not None
+                    else ([] if direct is not None else None)
+                ),
+                after=(
+                    documents_service.parse_blocks(direct.content)
+                    if direct is not None
+                    else None
+                ),
+                settings=effective.llm,
+                title=doc.title,
+            )
+
     async def _load_reprocess_rows(
         self, session: AsyncSession, doc_id: int, before_seq: int
     ) -> list[Utterance]:
@@ -1196,6 +1306,10 @@ class WorkerManager:
                 and row.status in ("applied", "noop", "failed")
             )
             or (row.kind in ("manual", "restore") and row.status == "applied")
+            or (
+                row.kind == "manual_trigger"
+                and row.status in ("applied", "noop", "failed")
+            )
         ]
 
     async def _process_reprocess(self, doc_id: int, utterance_id: int) -> None:
@@ -1407,6 +1521,108 @@ class WorkerManager:
 
         await self._process_replayed(doc_id, utterance_id, produce)
 
+    async def _manual_trigger_decision(
+        self,
+        before: list[Block],
+        after: list[Block],
+        settings: LlmSettings,
+        title: str | None,
+        head_blocks: list[Block],
+    ) -> _ReplayedDecision:
+        if export_markdown(before) == export_markdown(after):
+            return _ReplayedDecision(
+                kind="noop",
+                outcome=EditorOutcome(understanding="Правка уже учтена"),
+            )
+        hunks = manual_edit_hunks(before, after)
+        if not hunks:
+            return _ReplayedDecision(
+                kind="noop",
+                outcome=EditorOutcome(understanding="Нет изменений для учёта"),
+            )
+        try:
+            outcome = await self._run_propagation(
+                head_blocks, hunks, settings, title
+            )
+        except Exception as exc:
+            logger.warning(
+                "worker_propagation_error code=%s", type(exc).__name__
+            )
+            return _ReplayedDecision(
+                kind="fail",
+                code="editor_error",
+                detail=type(exc).__name__,
+            )
+        if outcome.error is not None:
+            return _ReplayedDecision(
+                kind="fail",
+                code=outcome.error.code,
+                detail=outcome.error.detail,
+                outcome=outcome,
+            )
+        if not outcome.ops:
+            return _ReplayedDecision(
+                kind="fail",
+                code="manual_trigger_failed",
+                detail="empty_operations",
+                outcome=outcome,
+            )
+        if _is_noop(outcome.ops):
+            return _ReplayedDecision(
+                kind="noop",
+                outcome=outcome,
+            )
+        try:
+            new_blocks = apply_ops(head_blocks, outcome.ops)
+        except OpError as exc:
+            return _ReplayedDecision(
+                kind="fail",
+                code="manual_trigger_failed",
+                detail=f"operation {exc.index} {exc.code}",
+                outcome=outcome,
+            )
+        understanding = "Ручная правка учтена в контексте документа"
+        if outcome.understanding:
+            understanding = f"{understanding}: {outcome.understanding}"
+        return _ReplayedDecision(
+            kind="commit",
+            blocks=new_blocks,
+            ops=list(outcome.ops),
+            outcome=EditorOutcome(
+                understanding=understanding[:1000],
+                reasoning=outcome.reasoning,
+                attempts=list(outcome.attempts),
+            ),
+        )
+
+    async def _process_manual_trigger(
+        self, doc_id: int, utterance_id: int
+    ) -> None:
+        context = await self._load_manual_trigger_context(doc_id, utterance_id)
+        if context is None:
+            return
+        if context.before is None or context.after is None:
+            await self._mark_noop(
+                doc_id,
+                utterance_id,
+                None,
+                EditorOutcome(understanding="Нет данных исходной правки"),
+            )
+            return
+        before = context.before
+        after = context.after
+        settings = context.settings
+        title = context.title
+
+        async def produce(
+            head_id: int, head_blocks: list[Block]
+        ) -> _ReplayedDecision:
+            return await self._manual_trigger_decision(
+                before, after, settings, title, head_blocks
+            )
+
+        await self._process_replayed(doc_id, utterance_id, produce)
+
     async def _process_replayed_restore(
         self, doc_id: int, utterance_id: int
     ) -> None:
@@ -1482,7 +1698,9 @@ class WorkerManager:
                         source = await session.get(Utterance, int(source_id))
                         if (
                             source is not None
-                            and source.kind in ("speech", "manual", "restore")
+                            and source.kind in (
+                                "speech", "manual", "restore", "manual_trigger"
+                            )
                             and source.status == "applied"
                             and source.version_id is not None
                         ):
@@ -2105,6 +2323,10 @@ async def enqueue_reprocess(
                     Utterance.kind.in_(("manual", "restore")),
                     Utterance.status == "applied",
                 ),
+                and_(
+                    Utterance.kind == "manual_trigger",
+                    Utterance.status.in_(("applied", "noop", "failed")),
+                ),
             ),
         )
         .limit(1)
@@ -2151,6 +2373,7 @@ def wake_document(doc_id: int, *, manager: WorkerManager | None = None) -> None:
 __all__ = [
     "MAX_ERROR_DETAIL_CHARS",
     "EditorProtocol",
+    "ManualPropagationProtocol",
     "ManualTransferProtocol",
     "ProofreaderProtocol",
     "UtteranceStateError",

@@ -169,11 +169,22 @@ async def manual_op(
     payload: ManualOpRequest,
     session: SessionDep,
 ) -> DocumentDetailOut:
+    trigger_enqueued = False
     try:
-        await documents_service.apply_manual_op(session, doc_id, payload)
-        return await documents_service.get_document_detail_response(session, doc_id)
+        await documents_service.apply_manual_op(
+            session,
+            doc_id,
+            payload,
+            enqueue_trigger=True,
+        )
+        trigger_enqueued = True
+        detail = await documents_service.get_document_detail_response(session, doc_id)
     except Exception as exc:
         _raise_http(exc)
+    finally:
+        if trigger_enqueued:
+            worker_service.wake_document(doc_id)
+    return detail
 
 
 @router.put("/{doc_id}/content", response_model=DocumentDetailOut)
@@ -182,16 +193,23 @@ async def put_content(
     payload: ContentUpdateRequest,
     session: SessionDep,
 ) -> DocumentDetailOut:
+    trigger_enqueued = False
     try:
         await documents_service.update_document_content(
             session,
             doc_id,
             payload.markdown,
             payload.base_version_id,
+            enqueue_trigger=True,
         )
-        return await documents_service.get_document_detail_response(session, doc_id)
+        trigger_enqueued = True
+        detail = await documents_service.get_document_detail_response(session, doc_id)
     except Exception as exc:
         _raise_http(exc)
+    finally:
+        if trigger_enqueued:
+            worker_service.wake_document(doc_id)
+    return detail
 
 
 @router.post("/{doc_id}/restore/{version_id}", response_model=DocumentDetailOut)

@@ -459,8 +459,9 @@ async def test_manual_op_replace_delete_and_invalid_rejection(
     replaced_blocks = replaced["head_version"]["content"]["blocks"]
     assert [block["id"] for block in replaced_blocks] == [alpha_id, beta_id, gamma_id]
     assert replaced_blocks[1]["md"] == "Beta edited"
-    manual_replace = replaced["utterances"][-1]
-    assert manual_replace["kind"] == "manual"
+    manual_replace = next(
+        row for row in replaced["utterances"] if row["kind"] == "manual"
+    )
     assert manual_replace["text"] == (
         "Ручное редактирование: изменено 1, добавлено 0, удалено 0"
     )
@@ -479,7 +480,9 @@ async def test_manual_op_replace_delete_and_invalid_rejection(
         alpha_id,
         beta_id,
     ]
-    manual_delete = deleted["utterances"][-1]
+    manual_delete = [
+        row for row in deleted["utterances"] if row["kind"] == "manual"
+    ][-1]
     assert manual_delete["text"] == (
         "Ручное редактирование: изменено 0, добавлено 0, удалено 1"
     )
@@ -543,7 +546,7 @@ async def test_stale_base_conflicts_and_successful_match(client: AsyncClient) ->
     detail = await client.get(f"/api/documents/{doc_id}")
     assert detail.json()["head_version_id"] == v1
     assert len(detail.json()["versions"]) == 2
-    assert len(detail.json()["utterances"]) == 2
+    assert len(detail.json()["utterances"]) == 3
 
 
 async def test_restore_creates_new_head_and_historical_export(

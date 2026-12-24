@@ -18,6 +18,7 @@ const TIME_FORMATTER = new Intl.DateTimeFormat('ru', {
 
 const KIND_LABELS: Record<string, string> = {
   manual: '✎ ручное',
+  manual_trigger: '✎ учёт правки',
   import: '📄 импорт',
   restore: '↺ восстановление',
   proofread: '✓ вычитка',
@@ -52,6 +53,7 @@ const FAILED_MESSAGES: Record<string, string> = {
   conflict: 'Документ изменился во время обработки.',
   editor_error: 'Внутренняя ошибка обработки.',
   manual_transfer_failed: 'Не удалось перенести ручную правку.',
+  manual_trigger_failed: 'Не удалось учесть ручную правку в контексте документа.',
 }
 
 const DETAIL_LIMIT = 160

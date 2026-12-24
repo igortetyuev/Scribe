@@ -50,7 +50,8 @@ class Utterance(Base):
     __table_args__ = (
         UniqueConstraint("document_id", "seq", name="uq_utterances_document_id_seq"),
         CheckConstraint(
-            "kind IN ('speech', 'manual', 'import', 'restore', 'proofread', 'reprocess')",
+            "kind IN ('speech', 'manual', 'import', 'restore', 'proofread', "
+            "'reprocess', 'manual_trigger')",
             name="ck_utterances_kind",
         ),
         CheckConstraint(
@@ -88,6 +89,16 @@ class Utterance(Base):
             use_alter=True,
             ondelete="SET NULL",
         ),
+        nullable=True,
+    )
+    source_utterance_id: Mapped[int | None] = mapped_column(
+        ID_TYPE,
+        ForeignKey(
+            "utterances.id",
+            name="fk_utterances_source_utterance_id_utterances",
+            ondelete="SET NULL",
+        ),
+        index=True,
         nullable=True,
     )
     created_at: Mapped[datetime] = mapped_column(

@@ -39,6 +39,7 @@ logger = logging.getLogger(__name__)
 EDIT_LEASE_TTL_SECONDS = 30.0
 MAX_TITLE_LENGTH = 200
 MAX_UTTERANCE_CHARS = 20_000
+MANUAL_TRIGGER_TEXT = "Учёт ручной правки"
 
 
 class DocumentNotFoundError(LookupError):
@@ -414,7 +415,7 @@ async def delete_document(session: AsyncSession, doc_id: int) -> None:
     await session.execute(
         update(Utterance)
         .where(Utterance.document_id == doc_id)
-        .values(version_id=None)
+        .values(version_id=None, source_utterance_id=None)
         .execution_options(synchronize_session=False)
     )
     await session.execute(
@@ -499,6 +500,23 @@ async def _create_utterance(
     session.add(utterance)
     await session.flush()
     return utterance
+
+
+async def _create_manual_trigger(
+    session: AsyncSession,
+    doc_id: int,
+    source_utterance: Utterance,
+) -> Utterance:
+    trigger = await _create_utterance(
+        session,
+        doc_id,
+        kind="manual_trigger",
+        status="pending",
+        text=MANUAL_TRIGGER_TEXT,
+    )
+    trigger.source_utterance_id = source_utterance.id
+    await session.flush()
+    return trigger
 
 
 def _parse_import(filename: str, content: str) -> list[Block]:
@@ -687,7 +705,11 @@ async def commit_version(
 
 
 async def apply_manual_op(
-    session: AsyncSession, doc_id: int, payload: ManualOpRequest
+    session: AsyncSession,
+    doc_id: int,
+    payload: ManualOpRequest,
+    *,
+    enqueue_trigger: bool = False,
 ) -> Version:
     request = payload.root
     doc = await get_document(session, doc_id)
@@ -709,6 +731,8 @@ async def apply_manual_op(
         status="pending",
         text=summary,
     )
+    if enqueue_trigger and export_markdown(old_blocks) != export_markdown(new_blocks):
+        await _create_manual_trigger(session, doc_id, utterance)
     return await commit_version(
         session,
         doc_id,
@@ -724,6 +748,8 @@ async def update_document_content(
     doc_id: int,
     markdown: str,
     base_version_id: int,
+    *,
+    enqueue_trigger: bool = False,
 ) -> Version:
     doc = await get_document(session, doc_id)
     head = await _get_head_version(session, doc)
@@ -746,6 +772,8 @@ async def update_document_content(
         status="pending",
         text=summary,
     )
+    if enqueue_trigger and export_markdown(old_blocks) != export_markdown(new_blocks):
+        await _create_manual_trigger(session, doc_id, utterance)
     return await commit_version(
         session,
         doc_id,
@@ -941,6 +969,7 @@ def is_edit_lease_active(doc_id: int) -> bool:
 
 __all__ = [
     "EDIT_LEASE_TTL_SECONDS",
+    "MANUAL_TRIGGER_TEXT",
     "ContentUpdateRequest",
     "DocumentCreateRequest",
     "DocumentDetailData",

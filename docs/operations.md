@@ -206,6 +206,16 @@ Revision `0002` adds the `proofread` value to the `utterances.kind` check constr
 ssh <server-alias> "sudo -n -u scribe bash -c 'set -euo pipefail; set -a; . /etc/scribe/.env; set +a; cd /srv/scribe/app/server; exec .venv/bin/alembic downgrade 0001'"
 ```
 
+## Manual edit semantic propagation
+
+Manual block operations and full-Markdown saves are committed immediately as `kind='manual'` utterances/versions; the user edit never waits for the LLM. When the edit changes the exported Markdown, the same transaction creates a pending `kind='manual_trigger'` utterance with text «Учёт ручной правки», linked to its source manual row by `utterances.source_utterance_id`. The normal per-document FIFO worker processes that trigger after the direct edit.
+
+When claimed, the worker reconstructs the source edit as parent-version `before` blocks plus direct-version `after` blocks, derives the same diff hunks used for manual-edit replay, and calls the fixed-prompt `ManualEditPropagator` against the then-current head. The custom LLM `system_prompt` setting does not apply. The prompt treats the user's `after` formulations as authoritative, applies the edit if it is somehow absent, avoids duplicating it when already present, and propagates only direct contextual consequences: unified names/terms/references, logical and cause-effect chains, numbering, conclusions, headings, and structure invalidated by the edit. It returns `noop` when the edit and its necessary consequences are already reflected.
+
+- A successful propagation commits a separate version and edit rows attributed to the trigger utterance; its understanding is prefixed with «Ручная правка учтена в контексте документа». A `noop` trigger creates no version.
+- If the propagation LLM call errors, returns unusable operations, or those operations do not apply, only the trigger row fails (`llm_*`, `doc_too_large`, `manual_trigger_failed`, `conflict`, or `editor_error`); the already committed user edit remains in the document. Failed trigger rows can be retried with the normal utterance retry endpoint/UI.
+- Trigger processing uses the same head-CAS retry loop as replayed manual edits, so a concurrent edit does not get overwritten silently; after repeated head movement the trigger fails with `conflict` rather than discarding the newer edit.
+
 ## Proofreading
 
 Scribe supports conservative whole-document proofreading of the current document version. It has two triggers:
@@ -260,7 +270,7 @@ Reprocessing rebuilds the document from its journal under the **current** effect
 
 When the worker claims the reprocess row it performs a reset + re-queue in **one transaction**:
 
-1. Every replayable row R (seq < the reprocess row's seq) is detached and re-queued: `UPDATE versions SET origin_utterance_id = utterance_id, utterance_id = NULL WHERE utterance_id IN R` (the old versions stay in history, now linked to their producing row via `versions.origin_utterance_id`), then `UPDATE utterances SET status='pending'` with `error_code`/`error_detail`/`understanding`/`reasoning`/`llm_attempts`/`version_id`/`ended_at` cleared. Replayable rows are `speech` rows with non-empty text and status `applied`/`noop`/`failed`, plus `manual`/`restore` rows with status `applied`. Everything else stays untouched: `import`, `proofread`, earlier `reprocess` rows, and `speech` rows with empty text.
+1. Every replayable row R (seq < the reprocess row's seq) is detached and re-queued: `UPDATE versions SET origin_utterance_id = utterance_id, utterance_id = NULL WHERE utterance_id IN R` (the old versions stay in history, now linked to their producing row via `versions.origin_utterance_id`), then `UPDATE utterances SET status='pending'` with `error_code`/`error_detail`/`understanding`/`reasoning`/`llm_attempts`/`version_id`/`ended_at` cleared. Replayable rows are `speech` rows with non-empty text and status `applied`/`noop`/`failed`, `manual`/`restore` rows with status `applied`, and `manual_trigger` rows with status `applied`/`noop`/`failed`. Everything else stays untouched: `import`, `proofread`, earlier `reprocess` rows, and `speech` rows with empty text.
 2. The worker commits one new head version restoring the `seq=0` version content — empty for created documents, the imported content for imported documents — attributed to the reprocess row, which is marked `applied` with understanding «Документ возвращён к исходному состоянию. В очередь поставлено: реплик N, ручных правок M, восстановлений K.» (zero parts omitted except реплик). On `HeadMovedError` the head is reloaded and the commit retried up to 5 times, then the row fails with `conflict`.
 3. The version event, the reprocess-row event, and one utterance event per re-queued row are published; the normal worker loop then claims the re-queued rows in seq order — crash safety comes for free since the queue lives in the DB and `startup()` recovery resumes pending rows.
 
@@ -268,11 +278,12 @@ The re-queued rows then process exactly like normal work, updating the document 
 
 - `speech` rows go through the unchanged editor path under the current settings; each replica commits (or re-bases onto) the live head, so user edits made mid-pass are preserved by the normal `HeadMoved` rebase and per-row failures get the normal `failed` status and Retry button without aborting later rows.
 - `manual` rows (pending only via reprocess) re-apply adaptively, never silently dropped: the original edit is recovered as `parent → version` via `origin_utterance_id`; if the live head still matches the parent, the stored after-content is applied («Правка перенесена без изменений»); else each diff hunk is mapped deterministically onto unique anchors («Правка перенесена по совпадению текста»); else a fixed-prompt LLM transfer call (`ManualEditTransfer`, not the user-editable prompt) re-applies the edit («Правка перенесена через LLM: …», or `noop` «Правка уже учтена»). Identical before/after is `noop`; missing original data is `noop` «Нет данных исходной правки»; LLM errors fail the row with the LLM code, and empty/unappliable operations fail it with `manual_transfer_failed`. Commits retry the adaptation up to 3 rounds on `HeadMovedError`, then `conflict`.
+- `manual_trigger` rows run immediately after their source manual edit in seq order. The source edit is recovered through `source_utterance_id` and the source row's current/original version chain, then the fixed-prompt propagation call is re-run against the live rebuilt head. The same outcome handling as initial propagation applies: direct manual edits remain even when a trigger fails, `noop` creates no version, and failed triggers can be retried.
 - `restore` rows locate the newest earlier version whose exported content matches the restore target: `seq=0` restores the initial content («Восстановлено исходное состояние»), otherwise the match's producing row (`utterance_id` or `origin_utterance_id`) must currently be `applied` and the restore commits that row's *current* (replayed) version («Восстановлено состояние после реплики #N»). An unmatched restore falls back to the manual adaptation path.
 - Failed re-queued rows are retried via `POST /api/documents/{id}/utterances/{utterance_id}/retry` like any failed row; the origin lookup still resolves after retry.
 - Each utterance shows only the edits of its CURRENT version (`Edit.utterance_id == utterance.id AND Edit.version_id == utterance.version_id`); old Edit rows remain in the DB. Detached versions keep `origin_utterance_id` so `manual`/`restore` replays can recover the original edit chain even across multiple reprocess passes.
 
-Cost: roughly one editor LLM call per replayed replica plus one transfer call per manual edit that cannot be mapped deterministically (each with the editor contract's single corrective retry and client-level transport retries). On large documents this can be a multiple of a normal replica's cost.
+Cost: roughly one editor LLM call per replayed replica, one propagation call per replayed manual trigger, plus one transfer call per manual edit that cannot be mapped deterministically (each with the editor contract's single corrective retry and client-level transport retries). On large documents this can be a multiple of a normal replica's cost.
 
 ### Reprocess: migration 0003 rollout and rollback
 
@@ -280,6 +291,13 @@ Revision `0003` adds the `reprocess` value to the `utterances.kind` check constr
 
 - **Rollout:** run `alembic upgrade head` before (or together with) deploying the code that enqueues `reprocess` rows; older code simply renders the unknown kind without a label and never creates such rows. The new column is nullable, so no data backfill is needed.
 - **Rollback:** stop `scribe.service`, run `alembic downgrade 0002` in the same environment, and only then deploy/start the previous code revision. Downgrade `0003` -> `0002` first drops `versions.origin_utterance_id` (the origin links are lost, which is acceptable because the feature is being removed), then converts every `kind='reprocess'` row to `kind='manual'` and marks pending/processing/collecting reprocess rows as failed with error code/detail `reprocess_unsupported`. It does not delete rows. Do not run old code before downgrading, because the old kind constraint does not allow `reprocess` rows. Never use `alembic downgrade base` on production.
+
+### Manual edit triggers: migration 0004 rollout and rollback
+
+Revision `0004` adds the `manual_trigger` value to the `utterances.kind` check constraint and the nullable indexed `utterances.source_utterance_id` self-FK (`ON DELETE SET NULL`) that links each semantic-propagation trigger to the manual edit that caused it.
+
+- **Rollout:** run `alembic upgrade head` before (or together with) deploying the code that creates `manual_trigger` rows. The new column is nullable, so no data backfill is needed; manual edits made before the migration do not get retroactive triggers.
+- **Rollback:** stop `scribe.service`, run `alembic downgrade 0003` in the same environment, and only then deploy/start the previous code revision. Downgrade `0004` -> `0003` drops the source link, converts every `kind='manual_trigger'` row to `kind='manual'`, and marks pending/processing/collecting trigger rows as failed with error code/detail `manual_trigger_unsupported`. It does not delete rows. Do not run old code before downgrading, because the old kind constraint does not allow `manual_trigger` rows. Never use `alembic downgrade base` on production.
 
 ## Multi-provider verification CLI
 

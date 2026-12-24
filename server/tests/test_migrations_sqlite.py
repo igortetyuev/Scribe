@@ -181,3 +181,79 @@ def test_0003_downgrade_converts_reprocess_rows_and_reupgrade(
 
     _run_alembic(db_url, "upgrade", "head")
     _insert_utterance(db_path, seq=8, kind="reprocess", status="pending")
+
+
+def _utterance_columns(db_path: Path) -> list[str]:
+    conn = _connect(db_path)
+    try:
+        return [row[1] for row in conn.execute("PRAGMA table_info(utterances)")]
+    finally:
+        conn.close()
+
+
+def test_0004_upgrade_accepts_manual_trigger_and_source_link(
+    db_path: Path, db_url: str
+) -> None:
+    _run_alembic(db_url, "upgrade", "head")
+
+    assert "source_utterance_id" in _utterance_columns(db_path)
+    _insert_utterance(db_path, seq=1, kind="manual", status="applied")
+    _insert_utterance(db_path, seq=2, kind="manual_trigger", status="pending")
+    conn = _connect(db_path)
+    try:
+        conn.execute(
+            "UPDATE utterances SET source_utterance_id = "
+            "(SELECT id FROM utterances WHERE seq = 1) WHERE seq = 2"
+        )
+        conn.commit()
+        source_id = conn.execute(
+            "SELECT source_utterance_id FROM utterances WHERE seq = 2"
+        ).fetchone()[0]
+    finally:
+        conn.close()
+    assert source_id is not None
+
+    with pytest.raises(sqlite3.IntegrityError):
+        _insert_utterance(db_path, seq=3, kind="bogus", status="pending")
+    with pytest.raises(sqlite3.IntegrityError):
+        _insert_utterance(db_path, seq=4, kind="manual_trigger", status="bogus")
+
+
+def test_0004_downgrade_converts_manual_trigger_rows_and_reupgrade(
+    db_path: Path, db_url: str
+) -> None:
+    _run_alembic(db_url, "upgrade", "head")
+
+    _insert_utterance(db_path, seq=1, kind="manual_trigger", status="pending")
+    _insert_utterance(db_path, seq=2, kind="manual_trigger", status="processing")
+    _insert_utterance(db_path, seq=3, kind="manual_trigger", status="collecting")
+    _insert_utterance(db_path, seq=4, kind="manual_trigger", status="applied")
+    _insert_utterance(db_path, seq=5, kind="manual_trigger", status="failed")
+    _insert_utterance(db_path, seq=6, kind="manual_trigger", status="noop")
+    _insert_utterance(db_path, seq=7, kind="speech", status="pending")
+
+    _run_alembic(db_url, "downgrade", "0003")
+
+    assert "source_utterance_id" not in _utterance_columns(db_path)
+    conn = _connect(db_path)
+    try:
+        rows = conn.execute(
+            "SELECT seq, kind, status, error_code FROM utterances ORDER BY seq"
+        ).fetchall()
+    finally:
+        conn.close()
+    assert [row[0] for row in rows] == [1, 2, 3, 4, 5, 6, 7]
+    assert [row[1] for row in rows] == ["manual"] * 6 + ["speech"]
+    assert [(row[2], row[3]) for row in rows[:3]] == [
+        ("failed", "manual_trigger_unsupported")
+    ] * 3
+    assert [row[2] for row in rows[3:6]] == ["applied", "failed", "noop"]
+    assert all(row[3] is None for row in rows[3:6])
+    assert rows[6][2] == "pending"
+    assert rows[6][3] is None
+
+    with pytest.raises(sqlite3.IntegrityError):
+        _insert_utterance(db_path, seq=8, kind="manual_trigger", status="pending")
+
+    _run_alembic(db_url, "upgrade", "head")
+    _insert_utterance(db_path, seq=8, kind="manual_trigger", status="pending")
