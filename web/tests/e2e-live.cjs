@@ -88,7 +88,7 @@ function report(step, ok, detail) {
   report('secure-context-ui-loads', sec.secure && sec.media && sec.proto === 'https:',
     JSON.stringify(sec));
 
-  await page.click('button:has-text("Документы")');
+  await page.click('button[aria-label^="Документы"]');
   await page.waitForSelector('.doc-list__create input[type="text"]', { timeout: 5000 });
   await page.fill('.doc-list__create input[type="text"]', DOC_TITLE);
   await page.click('button:has-text("Создать")');
@@ -108,7 +108,7 @@ function report(step, ok, detail) {
     return { head: d.head_version_id, versions: (d.versions || []).length };
   }, docId);
 
-  await page.click('button:has-text("Начать запись")');
+  await page.click('button[aria-label="Начать запись"]');
   await page.waitForTimeout(3000);
   const recState = await page.evaluate(() => {
     const t = document.body.innerText;
@@ -156,7 +156,7 @@ function report(step, ok, detail) {
   await page.waitForTimeout(1000);
 
   // manual edit in raw markdown mode
-  await page.click('button:has-text("Исходный markdown")');
+  await page.click('button[aria-label="Исходный markdown"]');
   await page.waitForSelector('.doc-raw__actions', { timeout: 8000 });
   await page.waitForSelector('.cm-content', { timeout: 8000 });
   await page.waitForTimeout(1200);
@@ -177,7 +177,7 @@ function report(step, ok, detail) {
   try {
     await page.evaluate(() => { window.showSaveFilePicker = undefined; });
     const dlPromise = page.waitForEvent('download', { timeout: 8000 });
-    await page.click('button:has-text("Сохранить .md")');
+    await page.click('button[aria-label="Сохранить .md"]');
     const dl = await dlPromise;
     const dlPath = path.join(__dirname, '.e2e-live-export.md');
     await dl.saveAs(dlPath);

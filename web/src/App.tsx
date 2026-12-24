@@ -3,6 +3,7 @@ import { useStore } from '@nanostores/react'
 
 import { DocList } from './components/DocList'
 import { DocumentPane } from './components/DocumentPane'
+import { Icon } from './components/Icon'
 import { ReplicaPane } from './components/ReplicaPane'
 import { SettingsDialog } from './components/SettingsDialog'
 import { SplitPane } from './components/SplitPane'
@@ -67,17 +68,22 @@ export default function App() {
           {isLoading && <span className="muted app-loading">Загрузка…</span>}
           <button
             type="button"
-            className="btn"
+            className="btn btn--icon"
+            title={`Документы (${docCount})`}
+            aria-label={`Документы (${docCount})`}
             onClick={() => setListOpen(true)}
           >
-            Документы ({docCount})
+            <Icon name="files" />
+            <span className="btn__count">{docCount}</span>
           </button>
           <button
             type="button"
-            className="btn"
+            className="btn btn--icon"
+            title="Настройки"
+            aria-label="Настройки"
             onClick={() => setSettingsOpen(true)}
           >
-            Настройки
+            <Icon name="settings" />
           </button>
         </div>
       </header>

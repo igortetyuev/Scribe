@@ -324,6 +324,47 @@ textarea:focus-visible {
   font-size: 0.82rem;
 }
 
+.btn--icon {
+  padding-inline: 8px;
+}
+
+.btn--small.btn--icon {
+  padding-inline: 6px;
+}
+
+.btn__count {
+  min-width: 1.2em;
+  padding: 2px 5px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface-muted);
+  font-size: 0.72rem;
+  font-weight: 700;
+  line-height: 1;
+  text-align: center;
+}
+
+.icon {
+  display: block;
+  flex: 0 0 auto;
+}
+
+.icon--spinning {
+  animation: icon-spin 0.9s linear infinite;
+}
+
+@keyframes icon-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .icon--spinning {
+    animation: none;
+  }
+}
+
 .muted {
   color: var(--text-muted);
   font-size: 0.88rem;

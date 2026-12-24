@@ -63,7 +63,7 @@ function actionsRowMarkup(markup: string): string {
 
 function reprocessButtonMarkup(markup: string): string {
   const match = markup.match(
-    /<button[^>]*>Повторная обработка<\/button>/,
+    /<button[^>]*reprocess-action__button[^>]*>[\s\S]*?<\/button>/,
   )
   expect(match).not.toBeNull()
   return match?.[0] ?? ''
@@ -158,7 +158,7 @@ describe('describeReprocessError', () => {
 })
 
 describe('ReprocessAction', () => {
-  it('renders the approved button text and title', () => {
+  it('renders the approved icon button label and title', () => {
     const markup = renderToStaticMarkup(
       createElement(ReprocessAction, {
         disabled: true,
@@ -169,7 +169,9 @@ describe('ReprocessAction', () => {
     const button = reprocessButtonMarkup(markup)
     expect(button).toContain('disabled=""')
     expect(button).toContain('aria-busy="true"')
-    expect(button).toContain('Заново обработать все реплики')
+    expect(button).toContain('Повторная обработка: заново обработать все реплики')
+    expect(button).toContain('aria-label="Повторная обработка"')
+    expect(button).not.toContain('>Повторная обработка<')
   })
 
   it('renders an enabled button when idle', () => {
@@ -196,15 +198,14 @@ describe('ReplicaPane action row', () => {
       }),
     )
     const row = actionsRowMarkup(markup)
-    expect(row).toContain('Начать запись')
-    expect(row).toContain('Вычитать документ')
-    expect(row).toContain('Повторная обработка')
-    expect(row.indexOf('Начать запись')).toBeLessThan(
-      row.indexOf('Вычитать документ'),
-    )
-    expect(row.indexOf('Вычитать документ')).toBeLessThan(
-      row.indexOf('Повторная обработка'),
-    )
+    const startLabel = 'aria-label="Начать запись"'
+    const proofreadLabel = 'aria-label="Вычитать документ"'
+    const reprocessLabel = 'aria-label="Повторная обработка"'
+    expect(row).toContain(startLabel)
+    expect(row).toContain(proofreadLabel)
+    expect(row).toContain(reprocessLabel)
+    expect(row.indexOf(startLabel)).toBeLessThan(row.indexOf(proofreadLabel))
+    expect(row.indexOf(proofreadLabel)).toBeLessThan(row.indexOf(reprocessLabel))
   })
 
   it('disables the reprocess button while any row is busy', () => {

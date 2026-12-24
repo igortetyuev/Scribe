@@ -28,6 +28,7 @@ import {
   type ConnectionState,
 } from '../store'
 import type { DocumentDetailOut, UtteranceOut } from '../types'
+import { Icon } from './Icon'
 import { RecordControls } from './RecordControls'
 import { ReplicaItem } from './ReplicaItem'
 
@@ -53,12 +54,14 @@ export function ProofreadAction({
   return (
     <button
       type="button"
-      className="btn proofread-action__button"
+      className="btn btn--icon proofread-action__button"
       disabled={disabled}
       aria-busy={pending || undefined}
+      title="Вычитать документ"
+      aria-label="Вычитать документ"
       onClick={onProofread}
     >
-      Вычитать документ
+      <Icon name="file-check" />
     </button>
   )
 }
@@ -77,13 +80,14 @@ export function ReprocessAction({
   return (
     <button
       type="button"
-      className="btn reprocess-action__button"
+      className="btn btn--icon reprocess-action__button"
       disabled={disabled}
       aria-busy={pending || undefined}
-      title="Заново обработать все реплики текущим промптом и моделью"
+      title="Повторная обработка: заново обработать все реплики текущим промптом и моделью"
+      aria-label="Повторная обработка"
       onClick={onReprocess}
     >
-      Повторная обработка
+      <Icon name="refresh" />
     </button>
   )
 }

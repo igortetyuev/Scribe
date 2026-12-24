@@ -55,7 +55,7 @@ function makeDocument(): DocumentDetailOut {
 
 function proofreadButtonMarkup(markup: string): string {
   const match = markup.match(
-    /<button[^>]*>Вычитать документ<\/button>/,
+    /<button[^>]*proofread-action__button[^>]*>[\s\S]*?<\/button>/,
   )
   expect(match).not.toBeNull()
   return match?.[0] ?? ''
@@ -153,7 +153,7 @@ describe('describeProofreadError', () => {
 })
 
 describe('ProofreadAction', () => {
-  it('renders the approved button text', () => {
+  it('renders the approved icon button label', () => {
     const markup = renderToStaticMarkup(
       createElement(ProofreadAction, {
         disabled: true,
@@ -164,6 +164,9 @@ describe('ProofreadAction', () => {
     const button = proofreadButtonMarkup(markup)
     expect(button).toContain('disabled=""')
     expect(button).toContain('aria-busy="true"')
+    expect(button).toContain('title="Вычитать документ"')
+    expect(button).toContain('aria-label="Вычитать документ"')
+    expect(button).not.toContain('>Вычитать документ<')
   })
 
   it('renders an enabled button when idle', () => {

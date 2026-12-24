@@ -2,6 +2,7 @@
 
 import logging
 from dataclasses import dataclass
+from importlib.resources import files as resource_files
 from typing import Any, Literal
 from urllib.parse import urlsplit, urlunsplit
 
@@ -29,12 +30,17 @@ STT_SUFFIXES = (
     "/audio/transcriptions",
 )
 
-DEFAULT_SYSTEM_PROMPT = (
-    "Ты — невидимый редактор документа. Перед тобой текущий текст документа и новая "
-    "реплика из обсуждения. Если в реплике есть новая мысль, решение, аргумент или "
-    "команда изменить текст — обнови документ. Если это просто светская болтовня или "
-    "сомнения без вывода — оставь документ без изменений"
-)
+
+def _load_default_system_prompt() -> str:
+    return (
+        resource_files("scribe")
+        .joinpath("default_system_prompt.txt")
+        .read_text(encoding="utf-8")
+        .strip()
+    )
+
+
+DEFAULT_SYSTEM_PROMPT = _load_default_system_prompt()
 
 
 class InvalidLlmKeyError(ValueError):

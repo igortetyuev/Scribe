@@ -6,6 +6,7 @@ import {
 import type { ReactNode } from 'react'
 
 import type { ConnectionState } from '../store'
+import { Icon } from './Icon'
 
 export interface RecordControlsProps {
   snapshot: ScribeSocketSnapshot
@@ -109,10 +110,10 @@ export function RecordControls({
         {!isActive && (
           <button
             type="button"
-            className="btn btn--primary"
+            className="btn btn--primary btn--icon"
             onClick={onStart}
             disabled={startDisabled}
-            aria-label="Начать запись с микрофона"
+            aria-label="Начать запись"
             title={
               blockedReason ??
               (connecting
@@ -120,7 +121,7 @@ export function RecordControls({
                 : 'Начать запись с микрофона')
             }
           >
-            Начать запись
+            <Icon name="mic" />
           </button>
         )}
         {isActive && !paused && (

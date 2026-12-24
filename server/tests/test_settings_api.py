@@ -1,3 +1,4 @@
+import hashlib
 import json
 from pathlib import Path
 
@@ -52,16 +53,13 @@ async def test_defaults_round_trip(client: AsyncClient) -> None:
 
 
 async def test_default_system_prompt_is_exact(client: AsyncClient) -> None:
-    expected = (
-        "Ты — невидимый редактор документа. Перед тобой текущий текст документа и новая "
-        "реплика из обсуждения. Если в реплике есть новая мысль, решение, аргумент или "
-        "команда изменить текст — обнови документ. Если это просто светская болтовня или "
-        "сомнения без вывода — оставь документ без изменений"
+    assert len(DEFAULT_SYSTEM_PROMPT) == 4811
+    assert hashlib.sha256(DEFAULT_SYSTEM_PROMPT.encode("utf-8")).hexdigest() == (
+        "3620f990a9b94266b1d1c3ea1ac0760ab593c5588d658b66ef45f858fd592869"
     )
-    assert expected == DEFAULT_SYSTEM_PROMPT
     response = await client.get("/api/settings")
     assert response.status_code == 200
-    assert response.json()["llm"]["system_prompt"] == expected
+    assert response.json()["llm"]["system_prompt"] == DEFAULT_SYSTEM_PROMPT
 
 
 async def test_settings_round_trip_and_normalization(client: AsyncClient) -> None:

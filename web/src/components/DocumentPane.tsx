@@ -26,6 +26,7 @@ import type {
 } from '../types'
 import { BlockView } from './BlockView'
 import { HistoryBanner } from './HistoryBanner'
+import { Icon } from './Icon'
 import { MdEditor, type MdEditorHandle } from './MdEditor'
 import { Toolbar } from './Toolbar'
 
@@ -761,9 +762,11 @@ function DocumentView({
               viewMode === 'interpreted' ? ' btn--primary' : ''
             }`}
             aria-pressed={viewMode === 'interpreted'}
+            title="Интерпретированный"
+            aria-label="Интерпретированный"
             onClick={() => handleViewModeChange('interpreted')}
           >
-            Интерпретированный
+            <Icon name="eye" size={15} />
           </button>
           <button
             type="button"
@@ -771,19 +774,23 @@ function DocumentView({
               viewMode === 'raw' ? ' btn--primary' : ''
             }`}
             aria-pressed={viewMode === 'raw'}
+            title="Исходный markdown"
+            aria-label="Исходный markdown"
             onClick={() => handleViewModeChange('raw')}
           >
-            Исходный markdown
+            <Icon name="code" size={15} />
           </button>
         </div>
         <div className="doc-toolbar__actions">
           <button
             type="button"
-            className="btn btn--small"
+            className="btn btn--small btn--icon"
             onClick={() => void handleLocalSave()}
             disabled={localSaving || !displayedVersion}
+            title={localSaving ? 'Сохранение…' : 'Сохранить .md'}
+            aria-label={localSaving ? 'Сохранение…' : 'Сохранить .md'}
           >
-            {localSaving ? 'Сохранение…' : 'Сохранить .md'}
+            <Icon name={localSaving ? 'loader' : 'download'} size={15} />
           </button>
         </div>
       </div>
