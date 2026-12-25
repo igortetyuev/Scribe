@@ -5,11 +5,13 @@ from typing import Any
 
 import pytest
 from httpx import AsyncClient
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from scribe import db
 from scribe.models import (
     AppSetting,
+    Document,
     SemanticIndexState,
     Utterance,
 )
@@ -468,6 +470,59 @@ async def test_failed_commit_rolls_back_outbox_write(
         monkeypatch.setattr(session, "commit", original_commit)
     state = await _state(doc_id)
     assert state is not None and state.dirty_seq == 1
+
+
+async def test_copy_document_dirty_row_mirrors_import() -> None:
+    calls: list[int] = []
+    notify.set_listener(calls.append)
+    async with _sm()() as session:
+        source = await documents_service.create_document(session, "Source")
+        source_id = int(source.id)
+
+    # Indexing disabled: no dirty row and no wakeup for the copy.
+    async with _sm()() as session:
+        disabled_copy = await documents_service.copy_document(session, source_id)
+        disabled_copy_id = int(disabled_copy.id)
+    assert await _state(disabled_copy_id) is None
+    assert calls == []
+
+    # Indexing enabled: dirty row created in the copy transaction, with wakeup.
+    await _set_semantic(enabled=True, indexing=True)
+    enabled_calls: list[int] = []
+    notify.set_listener(enabled_calls.append)
+    async with _sm()() as session:
+        enabled_copy = await documents_service.copy_document(session, source_id)
+        enabled_copy_id = int(enabled_copy.id)
+    state = await _state(enabled_copy_id)
+    assert state is not None and state.dirty_seq == 1
+    assert enabled_calls == [enabled_copy_id]
+
+
+async def test_copy_failure_rolls_back_document_and_dirty_row(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await _set_semantic(enabled=True, indexing=True)
+    async with _sm()() as session:
+        source = await documents_service.create_document(session, "Src")
+        source_id = int(source.id)
+    async with _sm()() as session:
+        original_commit = session.commit
+
+        async def failing_commit() -> None:
+            raise RuntimeError("commit failed")
+
+        monkeypatch.setattr(session, "commit", failing_commit)
+        with pytest.raises(RuntimeError):
+            await documents_service.copy_document(session, source_id)
+        await session.rollback()
+        monkeypatch.setattr(session, "commit", original_commit)
+
+    async with _sm()() as session:
+        count = int(
+            await session.scalar(select(func.count()).select_from(Document)) or 0
+        )
+    assert count == 1
+    assert await _state(source_id) is None
 
 
 async def test_raising_listener_does_not_break_api(

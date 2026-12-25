@@ -421,3 +421,114 @@ def test_0006_creates_empty_state_table_with_constraints_and_downgrade(
         ).fetchone()[0] == 0
     finally:
         conn.close()
+
+
+def _document_columns(db_path: Path) -> list[str]:
+    conn = _connect(db_path)
+    try:
+        return [row[1] for row in conn.execute("PRAGMA table_info(documents)")]
+    finally:
+        conn.close()
+
+
+def test_0007_creates_folders_and_folder_id_with_fk_and_downgrade(
+    db_path: Path, db_url: str
+) -> None:
+    _run_alembic(db_url, "upgrade", "0006")
+
+    conn = _connect(db_path)
+    try:
+        conn.execute(
+            "INSERT INTO documents "
+            "(id, title, next_seq, next_version_seq, created_at, updated_at) "
+            "VALUES (1, 'pre-existing', 0, 0, '2026-01-01T00:00:00Z', "
+            "'2026-01-01T00:00:00Z')"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    _run_alembic(db_url, "upgrade", "head")
+
+    assert "folder_id" in _document_columns(db_path)
+    conn = _connect(db_path)
+    try:
+        folder_columns = {
+            row[1] for row in conn.execute("PRAGMA table_info(folders)")
+        }
+        assert {
+            "id",
+            "name",
+            "parent_id",
+            "created_at",
+            "updated_at",
+        } <= folder_columns
+        # Migration 0007 must never backfill folder organization.
+        assert conn.execute("SELECT COUNT(*) FROM folders").fetchone()[0] == 0
+        assert (
+            conn.execute("SELECT folder_id FROM documents WHERE id = 1")
+            .fetchone()[0]
+            is None
+        )
+
+        conn.execute(
+            "INSERT INTO folders (id, name, parent_id, created_at, updated_at) "
+            "VALUES (10, 'root', NULL, '2026-01-01T00:00:00Z', "
+            "'2026-01-01T00:00:00Z')"
+        )
+        conn.execute("UPDATE documents SET folder_id = 10 WHERE id = 1")
+        conn.commit()
+    finally:
+        conn.close()
+
+    # Foreign-key enforcement and ON DELETE SET NULL behavior.
+    conn = _connect(db_path)
+    try:
+        conn.execute("PRAGMA foreign_keys=ON")
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "INSERT INTO documents "
+                "(id, title, next_seq, next_version_seq, folder_id, "
+                "created_at, updated_at) "
+                "VALUES (2, 'bad', 0, 0, 999, '2026-01-01T00:00:00Z', "
+                "'2026-01-01T00:00:00Z')"
+            )
+        conn.rollback()
+        conn.execute("DELETE FROM folders WHERE id = 10")
+        conn.commit()
+        assert (
+            conn.execute("SELECT folder_id FROM documents WHERE id = 1")
+            .fetchone()[0]
+            is None
+        )
+    finally:
+        conn.close()
+
+    _run_alembic(db_url, "downgrade", "0006")
+    assert "folder_id" not in _document_columns(db_path)
+    conn = _connect(db_path)
+    try:
+        tables = {
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            )
+        }
+        assert "folders" not in tables
+        # Documents are preserved across the downgrade.
+        assert conn.execute("SELECT COUNT(*) FROM documents").fetchone()[0] == 1
+    finally:
+        conn.close()
+
+    _run_alembic(db_url, "upgrade", "head")
+    assert "folder_id" in _document_columns(db_path)
+    conn = _connect(db_path)
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM folders").fetchone()[0] == 0
+        assert (
+            conn.execute("SELECT folder_id FROM documents WHERE id = 1")
+            .fetchone()[0]
+            is None
+        )
+    finally:
+        conn.close()

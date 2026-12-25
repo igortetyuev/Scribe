@@ -1578,6 +1578,11 @@ async def test_b15_logs_contain_no_document_text_prompt_or_completion(
     try:
         await manager.startup()
         await _wait_status(sm, proofread.id, "applied")
+
+        async def applied_logged() -> bool:
+            return "utterance_applied" in caplog.text
+
+        await _wait_for(applied_logged, label="utterance_applied log")
     finally:
         await manager.shutdown()
 

@@ -122,7 +122,15 @@ async def patch_document(
     session: SessionDep,
 ) -> DocumentOut:
     try:
-        doc = await documents_service.update_document_title(session, doc_id, payload.title)
+        fields = payload.model_fields_set
+        doc = await documents_service.update_document(
+            session,
+            doc_id,
+            title=payload.title,
+            folder_id=payload.folder_id,
+            title_provided="title" in fields,
+            folder_provided="folder_id" in fields,
+        )
         return documents_service.document_out(doc)
     except Exception as exc:
         _raise_http(exc)
@@ -228,6 +236,15 @@ async def restore_document(
             session, doc_id, version_id, base_version_id
         )
         return await documents_service.get_document_detail_response(session, doc_id)
+    except Exception as exc:
+        _raise_http(exc)
+
+
+@router.post("/{doc_id}/copy", response_model=DocumentOut)
+async def copy_document(doc_id: int, session: SessionDep) -> DocumentOut:
+    try:
+        doc = await documents_service.copy_document(session, doc_id)
+        return documents_service.document_out(doc)
     except Exception as exc:
         _raise_http(exc)
 

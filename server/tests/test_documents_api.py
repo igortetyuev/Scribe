@@ -9,7 +9,13 @@ from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from scribe import db
-from scribe.models import Document, Edit, Utterance, Version
+from scribe.models import (
+    Document,
+    Edit,
+    SemanticIndexState,
+    Utterance,
+    Version,
+)
 from scribe.services import documents as documents_service
 from scribe.services.documents import (
     HeadMovedError,
@@ -36,6 +42,18 @@ async def _create_document(
         headers=JSON_HEADERS,
         json={"title": title},
     )
+    assert response.status_code == 200, response.text
+    data: dict[str, Any] = response.json()
+    return data
+
+
+async def _create_folder(
+    client: AsyncClient, name: str, parent_id: int | None = None
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {"name": name}
+    if parent_id is not None:
+        payload["parent_id"] = parent_id
+    response = await client.post("/api/folders", headers=JSON_HEADERS, json=payload)
     assert response.status_code == 200, response.text
     data: dict[str, Any] = response.json()
     return data
@@ -1072,3 +1090,141 @@ async def test_create_text_utterance_validation(
     detail = await client.get(f"/api/documents/{doc_id}")
     assert detail.status_code == 200
     assert detail.json()["utterances"] == []
+
+
+async def test_copy_endpoint_response_shape_and_missing_404(
+    client: AsyncClient,
+) -> None:
+    created = await _create_document(client, "Copy me")
+    response = await client.post(
+        f"/api/documents/{created['id']}/copy", headers=JSON_HEADERS
+    )
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert data["id"] != created["id"]
+    assert data["title"] == "Copy me (копия)"
+    assert data["folder_id"] is None
+    assert data["head_version_id"] is not None
+    assert data["head_version_id"] != created["head_version_id"]
+
+    missing = await client.post(
+        "/api/documents/999999/copy", headers=JSON_HEADERS
+    )
+    assert missing.status_code == 404
+    assert missing.json()["detail"]["code"] == "document_not_found"
+
+
+async def test_document_patch_folder_id_tristate(client: AsyncClient) -> None:
+    created = await _create_document(client, "Folder tri-state")
+    doc_id = created["id"]
+    assert created["folder_id"] is None
+    folder = await _create_folder(client, "Target")
+    nested = await _create_folder(client, "Nested", parent_id=folder["id"])
+
+    # folder_id absent: folder unchanged.
+    patched = await client.patch(
+        f"/api/documents/{doc_id}",
+        headers=JSON_HEADERS,
+        json={"title": "Renamed"},
+    )
+    assert patched.status_code == 200, patched.text
+    assert patched.json()["title"] == "Renamed"
+    assert patched.json()["folder_id"] is None
+
+    # integer: moved to an existing folder.
+    moved = await client.patch(
+        f"/api/documents/{doc_id}",
+        headers=JSON_HEADERS,
+        json={"folder_id": folder["id"]},
+    )
+    assert moved.status_code == 200, moved.text
+    assert moved.json()["folder_id"] == folder["id"]
+
+    # any existing folder tree is allowed.
+    moved_nested = await client.patch(
+        f"/api/documents/{doc_id}",
+        headers=JSON_HEADERS,
+        json={"folder_id": nested["id"]},
+    )
+    assert moved_nested.status_code == 200, moved_nested.text
+    assert moved_nested.json()["folder_id"] == nested["id"]
+
+    # absent: folder unchanged even when the document sits in a folder.
+    title_only = await client.patch(
+        f"/api/documents/{doc_id}",
+        headers=JSON_HEADERS,
+        json={"title": "Renamed again"},
+    )
+    assert title_only.status_code == 200, title_only.text
+    assert title_only.json()["folder_id"] == nested["id"]
+
+    # null: moved to root.
+    rooted = await client.patch(
+        f"/api/documents/{doc_id}",
+        headers=JSON_HEADERS,
+        json={"folder_id": None},
+    )
+    assert rooted.status_code == 200, rooted.text
+    assert rooted.json()["folder_id"] is None
+
+    # unknown folder id: validation failure, no move.
+    bad = await client.patch(
+        f"/api/documents/{doc_id}",
+        headers=JSON_HEADERS,
+        json={"folder_id": 999999},
+    )
+    assert bad.status_code == 422
+    assert bad.json()["detail"]["code"] == "invalid_folder"
+    detail = await client.get(f"/api/documents/{doc_id}")
+    assert detail.json()["folder_id"] is None
+
+    # neither title nor folder_id: empty patch rejected.
+    empty = await client.patch(
+        f"/api/documents/{doc_id}", headers=JSON_HEADERS, json={}
+    )
+    assert empty.status_code == 422
+    assert empty.json()["detail"]["code"] == "empty_patch"
+
+    # folder_id serialized in list and detail responses.
+    listing = await client.get("/api/documents")
+    assert listing.status_code == 200
+    assert listing.json()[0]["folder_id"] is None
+    assert detail.json()["folder_id"] is None
+
+
+async def test_document_folder_move_does_not_dirty_semantic_index(
+    client: AsyncClient,
+) -> None:
+    created = await _create_document(client, "Dirty check")
+    doc_id = created["id"]
+    folder = await _create_folder(client, "F")
+    async with db.get_sessionmaker()() as session:
+        session.add(
+            SemanticIndexState(
+                document_id=doc_id,
+                dirty_seq=3,
+                indexed_seq=3,
+                cleanup_seq=3,
+                created_at=db.utcnow(),
+                updated_at=db.utcnow(),
+            )
+        )
+        await session.commit()
+
+    moved = await client.patch(
+        f"/api/documents/{doc_id}",
+        headers=JSON_HEADERS,
+        json={"folder_id": folder["id"]},
+    )
+    assert moved.status_code == 200, moved.text
+
+    async with db.get_sessionmaker()() as session:
+        row = (
+            await session.execute(
+                select(SemanticIndexState).where(
+                    SemanticIndexState.document_id == doc_id
+                )
+            )
+        ).scalar_one()
+        assert row.dirty_seq == 3
+        assert row.indexed_seq == 3

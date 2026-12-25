@@ -8,6 +8,9 @@ import type {
   DocumentOut,
   DocumentPatchRequest,
   EffectiveSettings,
+  FolderCreateRequest,
+  FolderOut,
+  FolderPatchRequest,
   KeyStatus,
   LeaseOut,
   LlmKeyRequest,
@@ -68,6 +71,16 @@ const ERROR_MESSAGES: Record<string, string> = {
   utterance_text_too_large:
     'Текст реплики слишком длинный (максимум 20 000 символов).',
   invalid_utterance_text: 'Текст реплики содержит недопустимые символы.',
+  folder_not_found: 'Папка не найдена.',
+  folder_not_empty: 'Нельзя удалить папку, пока она содержит документы или вложенные папки.',
+  folder_cycle:
+    'Нельзя переместить папку в саму себя или в одну из своих вложенных папок.',
+  folder_name_required: 'Укажите название папки.',
+  folder_name_too_long:
+    'Название папки слишком длинное (максимум 200 символов).',
+  invalid_folder_name: 'Название папки содержит недопустимые символы.',
+  invalid_folder: 'Указана несуществующая папка.',
+  empty_patch: 'Нет изменений для сохранения.',
   invalid_api_key: 'Некорректный ключ API.',
   secret_key_not_configured:
     'Сервер не настроен для хранения ключей (не задан SCRIBE_SECRET_KEY).',
@@ -228,6 +241,47 @@ export async function patchDocument(
 
 export async function deleteDocument(documentId: number): Promise<void> {
   await apiFetch<void>(`/api/documents/${documentId}`, { method: 'DELETE' })
+}
+
+export async function copyDocument(
+  documentId: number,
+  signal?: AbortSignal,
+): Promise<DocumentOut> {
+  return apiFetch<DocumentOut>(`/api/documents/${documentId}/copy`, {
+    method: 'POST',
+    signal,
+  })
+}
+
+export async function listFolders(signal?: AbortSignal): Promise<FolderOut[]> {
+  return apiFetch<FolderOut[]>('/api/folders', { signal })
+}
+
+export async function createFolder(
+  payload: FolderCreateRequest,
+  signal?: AbortSignal,
+): Promise<FolderOut> {
+  return apiFetch<FolderOut>('/api/folders', {
+    method: 'POST',
+    body: payload,
+    signal,
+  })
+}
+
+export async function patchFolder(
+  folderId: number,
+  payload: FolderPatchRequest,
+  signal?: AbortSignal,
+): Promise<FolderOut> {
+  return apiFetch<FolderOut>(`/api/folders/${folderId}`, {
+    method: 'PATCH',
+    body: payload,
+    signal,
+  })
+}
+
+export async function deleteFolder(folderId: number): Promise<void> {
+  await apiFetch<void>(`/api/folders/${folderId}`, { method: 'DELETE' })
 }
 
 export async function importDocument(

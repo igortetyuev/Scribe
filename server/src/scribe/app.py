@@ -9,6 +9,7 @@ from fastapi.staticfiles import StaticFiles
 from sqlalchemy import text
 
 from scribe.api.documents import router as documents_router
+from scribe.api.folders import router as folders_router
 from scribe.api.scribe_ws import router as scribe_ws_router
 from scribe.api.semantic import router as semantic_router
 from scribe.api.settings import router as settings_router
@@ -82,6 +83,7 @@ def create_app() -> FastAPI:
     app.include_router(settings_router)
     app.include_router(semantic_router)
     app.include_router(documents_router)
+    app.include_router(folders_router)
     app.include_router(scribe_ws_router)
 
     @app.get("/api/healthz")

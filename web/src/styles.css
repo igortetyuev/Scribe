@@ -530,11 +530,83 @@ textarea:focus-visible {
   min-height: 0;
 }
 
-.doc-list__create {
+.doc-list__breadcrumbs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+  padding: 6px 8px;
+  border: 1px dashed transparent;
+  border-radius: var(--radius);
+  background: var(--surface-muted);
+}
+
+.doc-list__breadcrumbs--drop {
+  border-color: var(--accent);
+  background: #f7f9ff;
+}
+
+.doc-list__crumb-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--text-muted);
+}
+
+.doc-list__crumb {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 7px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  font-size: 0.86rem;
+  cursor: pointer;
+}
+
+.doc-list__crumb:hover:not(:disabled) {
+  background: var(--surface);
+  border-color: var(--border);
+}
+
+.doc-list__crumb:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.doc-list__crumb--current {
+  font-weight: 600;
+  color: var(--text);
+  cursor: default;
+}
+
+.doc-list__sort {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  margin: 0 0 10px;
+}
+
+.doc-list__sort-direction {
+  display: inline-flex;
+}
+
+.doc-list__sort-direction--asc {
+  transform: scaleY(-1);
+}
+
+.doc-list__folder-create {
   display: flex;
   align-items: flex-end;
   gap: 8px;
   flex-wrap: wrap;
+  margin-top: 10px;
+}
+
+.doc-list__create-folder {
+  margin-left: auto;
 }
 
 .doc-list {
@@ -547,10 +619,94 @@ textarea:focus-visible {
 }
 
 .doc-list__item {
+  position: relative;
   border: 1px solid var(--border);
   border-radius: var(--radius);
   background: var(--surface);
-  overflow: hidden;
+}
+
+.doc-list__item--folder .doc-list__title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.doc-list__item--drop {
+  border-color: var(--accent);
+  background: #f7f9ff;
+  box-shadow: 0 0 0 1px var(--accent);
+}
+
+.doc-list__item--dragging {
+  opacity: 0.55;
+}
+
+.doc-list__menu-btn {
+  flex: 0 0 auto;
+}
+
+.doc-list-menu {
+  position: absolute;
+  top: calc(100% - 6px);
+  right: 8px;
+  z-index: 5;
+  min-width: 170px;
+  padding: 4px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  background: var(--surface);
+  box-shadow: var(--shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.doc-list-menu__item {
+  padding: 6px 10px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  text-align: left;
+  font-size: 0.88rem;
+  cursor: pointer;
+}
+
+.doc-list-menu__item:hover {
+  background: var(--surface-muted);
+}
+
+.doc-list-menu__item:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.doc-list-menu__item--danger {
+  color: var(--danger);
+}
+
+.doc-list-menu__item--danger:hover {
+  background: var(--danger-bg);
+}
+
+.doc-list__rename {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.doc-list__rename-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 5px 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: #fff;
+}
+
+.doc-list__rename-error {
+  margin: 0 8px 8px;
 }
 
 .doc-list__item--active {
@@ -608,6 +764,7 @@ textarea:focus-visible {
   gap: 8px;
   padding: 10px 12px;
   border-top: 1px solid #f3c4bf;
+  border-radius: 0 0 var(--radius) var(--radius);
   background: var(--danger-bg);
   color: var(--danger);
   font-size: 0.86rem;

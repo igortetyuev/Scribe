@@ -545,6 +545,7 @@ async def test_schema_metadata_creates_all_tables(engine: AsyncEngine) -> None:
         "edits",
         "app_settings",
         "semantic_index_state",
+        "folders",
     }
 
 

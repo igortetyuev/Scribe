@@ -1108,14 +1108,24 @@ async def test_worker_surrogate_llm_output_fails_and_serializes(
         hub=hub,
         lease_poll_interval=0.005,
     )
-    subscription = hub.subscribe(doc_id)
+    capture_subscription = hub.subscribe(doc_id)
+    wait_subscription = hub.subscribe(doc_id)
     try:
         await manager.startup()
         await _wait_status(sm, utterance_id, "failed")
-        events = await _events_so_far(subscription)
+        await _wait_event(
+            wait_subscription,
+            lambda event: event["type"] == "utterance"
+            and event["status"] == "failed",
+        )
+        events = await _events_so_far(capture_subscription)
     finally:
         await manager.shutdown()
 
+    assert any(
+        event["type"] == "utterance" and event["status"] == "failed"
+        for event in events
+    )
     row = await _utterance(sm, utterance_id)
     assert row is not None
     assert row["status"] == "failed"
@@ -1507,8 +1517,21 @@ async def test_applied_emits_version_and_utterance_events_without_content(
     subscription = hub.subscribe(doc_id)
     try:
         await manager.startup()
+        events: list[dict[str, Any]] = []
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 3.0
+        while len(events) < 3:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                status = await _utterance_status(sm, utterance_id)
+                raise AssertionError(
+                    "timed out waiting for 3 hub events; "
+                    f"utterance status is {status!r}"
+                )
+            events.append(
+                await asyncio.wait_for(subscription.get(), timeout=remaining)
+            )
         await _wait_status(sm, utterance_id, "applied")
-        events = await _events_so_far(subscription)
     finally:
         await manager.shutdown()
 

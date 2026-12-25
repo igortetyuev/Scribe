@@ -299,6 +299,27 @@ Revision `0004` adds the `manual_trigger` value to the `utterances.kind` check c
 - **Rollout:** run `alembic upgrade head` before (or together with) deploying the code that creates `manual_trigger` rows. The new column is nullable, so no data backfill is needed; manual edits made before the migration do not get retroactive triggers.
 - **Rollback:** stop `scribe.service`, run `alembic downgrade 0003` in the same environment, and only then deploy/start the previous code revision. Downgrade `0004` -> `0003` drops the source link, converts every `kind='manual_trigger'` row to `kind='manual'`, and marks pending/processing/collecting trigger rows as failed with error code/detail `manual_trigger_unsupported`. It does not delete rows. Do not run old code before downgrading, because the old kind constraint does not allow `manual_trigger` rows. Never use `alembic downgrade base` on production.
 
+## File organization (папки)
+
+Documents can be organized into server-backed nested folders via `/api/folders` (`GET`/`POST` on the collection, `PATCH`/`DELETE` on `/{folder_id}`). Documents carry a nullable `folder_id`; documents without a folder live at the root.
+
+- **Nesting and names:** folders nest arbitrarily with no depth cap; duplicate folder names are allowed. Moving a folder under itself or one of its descendants is rejected with 409 `folder_cycle`.
+- **Deletion is empty-only:** deleting a folder that still contains documents or subfolders is rejected with 409 `folder_not_empty`. There is **no recursive delete**; empty out subfolders/move documents out first.
+- **Move is idempotent:** moving a document is a single `PATCH` transaction on the document (`folder_id` field); repeating the same move has no additional organizational effect, though it may refresh `updated_at` (a repeated direct `PATCH` writes `updated_at` unconditionally). Copy is intentionally **non-idempotent** and only runs as an explicit action (`POST /api/documents/{id}/copy` or the UI «Копировать» item): it deep-copies the source head content as the copy's initial version, keeps the source folder, and titles the copy «<title> (копия)» truncated to fit the title limit.
+- **UI:** per-item `...` menus (documents: Копировать/Переименовать/Удалить; folders: Переименовать/Удалить), inline rename, breadcrumb navigation, sorting by name/created/updated with the direction persisted in `localStorage`, and native HTML5 drag&drop of both documents and folders onto folder rows and the root/current breadcrumb drop zone (client-side same-target drops are suppressed as no-ops, and folder drops that would create a cycle are rejected client-side).
+- **Out of scope (not implemented):** folder copy/merge, recursive delete, manual ordering, multi-select, undo/trash.
+
+### File organization: migration 0007 rollout and rollback
+
+Revision `0007` adds the `folders` table and the nullable indexed `documents.folder_id` FK (`ON DELETE SET NULL`). It is additive: no data backfill, and existing documents simply have no folder.
+
+- **Rollout:** deploy upgrades automatically — `deploy.sh` runs `alembic upgrade head` as `scribe` with `/etc/scribe/.env` loaded after syncing code and before restarting the new binary, so the new schema is in place before the new code uses it. For a manual rollout, take a `pg_dump` backup first, run the same `alembic upgrade head` command as in the Migrations section, then start the new code.
+- **Rollback:** stop `scribe.service`, run `alembic downgrade 0006` in the same environment, and only then deploy/start the previous code revision. The downgrade drops `documents.folder_id` and the `folders` table: folder organization is lost on downgrade, but documents and their versions are preserved. Never use `alembic downgrade base` on production as a routine rollback.
+
+```bash
+ssh <server-alias> "sudo -n -u scribe bash -c 'set -euo pipefail; set -a; . /etc/scribe/.env; set +a; cd /srv/scribe/app/server; exec .venv/bin/alembic downgrade 0006'"
+```
+
 ## Семантический слой (Qdrant)
 
 The semantic layer is optional and **disabled by default**. It is configured primarily through runtime DB-backed settings in the web UI/API (`GET/PUT /api/settings` under `semantic`, stored in the `app_settings` row key `semantic`). Environment values (`SCRIBE_SEMANTIC_*`) are only defaults/fallbacks for the fields listed below; optional `SCRIBE_QDRANT_API_KEY` and `SCRIBE_EMBEDDING_API_KEY` are env-only service keys and are never stored in settings or returned by the API. Current provisioning copies only the existing STT/LLM fallback variables into a newly created `/etc/scribe/.env`; it does not copy semantic variables automatically, so add them manually there if you choose env fallbacks instead of runtime settings.

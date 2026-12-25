@@ -1,6 +1,7 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState, type ChangeEvent } from 'react'
 import { useStore } from '@nanostores/react'
 
+import { describeApiError } from './api'
 import { DocList } from './components/DocList'
 import { DocumentPane } from './components/DocumentPane'
 import { Icon } from './components/Icon'
@@ -11,16 +12,23 @@ import { TitleEditor } from './components/TitleEditor'
 import {
   clearError,
   connectionState,
+  createDocumentAction,
   currentDocument,
   documentList,
   error,
+  importDocumentAction,
   loading,
   openDocument,
   refreshDocumentList,
   selectedUtteranceId,
+  setError,
   utterances,
   viewMode,
 } from './store'
+
+const MAX_IMPORT_BYTES = 1024 * 1024
+const MAX_IMPORT_CHARS = 1_000_000
+const ACCEPTED_FILE_PATTERN = /\.(md|txt)$/i
 
 export default function App() {
   const docCount = useStore(documentList).length
@@ -33,6 +41,63 @@ export default function App() {
   const appError = useStore(error)
   const [listOpen, setListOpen] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
+  const [documentActionBusy, setDocumentActionBusy] = useState(false)
+  const fileInputRef = useRef<HTMLInputElement>(null)
+
+  async function handleCreateDocument(): Promise<void> {
+    if (documentActionBusy) {
+      return
+    }
+    setDocumentActionBusy(true)
+    setError(null)
+    try {
+      await createDocumentAction(null)
+    } catch (err) {
+      setError(describeApiError(err))
+    } finally {
+      setDocumentActionBusy(false)
+    }
+  }
+
+  async function handleImportFileChange(
+    event: ChangeEvent<HTMLInputElement>,
+  ): Promise<void> {
+    const input = event.currentTarget
+    const file = input.files?.[0]
+    input.value = ''
+    if (!file) {
+      return
+    }
+    setError(null)
+    if (!ACCEPTED_FILE_PATTERN.test(file.name)) {
+      setError('Можно импортировать только файлы .md и .txt.')
+      return
+    }
+    if (file.size > MAX_IMPORT_BYTES) {
+      setError('Файл больше 1 МБ — импорт невозможен.')
+      return
+    }
+    setDocumentActionBusy(true)
+    try {
+      const buffer = await file.arrayBuffer()
+      let text: string
+      try {
+        text = new TextDecoder('utf-8', { fatal: true }).decode(buffer)
+      } catch {
+        setError('Файл не является корректным UTF-8. Выберите текстовый файл в UTF-8.')
+        return
+      }
+      if (text.length > MAX_IMPORT_CHARS) {
+        setError('Файл содержит больше 1 000 000 символов.')
+        return
+      }
+      await importDocumentAction(file.name, text)
+    } catch (err) {
+      setError(describeApiError(err))
+    } finally {
+      setDocumentActionBusy(false)
+    }
+  }
 
   useEffect(() => {
     let cancelled = false
@@ -76,6 +141,33 @@ export default function App() {
             <Icon name="files" />
             <span className="btn__count">{docCount}</span>
           </button>
+          <button
+            type="button"
+            className="btn btn--icon"
+            title="Новый документ"
+            aria-label="Новый документ"
+            onClick={() => void handleCreateDocument()}
+            disabled={documentActionBusy}
+          >
+            <Icon name="file" />
+          </button>
+          <button
+            type="button"
+            className="btn btn--icon"
+            title="Импортировать .md/.txt"
+            aria-label="Импортировать .md/.txt"
+            onClick={() => fileInputRef.current?.click()}
+            disabled={documentActionBusy}
+          >
+            <Icon name="upload" />
+          </button>
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept=".md,.txt,text/markdown,text/plain"
+            hidden
+            onChange={(event) => void handleImportFileChange(event)}
+          />
           <button
             type="button"
             className="btn btn--icon"

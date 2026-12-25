@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import logging
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -31,7 +32,14 @@ from scribe.doc.ops import (
     ReplaceOp,
     apply_ops,
 )
-from scribe.models import Document, Edit, SemanticIndexState, Utterance, Version
+from scribe.models import (
+    Document,
+    Edit,
+    Folder,
+    SemanticIndexState,
+    Utterance,
+    Version,
+)
 from scribe.semantic import notify as semantic_notify
 from scribe.semantic.outbox import mark_document_dirty
 from scribe.text import contains_surrogate
@@ -40,6 +48,7 @@ logger = logging.getLogger(__name__)
 
 EDIT_LEASE_TTL_SECONDS = 30.0
 MAX_TITLE_LENGTH = 200
+COPY_TITLE_SUFFIX = " (копия)"
 MAX_UTTERANCE_CHARS = 20_000
 MANUAL_TRIGGER_TEXT = "Учёт ручной правки"
 
@@ -124,6 +133,18 @@ def title_from_filename(filename: str) -> str:
     return validate_title(base[:MAX_TITLE_LENGTH])
 
 
+def copy_title(title: str | None) -> str | None:
+    """Build the copy title, keeping «(копия)» within the title limit."""
+    if title is None:
+        return None
+    candidate = title + COPY_TITLE_SUFFIX
+    if len(candidate) > MAX_TITLE_LENGTH:
+        candidate = (
+            title[: MAX_TITLE_LENGTH - len(COPY_TITLE_SUFFIX)] + COPY_TITLE_SUFFIX
+        )
+    return candidate
+
+
 def _text_validation_error(exc: ValueError) -> DocumentValidationError:
     message = str(exc)
     if message.startswith("document_too_large"):
@@ -171,7 +192,8 @@ class DocumentCreateRequest(BaseModel):
 class DocumentPatchRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
-    title: str | None
+    title: str | None = None
+    folder_id: int | None = None
 
     @field_validator("title")
     @classmethod
@@ -252,6 +274,7 @@ class DocumentOut(BaseModel):
     id: int
     title: str | None
     head_version_id: int | None
+    folder_id: int | None
     created_at: datetime
     updated_at: datetime
 
@@ -434,6 +457,37 @@ async def create_document(session: AsyncSession, title: str | None) -> Document:
     return doc
 
 
+async def copy_document(session: AsyncSession, doc_id: int) -> Document:
+    """Create an independent copy of the source head content in one commit."""
+    source = await get_document(session, doc_id)
+    head = await _get_head_version(session, source)
+    content = (
+        copy.deepcopy(serialize_content(head.content))
+        if head is not None
+        else serialize_blocks([])
+    )
+    doc = await _insert_document(session, copy_title(source.title))
+    doc.folder_id = source.folder_id
+    version = Version(
+        document_id=doc.id,
+        seq=0,
+        parent_id=None,
+        utterance_id=None,
+        content=content,
+    )
+    session.add(version)
+    await session.flush()
+    doc.head_version_id = version.id
+    dirtied = await mark_document_dirty(
+        session, doc.id, create_if_enabled=True
+    )
+    await session.commit()
+    if dirtied:
+        semantic_notify.document_changed(doc.id)
+    logger.info("document_copied id=%s source_id=%s", doc.id, doc_id)
+    return doc
+
+
 async def update_document_title(
     session: AsyncSession, doc_id: int, title: str | None
 ) -> Document:
@@ -449,6 +503,47 @@ async def update_document_title(
     if dirtied:
         semantic_notify.document_changed(doc_id)
     logger.info("document_title_updated id=%s", doc_id)
+    return doc
+
+
+async def update_document(
+    session: AsyncSession,
+    doc_id: int,
+    *,
+    title: str | None = None,
+    folder_id: int | None = None,
+    title_provided: bool = False,
+    folder_provided: bool = False,
+) -> Document:
+    """Apply a tri-state document patch in one transaction.
+
+    Folder moves never dirty semantic indexing; title changes keep the
+    existing dirty-marking behavior.
+    """
+    doc = await get_document(session, doc_id)
+    if not title_provided and not folder_provided:
+        raise DocumentValidationError("empty_patch")
+    dirtied = False
+    if title_provided:
+        if title is not None:
+            validate_title(title)
+        doc.title = title
+        dirtied = await mark_document_dirty(
+            session, doc_id, create_if_enabled=False
+        )
+    if folder_provided:
+        if folder_id is not None:
+            folder_exists = await session.scalar(
+                select(Folder.id).where(Folder.id == folder_id)
+            )
+            if folder_exists is None:
+                raise DocumentValidationError("invalid_folder")
+        doc.folder_id = folder_id
+    doc.updated_at = utcnow()
+    await session.commit()
+    if dirtied:
+        semantic_notify.document_changed(doc_id)
+    logger.info("document_updated id=%s", doc_id)
     return doc
 
 
@@ -1121,6 +1216,7 @@ def document_detail_out(data: DocumentDetailData) -> DocumentDetailOut:
         id=doc.id,
         title=doc.title,
         head_version_id=doc.head_version_id,
+        folder_id=doc.folder_id,
         created_at=doc.created_at,
         updated_at=doc.updated_at,
         head_version=version_out(data.head_version) if data.head_version else None,
@@ -1234,6 +1330,8 @@ __all__ = [
     "allocate_utterance_seq",
     "apply_manual_op",
     "commit_version",
+    "copy_document",
+    "copy_title",
     "create_document",
     "delete_document",
     "delete_last_utterance",
@@ -1256,6 +1354,7 @@ __all__ = [
     "serialize_blocks",
     "serialize_content",
     "summarize_manual_ops",
+    "update_document",
     "update_document_content",
     "update_document_title",
     "version_out",

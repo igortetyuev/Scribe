@@ -25,6 +25,15 @@ export interface DocumentOut {
   id: number
   title: string | null
   head_version_id: number | null
+  folder_id?: number | null
+  created_at: string
+  updated_at: string
+}
+
+export interface FolderOut {
+  id: number
+  name: string
+  parent_id: number | null
   created_at: string
   updated_at: string
 }
@@ -79,7 +88,18 @@ export interface DocumentCreateRequest {
 }
 
 export interface DocumentPatchRequest {
-  title: string | null
+  title?: string | null
+  folder_id?: number | null
+}
+
+export interface FolderCreateRequest {
+  name: string
+  parent_id?: number | null
+}
+
+export interface FolderPatchRequest {
+  name?: string | null
+  parent_id?: number | null
 }
 
 export interface DocumentImportRequest {

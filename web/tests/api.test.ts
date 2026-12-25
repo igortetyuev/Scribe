@@ -3,9 +3,15 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   ApiError,
   checkSemantic,
+  copyDocument,
+  createFolder,
   createTextUtterance,
+  deleteFolder,
   deleteUtterance,
   describeApiError,
+  listFolders,
+  patchDocument,
+  patchFolder,
   proofreadDocument,
   withBasePath,
 } from '../src/api'
@@ -155,6 +161,172 @@ describe('createTextUtterance', () => {
     const headers = new Headers(init.headers)
     expect(headers.get('X-Scribe')).toBe('1')
     expect(headers.get('Content-Type')).toBe('application/json')
+  })
+})
+
+describe('folder API request shapes', () => {
+  const folderOut = {
+    id: 1,
+    name: 'Папка',
+    parent_id: null,
+    created_at: '2025-01-01T00:00:00Z',
+    updated_at: '2025-01-01T00:00:00Z',
+  }
+
+  it('lists folders via GET /api/folders with X-Scribe header', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify([folderOut]), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+
+    const result = await listFolders()
+
+    expect(result).toEqual([folderOut])
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit]
+    expect(url).toBe(withBasePath('/api/folders'))
+    expect(init.method).toBe('GET')
+    expect(init.body).toBeUndefined()
+    expect(init.credentials).toBe('same-origin')
+    const headers = new Headers(init.headers)
+    expect(headers.get('X-Scribe')).toBe('1')
+  })
+
+  it('creates a folder with name and optional parent_id', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify(folderOut), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+
+    await createFolder({ name: 'Папка', parent_id: 3 })
+
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit]
+    expect(url).toBe(withBasePath('/api/folders'))
+    expect(init.method).toBe('POST')
+    expect(init.body).toBe(JSON.stringify({ name: 'Папка', parent_id: 3 }))
+    const headers = new Headers(init.headers)
+    expect(headers.get('X-Scribe')).toBe('1')
+    expect(headers.get('Content-Type')).toBe('application/json')
+  })
+
+  it('patches a folder with tri-state fields', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify(folderOut), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+
+    await patchFolder(1, { parent_id: null })
+
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit]
+    expect(url).toBe(withBasePath('/api/folders/1'))
+    expect(init.method).toBe('PATCH')
+    expect(init.body).toBe(JSON.stringify({ parent_id: null }))
+  })
+
+  it('deletes a folder and returns void on 204', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response(null, { status: 204 }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(deleteFolder(1)).resolves.toBeUndefined()
+
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit]
+    expect(url).toBe(withBasePath('/api/folders/1'))
+    expect(init.method).toBe('DELETE')
+    expect(init.body).toBeUndefined()
+  })
+
+  it('copies a document via POST /api/documents/{id}/copy', async () => {
+    const copy = { ...folderOut, title: 'Копия', head_version_id: null, folder_id: null }
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify(copy), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+
+    const result = await copyDocument(42)
+
+    expect(result).toEqual(copy)
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit]
+    expect(url).toBe(withBasePath('/api/documents/42/copy'))
+    expect(init.method).toBe('POST')
+    expect(init.body).toBeUndefined()
+    const headers = new Headers(init.headers)
+    expect(headers.get('X-Scribe')).toBe('1')
+  })
+
+  it('moves a document with a tri-state folder_id patch', async () => {
+    const updated = { ...folderOut, title: null, head_version_id: null, folder_id: null }
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify(updated), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+
+    await patchDocument(42, { folder_id: null })
+
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit]
+    expect(url).toBe(withBasePath('/api/documents/42'))
+    expect(init.method).toBe('PATCH')
+    expect(init.body).toBe(JSON.stringify({ folder_id: null }))
+  })
+})
+
+describe('folder and copy error mapping', () => {
+  it.each([
+    [409, 'folder_not_empty'],
+    [409, 'folder_cycle'],
+    [404, 'folder_not_found'],
+    [422, 'invalid_folder'],
+    [422, 'empty_patch'],
+    [422, 'folder_name_required'],
+    [422, 'folder_name_too_long'],
+    [422, 'invalid_folder_name'],
+    [404, 'document_not_found'],
+  ])('maps %i %s to a Russian message without leaking the raw body', async (status, code) => {
+    const rawBody = 'internal backend detail that must not leak'
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ detail: { code, message: rawBody } }), {
+        status,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+
+    let caught: unknown
+    try {
+      await listFolders()
+    } catch (err) {
+      caught = err
+    }
+
+    expect(caught).toBeInstanceOf(ApiError)
+    const apiError = caught as ApiError
+    expect(apiError.status).toBe(status)
+    expect(apiError.code).toBe(code)
+    const displayed = describeApiError(apiError)
+    expect(displayed).not.toBe(code)
+    expect(displayed).not.toContain(rawBody)
+    expect(displayed).toMatch(/[а-яА-Я]/)
+  })
+
+  it('maps folder_not_empty and folder_cycle to distinct Russian texts', () => {
+    const notEmpty = describeApiError(new ApiError(409, 'folder_not_empty', 'folder_not_empty'))
+    const cycle = describeApiError(new ApiError(409, 'folder_cycle', 'folder_cycle'))
+    expect(notEmpty).not.toBe(cycle)
+    expect(notEmpty).toContain('папк')
+    expect(cycle).toContain('папк')
   })
 })
 
