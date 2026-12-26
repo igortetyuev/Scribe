@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from sqlalchemy import event, select
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -16,7 +17,7 @@ from sqlalchemy.ext.asyncio import (
 
 from scribe import cli, db
 from scribe.db import Base, utcnow
-from scribe.models import SemanticIndexState
+from scribe.models import SemanticIndexState, User
 from scribe.semantic import indexer as indexer_module
 from scribe.semantic import notify
 from scribe.semantic.errors import SemanticError
@@ -30,6 +31,8 @@ QDRANT_URL = "http://qdrant.example.test:6333"
 EMBEDDING_URL = "http://embedding.example.test:11434"
 COLLECTION = "scribe_documents__bgem3"
 VECTOR_NAME = "ollama-bge-m3"
+TEST_OWNER_USERNAME = "semantic-owner"
+_UNSET_OWNER = object()
 
 
 @pytest.fixture
@@ -38,6 +41,13 @@ async def engine(tmp_path: Path) -> AsyncEngine:
         f"sqlite+aiosqlite:///{tmp_path / 'semantic-indexer.sqlite'}",
         connect_args={"timeout": 30},
     )
+
+    @event.listens_for(eng.sync_engine, "connect")
+    def _enable_sqlite_fks(dbapi_connection: Any, _connection_record: Any) -> None:
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.close()
+
     async with eng.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
     db.set_engine(eng)
@@ -290,15 +300,38 @@ async def _set_semantic(
         )
 
 
+async def _ensure_owner(
+    sessions: async_sessionmaker[AsyncSession],
+    *,
+    username: str = TEST_OWNER_USERNAME,
+) -> int:
+    async with sessions() as session:
+        user = await session.scalar(
+            select(User).where(User.username == username)
+        )
+        if user is None:
+            user = User(username=username, password_hash=None)
+            session.add(user)
+        await session.commit()
+        return int(user.id)
+
+
 async def _import_doc(
     sessions: async_sessionmaker[AsyncSession],
     markdown: str = "# One\n\nAlpha\n\n# Two\n\nBeta\n",
     *,
     title: str = "Doc",
+    owner_id: Any = _UNSET_OWNER,
 ) -> int:
+    if owner_id is _UNSET_OWNER:
+        owner_id = await _ensure_owner(sessions)
     async with sessions() as session:
         doc = await documents_service.import_document(
-            session, filename="doc.md", content=markdown, title=title
+            session,
+            filename="doc.md",
+            content=markdown,
+            title=title,
+            owner_id=owner_id,
         )
         return int(doc.id)
 
@@ -360,17 +393,26 @@ async def test_full_reconcile_creates_collection_upserts_and_completes(
         "collection_vector_size",
         "create_collection",
         "ensure_payload_index",
+        "ensure_payload_index",
         "upsert",
     ]
+    ensure_fields = [
+        info["field_name"]
+        for name, info in qdrant.calls
+        if name == "ensure_payload_index"
+    ]
+    assert ensure_fields == ["document_id", "owner_id"]
     assert qdrant.collections[COLLECTION] == {
         "size": 3,
         "vector_name": VECTOR_NAME,
     }
     assert len(embedder.calls) == 1 and len(embedder.calls[0]) == 2
     assert len(qdrant.points) == 2
+    owner_id = await _ensure_owner(sessions)
     payloads = [point["payload"] for point in qdrant.points.values()]
     assert all(payload["source"] == "scribe" for payload in payloads)
     assert all(payload["document_id"] == doc_id for payload in payloads)
+    assert all(payload["owner_id"] == owner_id for payload in payloads)
     assert all(payload["title"] == "Doc" for payload in payloads)
     assert all(payload["version_seq"] == 0 for payload in payloads)
     assert all(payload["chunk_key"] for payload in payloads)
@@ -489,6 +531,243 @@ async def test_missing_document_deletes_points_by_filter(
     assert qdrant.points == {}
     state = await _state(sessions, doc_id)
     assert state.indexed_seq == state.cleanup_seq == state.dirty_seq
+
+
+async def test_owner_index_ensure_cache_is_keyed_by_backend_and_collection(
+    sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    clock = FakeClock()
+    await _set_semantic(sessions, debounce=1)
+    doc_id = await _import_doc(sessions)
+    clock.advance(2)
+    backend_a = FakeQdrant()
+    backend_b = FakeQdrant()
+    backend_b.seed_collection(size=3)
+    backends = {
+        QDRANT_URL: backend_a,
+        "http://other-qdrant.example.test:6333": backend_b,
+    }
+    embedder = FakeEmbedder(dim=3)
+
+    def factory(semantic: Any) -> SemanticClients:
+        return SemanticClients(embedder, backends[semantic.qdrant_url])
+
+    idx = SemanticIndexer(
+        sessionmaker=sessions,
+        clients_factory=factory,
+        clock=clock,
+    )
+    assert await idx.process_due_once()
+    assert backend_a.call_names() == [
+        "collection_vector_size",
+        "create_collection",
+        "ensure_payload_index",
+        "ensure_payload_index",
+        "upsert",
+    ]
+    assert backend_b.calls == []
+
+    # Same backend+collection: cached success avoids a redundant ensure.
+    await _mark(sessions, doc_id, clock)
+    clock.advance(2)
+    backend_a.clear_calls()
+    embedder.calls.clear()
+    assert await idx.process_due_once()
+    assert backend_a.call_names() == [
+        "collection_vector_size",
+        "scroll_document",
+    ]
+
+    # Runtime settings change to a different backend with the same
+    # collection name: the owner index must be ensured on backend B before
+    # its first upsert.
+    async with sessions() as session:
+        await update_settings(
+            session,
+            SettingsUpdate(
+                semantic=SemanticUpdate(
+                    qdrant_url="http://other-qdrant.example.test:6333"
+                )
+            ),
+        )
+    await _mark(sessions, doc_id, clock)
+    clock.advance(2)
+    backend_b.clear_calls()
+    embedder.calls.clear()
+    assert await idx.process_due_once()
+    assert backend_b.call_names() == [
+        "collection_vector_size",
+        "scroll_document",
+        "ensure_payload_index",
+        "upsert",
+    ]
+    ensure_indices = [
+        index
+        for index, (name, info) in enumerate(backend_b.calls)
+        if name == "ensure_payload_index"
+    ]
+    assert len(ensure_indices) == 1
+    ensure_index = ensure_indices[0]
+    assert backend_b.calls[ensure_index][1] == {
+        "collection": COLLECTION,
+        "field_name": "owner_id",
+    }
+    first_upsert_index = backend_b.call_names().index("upsert")
+    assert ensure_index < first_upsert_index
+    owner_id = await _ensure_owner(sessions)
+    assert all(
+        point["payload"]["owner_id"] == owner_id
+        for point in backend_b.points.values()
+    )
+
+
+async def test_owner_index_ensure_failure_is_retryable_and_blocks_upsert(
+    sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    clock = FakeClock()
+    await _set_semantic(sessions, debounce=1)
+    doc_id = await _import_doc(sessions)
+    clock.advance(2)
+    qdrant = FakeQdrant()
+    qdrant.seed_collection(size=3)
+    embedder = FakeEmbedder(dim=3)
+    idx = _indexer(sessions, qdrant, embedder, clock)
+    qdrant.errors["ensure_payload_index"] = [SemanticError("timeout")]
+    assert await idx.process_due_once()
+    state = await _state(sessions, doc_id)
+    assert state.indexed_seq == 0
+    assert state.attempts == 1
+    assert state.last_error_code == "timeout"
+    assert state.next_attempt_at is not None
+    assert "upsert" not in qdrant.call_names()
+    assert qdrant.points == {}
+
+    clock.advance(10)
+    qdrant.clear_calls()
+    embedder.calls.clear()
+    assert await idx.process_due_once()
+    names = qdrant.call_names()
+    assert names.count("ensure_payload_index") == 1
+    ensure_index = names.index("ensure_payload_index")
+    assert qdrant.calls[ensure_index][1] == {
+        "collection": COLLECTION,
+        "field_name": "owner_id",
+    }
+    assert "upsert" in names
+    assert ensure_index < names.index("upsert")
+    assert len(qdrant.points) == 2
+    owner_id = await _ensure_owner(sessions)
+    assert all(
+        point["payload"]["owner_id"] == owner_id
+        for point in qdrant.points.values()
+    )
+    state = await _state(sessions, doc_id)
+    assert state.indexed_seq == state.dirty_seq == 1
+
+
+@pytest.mark.parametrize(
+    "corrupt_owner",
+    ["missing", "mismatched"],
+)
+async def test_legacy_points_without_owner_are_repaired_without_reembedding(
+    sessions: async_sessionmaker[AsyncSession],
+    corrupt_owner: str,
+) -> None:
+    clock = FakeClock()
+    await _set_semantic(sessions, debounce=1)
+    doc_id = await _import_doc(sessions)
+    clock.advance(2)
+    qdrant = FakeQdrant()
+    embedder = FakeEmbedder(dim=3)
+    idx = _indexer(sessions, qdrant, embedder, clock)
+    assert await idx.process_due_once()
+    owner_id = await _ensure_owner(sessions)
+    assert len(qdrant.points) == 2
+
+    for point in qdrant.points.values():
+        if corrupt_owner == "missing":
+            point["payload"].pop("owner_id", None)
+        else:
+            point["payload"]["owner_id"] = owner_id + 100
+    await _mark(sessions, doc_id, clock)
+    clock.advance(2)
+    qdrant.clear_calls()
+    embedder.calls.clear()
+    assert await idx.process_due_once()
+    assert embedder.calls == []
+    names = qdrant.call_names()
+    assert "upsert" not in names
+    assert "delete_points" not in names
+    assert "create_collection" not in names
+    assert "set_document_payload" in names
+    payload_calls = [
+        info for name, info in qdrant.calls if name == "set_document_payload"
+    ]
+    assert payload_calls[0]["payload_keys"] == sorted(
+        ["version_id", "version_seq", "title", "updated_at", "owner_id"]
+    )
+    assert all(
+        point["payload"]["owner_id"] == owner_id
+        for point in qdrant.points.values()
+    )
+    state = await _state(sessions, doc_id)
+    assert state.indexed_seq == state.dirty_seq == 2
+
+
+async def test_null_owned_document_is_not_indexed_and_points_removed(
+    sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    clock = FakeClock()
+    await _set_semantic(sessions, debounce=1)
+    doc_id = await _import_doc(sessions, owner_id=None)
+    clock.advance(2)
+    qdrant = FakeQdrant()
+    qdrant.seed_collection(size=3)
+    qdrant.add_point("legacy-1", document_id=doc_id, payload={"title": "Doc"})
+    embedder = FakeEmbedder(dim=3)
+    idx = _indexer(sessions, qdrant, embedder, clock)
+    assert await idx.process_due_once()
+    assert embedder.calls == []
+    names = qdrant.call_names()
+    assert "upsert" not in names
+    assert "create_collection" not in names
+    assert "delete_document" in names
+    assert qdrant.points == {}
+    state = await _state(sessions, doc_id)
+    assert state.indexed_seq == state.dirty_seq == 1
+    assert state.last_success_at is not None
+
+    await _mark(sessions, doc_id, clock)
+    clock.advance(2)
+    qdrant.clear_calls()
+    assert await idx.process_due_once()
+    assert "delete_document" in qdrant.call_names()
+    assert embedder.calls == []
+    state = await _state(sessions, doc_id)
+    assert state.indexed_seq == state.dirty_seq == 2
+
+
+async def test_cleanup_null_owned_document_deletes_points(
+    sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    clock = FakeClock()
+    await _set_semantic(sessions, debounce=1)
+    doc_id = await _import_doc(sessions, owner_id=None)
+    clock.advance(2)
+    qdrant = FakeQdrant()
+    qdrant.seed_collection(size=3)
+    qdrant.add_point("legacy-1", document_id=doc_id, payload={"title": "Doc"})
+    await _set_semantic(sessions, enabled=True, indexing=False, debounce=1)
+    embedder = FakeEmbedder(dim=3)
+    idx = _indexer(sessions, qdrant, embedder, clock)
+    assert await idx.process_due_once()
+    assert embedder.calls == []
+    assert "delete_document" in qdrant.call_names()
+    assert "upsert" not in qdrant.call_names()
+    assert qdrant.points == {}
+    state = await _state(sessions, doc_id)
+    assert state.cleanup_seq == state.dirty_seq == 1
+    assert state.indexed_seq == 0
 
 
 async def test_tombstone_reconcile_still_deletes_original_after_replacement(
@@ -1148,7 +1427,10 @@ async def test_cli_all_apply_processes_current_documents_and_tracked_tombstones(
     doc_a = await _import_doc(sessions, "# A\n\nAlpha", title="A")
     doc_b = await _import_doc(sessions, "# B\n\nBeta", title="B")
     async with sessions() as session:
-        doc_c = await documents_service.create_document(session, "C")
+        owner_id = await _ensure_owner(sessions)
+        doc_c = await documents_service.create_document(
+            session, "C", owner_id=owner_id
+        )
         doc_c_id = int(doc_c.id)
     async with sessions() as session:
         await documents_service.delete_document(session, doc_b)

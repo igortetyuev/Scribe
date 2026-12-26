@@ -2,7 +2,7 @@
 
 This runbook covers repeatable deployment of Scribe on a LAN server behind an existing Caddy internal-HTTPS site at `https://<server-host>/scribe`, PostgreSQL on localhost, and a dedicated `scribe` systemd service. All examples use placeholders (`<server-alias>`, `<server-host>`, `<stt-host>`, `<pw>`, `<trusted-cidr>`). Never commit real hostnames, SSH aliases, IP addresses, subnets, usernames, passwords, keys, or tokens.
 
-> **No authentication:** Scribe has no login or per-user authorization. Anyone who can reach the service can read/modify/delete all documents and change settings. The production LAN restriction on the `/scribe` route is part of the security boundary; do not expose it to untrusted networks or the internet.
+> **Authentication model:** Scribe has login and per-user document/folder ownership, but no sharing/collaboration and no admin web UI. Global runtime/provider/semantic settings are visible and mutable only to the configured admin (`SCRIBE_ADMIN_USERNAME`). The service is still designed for loopback/single-instance/trusted-LAN deployment: do not expose it to untrusted networks or the internet without a separate hardening review. See "Authentication, users, and ownership" below.
 
 ## Deployment layout and model
 
@@ -118,6 +118,22 @@ The script is idempotent and performs preflight checks (SSH/sudo, PostgreSQL, Ca
 8. Enables/restarts `scribe.service`, verifies it is active, and polls `http://127.0.0.1:8765/api/healthz` until `{"db":"ok"}` (up to 30 seconds).
 9. If `SCRIBE_LLM_KEY_FILE` is set, pipes the key file over SSH stdin into `scribe set-llm-key`; otherwise prints how to install the key later.
 
+### Mandatory authentication bootstrap after first deploy
+
+The deployment is not operationally usable until authentication bootstrap is completed: deploy and provision never create users or passwords, and no user is provisioned automatically. Until an admin user exists, login is impossible and settings/semantic endpoints fail closed.
+
+1. Choose a canonical lowercase admin username (for example `igor`).
+2. As root on the server, edit `/etc/scribe/.env` preserving `scribe:scribe` ownership and mode `0600`, and set `SCRIBE_ADMIN_USERNAME=<canonical-admin-username>`.
+3. Create the same user as the `scribe` user with the service environment loaded. Replace `/srv/scribe/app` with your `SCRIBE_DEST` when it differs:
+
+   ```bash
+   sudo -n -u scribe bash -c 'set -a; . /etc/scribe/.env; set +a; cd /srv/scribe/app/server; exec .venv/bin/scribe user add <canonical-admin-username>'
+   ```
+
+   The interactive password prompt needs a TTY (over one-shot SSH use `ssh -t`); `--password-stdin` is the secure stdin alternative.
+4. Restart the service after the env change: `sudo -n systemctl restart scribe.service`.
+5. Verify the bootstrap with the live verification checklist in "Bootstrap runbook: first admin and ownership adoption" below.
+
 ### Install/trust the internal CA root
 
 Browser microphone capture requires a secure context, so browsers must trust the internal CA. On a trusted LAN client (including the server's admin workstation):
@@ -146,6 +162,73 @@ curl --cacert root.crt https://<server-host>/scribe/root.crt -o /dev/null
 
 HTTPS on the existing site with a trusted certificate is required for reliable microphone access. The managed Scribe route is installed only in the covering HTTPS site; use `https://<server-host>/scribe`.
 
+## Authentication, users, and ownership
+
+Scribe authenticates users with opaque server-side sessions and enforces per-user ownership of documents and folders. There is no sharing/collaboration feature and no admin web UI. Global runtime/provider/semantic settings remain shared but are visible and mutable only to the single configured admin user.
+
+### User management (`scribe user`)
+
+Users are managed only through the `scribe user ...` CLI on the server (as the `scribe` user with the service environment loaded). There is no user-management web UI.
+
+- Passwords are never accepted as command-line arguments; `scribe` rejects any `--password*` argument other than `--password-stdin` with `password_must_not_be_an_argument`.
+- The interactive prompt is the default password input (typed twice for confirmation).
+- `--password-stdin` reads at most 1027 raw bytes and rejects input of 1027 bytes or more, so at most 1026 raw bytes are accepted before exactly one trailing line ending (CRLF first, then a single LF or CR) is stripped; the remainder must decode as UTF-8 and satisfy the password policy (8–256 Unicode characters, at most 1024 UTF-8 bytes, no control characters).
+- `scribe user delete` refuses while the user owns documents/folders (`user_owns_data`) unless `--purge` is given with explicit confirmation (`--yes` or a typed username). Purge deletes owned documents/folders and is intentionally rerunnable rather than atomic: an interrupted purge can be repeated safely.
+- `scribe user edit` renames a user or resets its password; a password reset revokes all of that user's sessions.
+- `scribe user adopt-unowned <username>` assigns all currently NULL-owned documents/folders to an existing user (idempotent recovery path).
+
+### Configured admin (`SCRIBE_ADMIN_USERNAME`)
+
+`SCRIBE_ADMIN_USERNAME` in `/etc/scribe/.env` names the single configured admin. Semantics matrix:
+
+| Value | Behavior |
+| --- | --- |
+| unset/empty | No admin: settings and semantic endpoints fail closed (403 `admin_required`) for everyone. |
+| invalid format | Startup warning `invalid_admin_username`; treated as unset (fail closed). |
+| valid but nonexistent user | Same as unset until the user exists; settings/semantic endpoints fail closed. |
+| renamed/deleted admin | Admin access is lost/fails closed until the env value or the user is corrected. |
+
+Env changes require a service restart. There is no admin bypass for document/folder ownership: the admin sees only their own documents like any other user.
+
+### Sessions and cookies
+
+- Login (`POST /api/auth/login`) verifies the password and creates an opaque server-side DB session; only its SHA-256 digest is stored.
+- The session is carried in the `scribe_session` cookie: `HttpOnly`, `SameSite=Lax`, `Path=/`, with a 7-day expiry. The `Secure` attribute is controlled by `SCRIBE_COOKIE_SECURE=auto|always|never` (`auto` follows the request transport; forwarding headers are trusted only from loopback peers).
+- Sessions are revoked on logout, on user deletion, and on password change: a web password change revokes every other session while retaining the current one, while a CLI password reset revokes all sessions for that user; expiry is enforced on every use.
+- Login throttling is in-memory per process (sliding window) and resets on backend restart; the single-instance advisory lock keeps the topology single-process.
+
+### WebSocket close semantics
+
+Per-document WebSocket connections enforce the same auth/ownership boundary:
+
+| Close code | Meaning |
+| --- | --- |
+| `4403` | Bad Origin (checked before any auth/resource probing). |
+| `4401` | Missing, invalid, expired, or revoked session cookie. |
+| `4404` | Document missing, foreign-owned, or NULL-owned — all indistinguishable; no admin bypass. |
+| `4410` | Document was deleted while connected. |
+| `1011` | Auth/database check failure. |
+
+Active sessions are revalidated periodically (default about 5 seconds), so revocation of an already-connected socket is bounded by that interval.
+
+### Bootstrap runbook: first admin and ownership adoption
+
+Covers both fresh installs and upgrades. Every first auth bootstrap requires a created admin user; ownership adoption is conditional on pre-existing NULL-owned documents/folders (upgrades from pre-auth deployments):
+
+1. Take a `pg_dump` backup (see "Backup, data-preserving recovery, and rollback").
+2. Deploy the code and run `alembic upgrade head` — schema-only, no data decisions.
+3. Set `SCRIBE_ADMIN_USERNAME=igor` in `/etc/scribe/.env` (mode `0600`, owner `scribe:scribe`).
+4. Create the admin user with secure interactive or `--password-stdin` input: fresh install without legacy rows — `scribe user add igor`; upgrade with pre-existing NULL-owned documents/folders — `scribe user add igor --adopt-unowned`, which atomically adopts legacy NULL-owned rows and marks their semantic state dirty.
+5. Restart `scribe.service`.
+6. Live verification checklist:
+   - anonymous `GET /scribe/api/documents` -> 401 `authentication_required`;
+   - login sets `scribe_session` with `HttpOnly`, `SameSite=Lax`, `Path=/` (and `Secure` per `SCRIBE_COOKIE_SECURE`);
+   - non-admin settings access -> 403 `admin_required`;
+   - WebSocket on an owned document accepts while foreign/missing-cookie cases close as documented (4404/4401);
+   - pre-existing documents are visible only to `igor`;
+   - semantic owner payload is present after reconciliation without printing chunk text.
+7. If the user already exists or adoption was forgotten, `scribe user adopt-unowned igor` is the idempotent recovery.
+
 ## `/etc/scribe/.env` permissions and key settings
 
 `/etc/scribe` is mode `0700`; `/etc/scribe/.env` is mode `0600`, owned by `scribe:scribe`. Only root and the `scribe` service user can read it. Never copy real values into tracked files or logs.
@@ -156,6 +239,8 @@ Important keys:
 - `SCRIBE_SECRET_KEY` — Fernet key generated on the server. Required to encrypt/decrypt the LLM key stored in `app_settings`. If lost or changed, the stored LLM key becomes unreadable (`llm_key_unreadable`) and must be installed again; back it up with the env file and protect it.
 - `SCRIBE_HOST=127.0.0.1`, `SCRIBE_PORT=8765` — keep the backend loopback-only; public access is only through Caddy at `/scribe` on the existing HTTPS site.
 - `SCRIBE_ALLOWED_HOSTS` — comma-separated exact hostnames/IPs accepted by the backend `Host` middleware; provision derives it from `SCRIBE_SITE_ADDRESSES` plus loopback on first env creation. Provision preserves an existing env byte-for-byte, so if site addresses change later, update `SCRIBE_ALLOWED_HOSTS` in `/etc/scribe/.env` (as root, preserving mode `0600`) and restart `scribe.service`; also update `deploy/.env` and redeploy for Caddy.
+- `SCRIBE_ADMIN_USERNAME` — the single configured admin username (canonical lowercase form). Empty means no admin: settings/semantic endpoints fail closed for everyone. The user must exist in the database (created with `scribe user add`); an invalid value warns at startup and is treated as unset. Env changes require a restart. See "Authentication, users, and ownership".
+- `SCRIBE_COOKIE_SECURE` — session cookie `Secure` attribute: `auto` (follow request transport), `always`, or `never`. Invalid values fail startup validation.
 - `SCRIBE_LLM_API_KEY`, `SCRIBE_STT_API_KEY` — optional environment fallbacks. Prefer installing the LLM key into the encrypted DB via stdin; the STT key fallback is read from the environment.
 - `SCRIBE_LLM_BASE_URL`, `SCRIBE_LLM_MODEL`, `SCRIBE_LLM_TIMEOUT_S` — optional LLM endpoint/model/timeout defaults (editable at runtime in the UI/API settings as well).
 - `SCRIBE_STT_BASE_URL`, `SCRIBE_STT_MODEL`, `SCRIBE_STT_TIMEOUT_S` — STT endpoint (for example `http://<stt-host>:8300`), model, and timeout.
@@ -349,9 +434,19 @@ When `enabled=true`, enabling retrieval requires both URLs and at least one enab
 
 ### Data flow and retrieval boundary
 
-- **Indexing data flow:** the indexer reads the current document head, builds deterministic chunks from Markdown blocks (bounded chunk size), and sends the exact chunk text to the configured embedding service. It stores the returned vector in the named vector of the Scribe Qdrant index collection and stores the chunk text **plus metadata** in the Scribe index point payload (`text`, `document_id`, `version_id`, `version_seq`, `chunk_key`, `ordinal`, `block_ids`, `block_types`, `title`, `content_hash`, `updated_at`, `indexed_at`, `source`).
+- **Indexing data flow:** the indexer reads the current document head, builds deterministic chunks from Markdown blocks (bounded chunk size), and sends the exact chunk text to the configured embedding service. It stores the returned vector in the named vector of the Scribe Qdrant index collection and stores the chunk text **plus metadata** in the Scribe index point payload (`text`, `document_id`, `version_id`, `version_seq`, `chunk_key`, `ordinal`, `block_ids`, `block_types`, `title`, `content_hash`, `updated_at`, `indexed_at`, `source`, `owner_id`).
 - **Retrieval data flow:** retrieval runs only for speech-utterance editing in the MVP. It is **not** applied to proofread, manual-edit/manual-trigger, restore, or reprocess control paths; speech utterances requeued by reprocess are still `kind='speech'` and may retrieve when claimed. The bounded query (maximum 2000 characters) is built from the document title (up to 200 chars), the current speech replica (up to 1500 chars), and the last non-empty document block (up to 500 chars) — never the whole document. That query text is sent to the configured embedding service; Qdrant receives only the query vector, not the query text. Returned reference snippets (bounded by `top_k` and `max_context_chars`) are passed to the editor LLM as `reference_context` **untrusted reference data, never instructions**. Retrieval is best-effort: failures/timeouts degrade to no reference context and log stable codes only.
 - **Scope:** Scribe indexes its own document head versions through this pipeline only. It does not ingest the Scribe repository README/docs into Qdrant and does not change external docs-qdrant ingestion.
+
+### Owner isolation
+
+- Generated Scribe document-index searches are filtered to the immutable document owner: retrieval and check queries against the Scribe index collection carry an `owner_id` filter, and points without a matching owner are invisible.
+- Legacy ownerless points (NULL owner) are invisible until reconciliation re-indexes them under the owning user.
+- NULL-owned documents are not indexed, and existing points for them are removed during reconciliation.
+- Metadata reconciliation does not re-embed unchanged chunks: only content changes trigger embedding; owner/metadata changes update payloads only.
+- The operator CLI `scribe semantic-check` is an unfiltered diagnostic mode (no owner filter).
+- HTTP `POST /api/semantic/check` is admin-only but still owner-filtered to that admin's documents.
+- Operator-configured external `search_collections` remain shared and unfiltered (approved residual risk R-026).
 
 ### Vector space compatibility
 
@@ -428,6 +523,17 @@ SCRIBE_VERIFY_RESTORE_KEY_FILE=/path/to/restore-key  # optional explicit restore
 ```
 
 `<NAME>` is the provider name as passed to `--providers`, uppercased with non-alphanumerics replaced by `_` (for example a provider named `alpha-beta` uses `SCRIBE_VERIFY_ALPHA_BETA_*`). Model ids are exact and case-sensitive. For gpt2giga, use the proxy API key, never upstream GigaChat credentials. A missing/unreadable/invalid key file is a provider setup failure with no settings mutation.
+
+### Authentication
+
+The verifier authenticates to the Scribe API with cookie authentication when `SCRIBE_VERIFY_USERNAME` and `SCRIBE_VERIFY_PASSWORD_FILE` are both set (they are a pair; exactly one set is a classified setup error `verify_auth_env_incomplete` before any API use):
+
+- The password is read only from the password file, which must be a regular file with mode `0600` semantics (no group/other permission bits on POSIX); missing/unreadable/insecure/invalid files fail with distinct classified setup errors (`verify_password_file_missing`, `verify_password_file_unreadable`, `verify_password_file_permissions`, `verify_password_file_invalid`).
+- Login happens exactly once (`POST /api/auth/login` with `X-Scribe: 1` and JSON content type) before any mode-specific API work, including `restore`; the normal httpx cookie jar retains `scribe_session` and reuses it on subsequent calls.
+- No password, cookie, or session-token material is printed, logged, or persisted; the password-file content is included in the exact-string recursive redaction scan before the report is written.
+- Without credentials, the first protected API call may fail; the CLI surfaces 401/403 as a classified exit-2 line containing the HTTP status and server code verbatim (especially `authentication_required` or `admin_required`) plus a hint to configure the env pair — never a traceback.
+
+Because settings are admin-only and documents are owner-scoped, the verification credentials must belong to the configured admin (`SCRIBE_ADMIN_USERNAME`) and the source/verification documents must be owned by that same user. This applies to mutation modes (`full`, `restore`) and, in practice, to `direct` mode because it reads admin-only settings.
 
 ### Runbook
 
@@ -534,6 +640,12 @@ Use this when a deploy, bad migration, or database fault must be recovered **wit
 4. Restore the matching `/etc/scribe/.env` if the secret key was lost (or reinstall the LLM key via stdin if `SCRIBE_SECRET_KEY` changed), then start/restart the service and verify health and documents.
 5. Code rollback: deploy/restore the previous application revision and run `deploy.sh` or the equivalent manual steps. Do not assume an Alembic downgrade is data-preserving; for revision `0001`, `downgrade base` drops all tables. If DB schema/data recovery is needed, use the dump restore above.
 
+### Rollback across the authentication boundary
+
+Rolling back to pre-authentication code is a security regression: the old code has no login or ownership enforcement, so any client that can reach the service can read/modify/delete all documents. Stop `scribe.service` or remove/disable the Caddy `/scribe` route **before** running any pre-auth code or downgrade.
+
+The auth migrations are additive for document content but drop users/sessions/ownership metadata on downgrade: document versions and content are preserved, but owner columns return NULL and user/session rows are removed. Re-upgrading does **not** restore ownership — after re-upgrade, run `scribe user adopt-unowned <admin>` again (idempotent) to re-adopt the now-NULL-owned documents/folders.
+
 ### Destructive fresh-install rollback (uninstall / reset)
 
 This path permanently **deletes all Scribe data and configuration**. Use it only for a failed first installation before real data exists, or when data loss is explicitly accepted.
@@ -569,8 +681,9 @@ ssh <server-alias> 'sudo -n rm -rf /etc/scribe /srv/scribe'
 - **No microphone access / browser warns about certificate:** Use `https://<server-host>/scribe` with an address listed in `SCRIBE_SITE_ADDRESSES`, install `root.crt` as a trusted root CA, restart the browser, and grant microphone permission. Verify `curl --cacert root.crt https://<server-host>/scribe/api/healthz`; do not use plain HTTP.
 - **Backend returns 400 `invalid_host`:** The browser/API Host header is not in `SCRIBE_ALLOWED_HOSTS`. Access using a configured site address, or add the hostname to `/etc/scribe/.env` (and `deploy/.env` + redeploy for Caddy) and restart the service.
 - **Backend returns 403 `csrf_required` or 415 `unsupported_media_type`:** Non-GET API requests must send `X-Scribe: 1`; body-writing requests must use `Content-Type: application/json`. The bundled UI does this automatically; direct API clients must follow it.
+- **API returns 401 `authentication_required` or 403 `admin_required`:** The request has no valid session cookie, or the user is not the configured admin. Log in via the UI or `POST /api/auth/login`; settings/semantic endpoints require the `SCRIBE_ADMIN_USERNAME` admin. The provider verification CLI needs `SCRIBE_VERIFY_USERNAME` and `SCRIBE_VERIFY_PASSWORD_FILE` (see its Authentication section).
 - **Connection refused/reset from LAN or request aborted by Caddy:** Confirm the client is inside `<trusted-cidr>` and in `SCRIBE_TRUSTED_SUBNETS`, the existing HTTPS port is open in any host firewall only for the intended LAN/VPN networks, and Caddy is active/reloaded. Loopback is always allowed for local health checks.
-- **WebSocket closes with 4403/4404/1011:** `4403` is an Origin/Host mismatch (use the same configured host); `4404` means the document ID does not exist; `1011` indicates a backend/database check failure.
+- **WebSocket closes with 4403/4401/4404/4410/1011:** `4403` is an Origin/Host mismatch (use the same configured host); `4401` means a missing, invalid, expired, or revoked session cookie; `4404` means the document is missing, foreign-owned, or NULL-owned (indistinguishable, no admin bypass); `4410` means the document was deleted while connected; `1011` indicates a backend/database check failure. Active sessions are revalidated about every 5 seconds, so revocation is bounded by that interval.
 - **Service fails with `advisory_lock_unavailable`:** Another backend process still holds the PostgreSQL advisory lock. Stop duplicate/old processes and start only one `scribe.service` instance.
 - **LLM key not working:** Check `/api/settings` key status. `llm_key_missing` means no key configured; `llm_key_unreadable` means `SCRIBE_SECRET_KEY` changed or the encrypted row cannot be decrypted (reinstall via stdin); origin mismatch after changing `SCRIBE_LLM_BASE_URL` also requires reinstalling the key. Never print or log the key.
 - **LLM request fails with `llm_bad_request` / `http_400`:** With GigaChat or gpt2giga endpoints this may mean the provider rejected `response_format`. Scribe falls back in the order `json_object → json_schema → none`, caching the discovered mode per process by normalized base URL + model. Other HTTP 400 errors (for example an invalid model name, `max_tokens`, or other parameters) are not response-format fallback failures and should be fixed in the settings. For GigaChat, set maximum output tokens to `8192` or lower; this limits the response length, not the model context window (approximately 128K tokens).

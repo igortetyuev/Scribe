@@ -13,6 +13,12 @@ Modes:
 Secret handling: provider key material is read from key files and injected
 into LLM calls only. It is never printed, logged, or persisted. The JSON
 report is recursively scanned for exact key strings before writing.
+
+Optional operator cookie authentication: ``SCRIBE_VERIFY_USERNAME`` and
+``SCRIBE_VERIFY_PASSWORD_FILE`` are a pair. The password is read only from
+a mode-0600 secret file, sent once to ``/api/auth/login``, and included in
+the same exact-string redaction scan; no password, cookie, or session
+material is ever printed, logged, or persisted.
 """
 
 from __future__ import annotations
@@ -35,6 +41,11 @@ from pydantic import ValidationError
 from scribe.doc.blocks import Block
 from scribe.llm import editor as editor_module
 from scribe.llm import proofread as proofread_module
+from scribe.services.auth import (
+    AuthValidationError,
+    canonicalize_username,
+    validate_password,
+)
 from scribe.services.documents import parse_blocks, validate_title
 from scribe.services.settings import (
     InvalidLlmKeyError,
@@ -48,6 +59,11 @@ from scribe.services.settings import (
 MAX_ERROR_DETAIL_CHARS = 200
 VERIFY_ENV_PREFIX = "SCRIBE_VERIFY_"
 RESTORE_KEY_ENV = "SCRIBE_VERIFY_RESTORE_KEY_FILE"
+VERIFY_USERNAME_ENV = "SCRIBE_VERIFY_USERNAME"
+VERIFY_PASSWORD_FILE_ENV = "SCRIBE_VERIFY_PASSWORD_FILE"
+# Same bounded-read shape as the CLI password stdin (policy max 1024 UTF-8
+# bytes plus room for one trailing CRLF); a read this large is rejected.
+VERIFY_PASSWORD_FILE_MAX_BYTES = 1027
 SMOKE_BLOCK_ID = "bsmokeaa"
 TERMINAL_UTTERANCE_STATUSES = frozenset({"applied", "noop", "failed"})
 IN_FLIGHT_UTTERANCE_STATUSES = frozenset({"collecting", "pending", "processing"})
@@ -92,6 +108,79 @@ class VerifyApiError(Exception):
         self.status = status
         self.code = code
         super().__init__(code)
+
+
+@dataclass(frozen=True, slots=True)
+class VerifyCredentials:
+    """Operator cookie-authentication credentials for the Scribe API."""
+
+    username: str
+    password: str
+
+
+def _read_verify_password_file(path: Path) -> str:
+    """Read the verifier password from a secret file, bounded and validated.
+
+    Follows the CLI password-stdin pattern: bounded read, exactly one
+    trailing line ending stripped (CRLF first, then a single LF or CR),
+    UTF-8 decode, and the existing password policy. The password is never
+    printed or persisted.
+    """
+    try:
+        with path.open("rb") as handle:
+            raw = handle.read(VERIFY_PASSWORD_FILE_MAX_BYTES)
+    except OSError as exc:
+        raise VerifySetupError("verify_password_file_unreadable") from exc
+    if len(raw) >= VERIFY_PASSWORD_FILE_MAX_BYTES:
+        raise VerifySetupError("verify_password_file_invalid")
+    if raw.endswith(b"\r\n"):
+        raw = raw[:-2]
+    elif raw.endswith(b"\n") or raw.endswith(b"\r"):
+        raw = raw[:-1]
+    try:
+        password = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise VerifySetupError("verify_password_file_invalid") from exc
+    try:
+        validate_password(password)
+    except AuthValidationError as exc:
+        raise VerifySetupError("verify_password_file_invalid") from exc
+    return password
+
+
+def load_verify_credentials(
+    env: Mapping[str, str],
+) -> VerifyCredentials | None:
+    """Load optional operator cookie-authentication credentials.
+
+    ``SCRIBE_VERIFY_USERNAME`` and ``SCRIBE_VERIFY_PASSWORD_FILE`` are a
+    pair: exactly one set/nonempty is a classified setup error before any
+    API use. Neither set means no credentials (existing behavior). The
+    username is validated with the canonical username rules and never
+    printed; password material is never printed.
+    """
+    username_raw = env.get(VERIFY_USERNAME_ENV, "").strip()
+    password_file_raw = env.get(VERIFY_PASSWORD_FILE_ENV, "").strip()
+    if bool(username_raw) != bool(password_file_raw):
+        raise VerifySetupError("verify_auth_env_incomplete")
+    if not username_raw:
+        return None
+    try:
+        username = canonicalize_username(username_raw)
+    except AuthValidationError as exc:
+        raise VerifySetupError("verify_username_invalid") from exc
+    path = Path(password_file_raw).expanduser()
+    if not path.is_file():
+        raise VerifySetupError("verify_password_file_missing")
+    if os.name == "posix":
+        try:
+            mode = path.stat().st_mode
+        except OSError as exc:
+            raise VerifySetupError("verify_password_file_unreadable") from exc
+        if mode & 0o077:
+            raise VerifySetupError("verify_password_file_permissions")
+    password = _read_verify_password_file(path)
+    return VerifyCredentials(username=username, password=password)
 
 
 @dataclass(frozen=True, slots=True)
@@ -207,6 +296,19 @@ class VerifyApiClient:
 
     async def aclose(self) -> None:
         await self._client.aclose()
+
+    async def login(self, username: str, password: str) -> None:
+        """Authenticate once; the cookie jar retains ``scribe_session``.
+
+        Non-GET handling in ``_request`` already sends ``X-Scribe: 1`` and
+        the JSON content type; the normal httpx cookie jar reuses the
+        session cookie on subsequent API calls.
+        """
+        await self._request(
+            "POST",
+            "/api/auth/login",
+            json_body={"username": username, "password": password},
+        )
 
     async def _request(
         self, method: str, path: str, *, json_body: Any | None = None
@@ -1197,6 +1299,11 @@ async def _run_restore(
     restore_key = resolve_restore_key(state.llm, profiles, explicit)
     if restore_key is not None:
         keys.append(restore_key)
+    # Read-only auth/admin preflight before any mutation: without valid
+    # credentials (or with a non-admin identity) the first protected call
+    # fails as a classified VerifyApiError that propagates to main instead
+    # of being swallowed into a failed report. Deliberately not caught here.
+    await api.get_settings()
     try:
         outcome = await restore_settings_and_key(
             api, state.llm, state.llm_key, restore_key
@@ -1274,6 +1381,10 @@ async def _execute(
     sleep_fn: SleepFn = sleep if sleep is not None else asyncio.sleep
     api = VerifyApiClient(options.api_base, transport=transport)
     try:
+        credentials = load_verify_credentials(env)
+        if credentials is not None:
+            keys.append(credentials.password)
+            await api.login(credentials.username, credentials.password)
         if options.mode == "restore":
             report = await _run_restore(api, options, env=env, keys=keys)
         else:
@@ -1400,6 +1511,26 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     except ReportRedactionError:
         print("report_redaction_failed", file=sys.stderr)
+        return 2
+    except VerifyApiError as exc:
+        # Bounded classified surface for API failures (for example a
+        # missing-cookie 401 ``authentication_required``, a non-admin 403
+        # ``admin_required``, or a server-side 500); never a traceback,
+        # never secret material.
+        if exc.status in (401, 403):
+            hint = (
+                "hint: configure SCRIBE_VERIFY_USERNAME and "
+                "SCRIBE_VERIFY_PASSWORD_FILE"
+            )
+        else:
+            hint = (
+                "hint: check server availability, API compatibility, and "
+                "the reported error code"
+            )
+        print(
+            f"api_error status={exc.status} code={exc.code} {hint}",
+            file=sys.stderr,
+        )
         return 2
     status = report.get("status")
     print(f"verification status={status}")

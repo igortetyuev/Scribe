@@ -532,3 +532,206 @@ def test_0007_creates_folders_and_folder_id_with_fk_and_downgrade(
         )
     finally:
         conn.close()
+
+
+def _table_names(db_path: Path) -> set[str]:
+    conn = _connect(db_path)
+    try:
+        return {
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            )
+        }
+    finally:
+        conn.close()
+
+
+def test_0008_creates_empty_users_and_sessions_with_cascade_and_downgrade(
+    db_path: Path, db_url: str
+) -> None:
+    _run_alembic(db_url, "upgrade", "0007")
+    _run_alembic(db_url, "upgrade", "head")
+
+    conn = _connect(db_path)
+    try:
+        assert {"users", "auth_sessions"} <= _table_names(db_path)
+        # Migration 0008 must never create users or sessions.
+        assert conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM auth_sessions").fetchone()[0] == 0
+
+        conn.execute(
+            "INSERT INTO users (id, username, password_hash, created_at, updated_at) "
+            "VALUES (1, 'alice', NULL, '2026-01-01T00:00:00Z', "
+            "'2026-01-01T00:00:00Z')"
+        )
+        conn.execute(
+            "INSERT INTO auth_sessions "
+            "(id, user_id, token_digest, created_at, expires_at) "
+            "VALUES (10, 1, ?, '2026-01-01T00:00:00Z', '2027-01-01T00:00:00Z')",
+            ("ab" * 32,),
+        )
+        conn.commit()
+
+        # Unique username and unique token digest constraints.
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "INSERT INTO users (id, username, created_at, updated_at) "
+                "VALUES (2, 'alice', '2026-01-01T00:00:00Z', "
+                "'2026-01-01T00:00:00Z')"
+            )
+        conn.rollback()
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "INSERT INTO auth_sessions "
+                "(id, user_id, token_digest, created_at, expires_at) "
+                "VALUES (11, 1, ?, '2026-01-01T00:00:00Z', "
+                "'2027-01-01T00:00:00Z')",
+                ("ab" * 32,),
+            )
+        conn.rollback()
+
+        # User deletion cascades sessions.
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute("DELETE FROM users WHERE id = 1")
+        conn.commit()
+        assert conn.execute("SELECT COUNT(*) FROM auth_sessions").fetchone()[0] == 0
+    finally:
+        conn.close()
+
+    _run_alembic(db_url, "downgrade", "0007")
+    assert not ({"users", "auth_sessions"} & _table_names(db_path))
+
+    _run_alembic(db_url, "upgrade", "head")
+    conn = _connect(db_path)
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM auth_sessions").fetchone()[0] == 0
+    finally:
+        conn.close()
+
+
+def test_0009_ownership_columns_null_and_rows_settings_survive(
+    db_path: Path, db_url: str
+) -> None:
+    _run_alembic(db_url, "upgrade", "0007")
+
+    conn = _connect(db_path)
+    try:
+        conn.execute(
+            "INSERT INTO documents "
+            "(id, title, next_seq, next_version_seq, created_at, updated_at) "
+            "VALUES (1, 'pre-existing', 0, 0, '2026-01-01T00:00:00Z', "
+            "'2026-01-01T00:00:00Z')"
+        )
+        conn.execute(
+            "INSERT INTO folders (id, name, parent_id, created_at, updated_at) "
+            "VALUES (10, 'root', NULL, '2026-01-01T00:00:00Z', "
+            "'2026-01-01T00:00:00Z')"
+        )
+        conn.execute(
+            "INSERT INTO app_settings (key, value) VALUES (?, ?)",
+            ("llm.api_key", '"gAAAAABcfake-ciphertext-token-0001"'),
+        )
+        conn.execute(
+            "INSERT INTO app_settings (key, value) VALUES (?, ?)",
+            ("semantic.embedding_model", '"bge-m3"'),
+        )
+        conn.commit()
+        before_docs = conn.execute(
+            "SELECT id, title, next_seq, next_version_seq, folder_id, "
+            "created_at, updated_at FROM documents ORDER BY id"
+        ).fetchall()
+        before_folders = conn.execute(
+            "SELECT id, name, parent_id, created_at, updated_at "
+            "FROM folders ORDER BY id"
+        ).fetchall()
+        before_settings = conn.execute(
+            "SELECT key, value FROM app_settings ORDER BY key"
+        ).fetchall()
+    finally:
+        conn.close()
+
+    _run_alembic(db_url, "upgrade", "head")
+
+    conn = _connect(db_path)
+    try:
+        assert "owner_id" in _document_columns(db_path)
+        folder_columns = [row[1] for row in conn.execute("PRAGMA table_info(folders)")]
+        assert "owner_id" in folder_columns
+        # No bootstrap user, no ownership backfill.
+        assert conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0
+        assert (
+            conn.execute("SELECT owner_id FROM documents WHERE id = 1")
+            .fetchone()[0]
+            is None
+        )
+        assert (
+            conn.execute("SELECT owner_id FROM folders WHERE id = 10")
+            .fetchone()[0]
+            is None
+        )
+        # Pre-auth rows and settings survive byte-exactly.
+        assert conn.execute(
+            "SELECT id, title, next_seq, next_version_seq, folder_id, "
+            "created_at, updated_at FROM documents ORDER BY id"
+        ).fetchall() == before_docs
+        assert conn.execute(
+            "SELECT id, name, parent_id, created_at, updated_at "
+            "FROM folders ORDER BY id"
+        ).fetchall() == before_folders
+        assert conn.execute(
+            "SELECT key, value FROM app_settings ORDER BY key"
+        ).fetchall() == before_settings
+
+        # RESTRICT: an owned row blocks user deletion; unknown owners rejected.
+        conn.execute("PRAGMA foreign_keys=ON")
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "INSERT INTO documents "
+                "(id, title, next_seq, next_version_seq, owner_id, "
+                "created_at, updated_at) "
+                "VALUES (2, 'bad', 0, 0, 999, '2026-01-01T00:00:00Z', "
+                "'2026-01-01T00:00:00Z')"
+            )
+        conn.rollback()
+        conn.execute(
+            "INSERT INTO users (id, username, created_at, updated_at) "
+            "VALUES (1, 'alice', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')"
+        )
+        conn.execute("UPDATE documents SET owner_id = 1 WHERE id = 1")
+        conn.commit()
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute("DELETE FROM users WHERE id = 1")
+        conn.rollback()
+    finally:
+        conn.close()
+
+    _run_alembic(db_url, "downgrade", "0007")
+    assert "owner_id" not in _document_columns(db_path)
+    conn = _connect(db_path)
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM documents").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM folders").fetchone()[0] == 1
+        assert conn.execute(
+            "SELECT key, value FROM app_settings ORDER BY key"
+        ).fetchall() == before_settings
+    finally:
+        conn.close()
+
+    _run_alembic(db_url, "upgrade", "head")
+    conn = _connect(db_path)
+    try:
+        assert (
+            conn.execute("SELECT owner_id FROM documents WHERE id = 1")
+            .fetchone()[0]
+            is None
+        )
+        assert (
+            conn.execute("SELECT owner_id FROM folders WHERE id = 10")
+            .fetchone()[0]
+            is None
+        )
+        assert conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0
+    finally:
+        conn.close()

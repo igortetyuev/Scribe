@@ -133,6 +133,7 @@ class _WorkerContext:
     kind: str
     max_doc_chars: int
     semantic: SemanticSettings
+    owner_id: int | None = None
     reference_context: list[dict[str, Any]] = field(default_factory=list)
 
 
@@ -733,6 +734,7 @@ class WorkerManager:
                         recent=context.recent,
                         blocks=context.blocks,
                         document_id=doc_id,
+                        owner_id=context.owner_id,
                     ),
                     timeout=float(context.semantic.embedding_timeout_s),
                 )
@@ -744,6 +746,7 @@ class WorkerManager:
                     recent=context.recent,
                     blocks=context.blocks,
                     document_id=doc_id,
+                    owner_id=context.owner_id,
                 )
             return list(result)
         except TimeoutError:
@@ -809,6 +812,7 @@ class WorkerManager:
                 kind=utterance.kind,
                 max_doc_chars=effective.proofread.max_doc_chars,
                 semantic=effective.semantic,
+                owner_id=doc.owner_id,
             )
         return context
 

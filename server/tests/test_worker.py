@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from conftest import TEST_ADMIN_USERNAME, seeded_user_id
 from httpx import AsyncClient
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import (
@@ -136,17 +137,25 @@ def _sessions() -> async_sessionmaker[AsyncSession]:
 
 
 async def _create_document(sm: async_sessionmaker[AsyncSession]) -> tuple[int, int]:
+    owner_id = await seeded_user_id(sm, TEST_ADMIN_USERNAME)
     async with sm() as session:
-        doc = await documents_service.create_document(session, "Worker doc")
+        doc = await documents_service.create_document(
+            session, "Worker doc", owner_id=owner_id
+        )
         return doc.id, int(doc.head_version_id or 0)
 
 
 async def _import_document(
     sm: async_sessionmaker[AsyncSession], markdown: str = "Alpha\n\nBeta\n"
 ) -> tuple[int, documents_service.DocumentDetailOut]:
+    owner_id = await seeded_user_id(sm, TEST_ADMIN_USERNAME)
     async with sm() as session:
         doc = await documents_service.import_document(
-            session, filename="doc.md", content=markdown, title="Worker doc"
+            session,
+            filename="doc.md",
+            content=markdown,
+            title="Worker doc",
+            owner_id=owner_id,
         )
         detail = await documents_service.get_document_detail_response(session, doc.id)
     return doc.id, detail

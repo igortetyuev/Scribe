@@ -581,6 +581,52 @@ async def test_qdrant_search_body_and_exclusion_filter() -> None:
     fourth_body = json.loads(requests[3].content)
     assert fourth_body["with_payload"] == []
 
+    await client.search(
+        "test_collection",
+        "test_vector",
+        [0.1, 0.2],
+        limit=4,
+        owner_id=7,
+    )
+    owner_body = json.loads(requests[4].content)
+    assert owner_body["filter"] == {
+        "must": [{"key": "owner_id", "match": {"value": 7}}]
+    }
+    assert "must_not" not in owner_body["filter"]
+
+    await client.search(
+        "test_collection",
+        "test_vector",
+        [0.1, 0.2],
+        limit=4,
+        exclude_document_id=42,
+        owner_id=7,
+    )
+    combined_body = json.loads(requests[5].content)
+    assert combined_body["filter"] == {
+        "must": [{"key": "owner_id", "match": {"value": 7}}],
+        "must_not": [{"key": "document_id", "match": {"value": 42}}],
+    }
+
+    requests.clear()
+    with pytest.raises(ValueError):
+        await client.search(
+            "test_collection",
+            "test_vector",
+            [0.1, 0.2],
+            limit=4,
+            owner_id=True,
+        )
+    with pytest.raises(ValueError):
+        await client.search(
+            "test_collection",
+            "test_vector",
+            [0.1, 0.2],
+            limit=4,
+            owner_id="7",
+        )
+    assert requests == []
+
 
 async def test_qdrant_search_rejects_more_hits_than_limit() -> None:
     async def handler(request: httpx.Request) -> httpx.Response:
@@ -651,6 +697,7 @@ async def test_qdrant_scroll_document_pagination_and_cap(
         "chunk_key",
         "version_id",
         "title",
+        "owner_id",
     ]
     assert first_body["with_vector"] is False
     assert "offset" not in first_body
@@ -789,6 +836,15 @@ async def test_qdrant_server_info_and_mutation_request_shapes() -> None:
     assert index_request.url.path == "/collections/test_collection/index"
     assert json.loads(index_request.content) == {
         "field_name": "document_id",
+        "field_schema": "integer",
+    }
+
+    await client.ensure_payload_index("test_collection", "owner_id")
+    owner_index_request = requests[-1]
+    assert owner_index_request.method == "PUT"
+    assert owner_index_request.url.path == "/collections/test_collection/index"
+    assert json.loads(owner_index_request.content) == {
+        "field_name": "owner_id",
         "field_schema": "integer",
     }
 

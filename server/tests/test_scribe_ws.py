@@ -5,11 +5,21 @@ import json
 import math
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pytest
+from conftest import (
+    AUTH_COOKIE_NAME,
+    TEST_ADMIN_USERNAME,
+    TEST_SESSION_TOKEN,
+    TEST_USER_SESSION_TOKEN,
+    TEST_USER_USERNAME,
+    seed_auth_user,
+    seeded_user_id,
+)
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
@@ -23,6 +33,7 @@ from scribe.services import documents as documents_service
 from scribe.services import scribing
 from scribe.services import settings as settings_service
 from scribe.services import worker as worker_service
+from scribe.services.auth import revoke_session
 from scribe.services.events import Hub
 from scribe.services.scribing import ScribingService
 from scribe.services.settings import SettingsUpdate, SttSettings, VadSettings, VadUpdate
@@ -218,6 +229,20 @@ def wake_spy(monkeypatch: pytest.MonkeyPatch) -> list[int]:
     return woke
 
 
+_DEFAULT_COOKIE = object()  # use the fixed valid test session cookie
+_NO_COOKIE = object()  # explicitly send no cookie at all
+_UNSET_OWNER = object()  # create_document defaults to the seeded test owner
+
+
+async def ensure_ws_auth_user() -> int:
+    """Ensure the default fixed test auth user/session exists exactly once."""
+    sessionmaker = db.get_sessionmaker()
+    existing = await seeded_user_id(sessionmaker, TEST_ADMIN_USERNAME)
+    if existing is not None:
+        return existing
+    return await seed_auth_user(sessionmaker)
+
+
 class WSClient:
     """In-process ASGI WebSocket client (no network, single event loop)."""
 
@@ -227,12 +252,20 @@ class WSClient:
         path: str,
         *,
         headers: dict[str, str] | None = None,
+        cookie: Any = _DEFAULT_COOKIE,
     ) -> None:
         self._app = app
         self._to_app: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
         self._from_app: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
         self.send_gate: asyncio.Event | None = None
-        self._task = asyncio.create_task(self._run(path, headers or {}))
+        merged = {key.lower(): value for key, value in (headers or {}).items()}
+        if cookie is _DEFAULT_COOKIE:
+            merged.setdefault(
+                "cookie", f"{AUTH_COOKIE_NAME}={TEST_SESSION_TOKEN}"
+            )
+        elif cookie is not _NO_COOKIE and cookie is not None:
+            merged["cookie"] = f"{AUTH_COOKIE_NAME}={cookie}"
+        self._task = asyncio.create_task(self._run(path, merged))
 
     async def _run(self, path: str, headers: dict[str, str]) -> None:
         raw_headers: list[tuple[bytes, bytes]] = []
@@ -364,8 +397,11 @@ async def open_ws(
     doc_id: int,
     *,
     headers: dict[str, str] | None = None,
+    cookie: Any = _DEFAULT_COOKIE,
 ) -> tuple[WSClient, dict[str, Any]]:
-    client = WSClient(app, f"/api/documents/{doc_id}/ws", headers=headers)
+    client = WSClient(
+        app, f"/api/documents/{doc_id}/ws", headers=headers, cookie=cookie
+    )
     message = await client.connect()
     assert message["type"] == "accept", message
     ready = await client.receive_json()
@@ -384,9 +420,13 @@ async def start_recording(client: WSClient) -> dict[str, Any]:
     return await client.receive_until(lambda event: event["type"] == "state")
 
 
-async def create_document(title: str = "Scribe WS") -> int:
+async def create_document(
+    title: str = "Scribe WS", owner_id: Any = _UNSET_OWNER
+) -> int:
+    if owner_id is _UNSET_OWNER:
+        owner_id = await ensure_ws_auth_user()
     async with db.get_sessionmaker()() as session:
-        doc = await documents_service.create_document(session, title)
+        doc = await documents_service.create_document(session, title, owner_id=owner_id)
         return int(doc.id)
 
 
@@ -698,6 +738,7 @@ async def test_missing_document_closes_4404(
 ) -> None:
     make_service(fake_stt)
     app = create_app()
+    await ensure_ws_auth_user()
     client = WSClient(app, "/api/documents/999999/ws")
     assert await client.expect_close() == 4404
     await client.finish()
@@ -1156,7 +1197,8 @@ async def test_document_delete_closes_socket_4410_and_contains_finalization(
     fake_stt.stream_gates = [gate]
     service = make_service(fake_stt)
     app = create_app()
-    doc_id = await create_document()
+    user_id = await seed_auth_user(db.get_sessionmaker())
+    doc_id = await create_document(owner_id=user_id)
     client, _ = await open_ws(app, doc_id)
     await start_recording(client)
     await send_audio(client, tone_pcm(1.0) + silence_pcm(0.8))
@@ -1167,7 +1209,11 @@ async def test_document_delete_closes_socket_4410_and_contains_finalization(
         transport=transport, base_url="http://127.0.0.1"
     ) as http:
         response = await http.delete(
-            f"/api/documents/{doc_id}", headers={"X-Scribe": "1"}
+            f"/api/documents/{doc_id}",
+            headers={
+                "X-Scribe": "1",
+                "Cookie": f"{AUTH_COOKIE_NAME}={TEST_SESSION_TOKEN}",
+            },
         )
     assert response.status_code == 204
     assert await client.expect_close() == 4410
@@ -1393,3 +1439,186 @@ async def test_file_upload_closes_when_expected_size_is_exceeded(
     assert close_code == 1008
     assert any(event.get("code") == "invalid_audio" for event in seen)
     await client.finish()
+
+
+class _RaisingSessionmaker:
+    """Session factory whose every use raises, simulating an auth DB outage."""
+
+    def __call__(self) -> Any:
+        raise RuntimeError("db unavailable")
+
+
+async def test_bad_origin_precedence_closes_4403_without_cookie_or_document(
+    fake_stt: FakeSttServer,
+    make_service: Any,
+) -> None:
+    make_service(fake_stt)
+    app = create_app()
+    client = WSClient(
+        app,
+        "/api/documents/999999/ws",
+        headers={"origin": "http://evil.com"},
+        cookie=None,
+    )
+    assert await client.expect_close() == 4403
+    await client.finish()
+
+
+async def test_missing_unknown_expired_and_revoked_cookies_close_4401(
+    fake_stt: FakeSttServer,
+    make_service: Any,
+) -> None:
+    make_service(fake_stt)
+    app = create_app()
+    doc_id = await create_document()
+    sessionmaker = db.get_sessionmaker()
+    expired_user = await seed_auth_user(
+        sessionmaker,
+        username="expired-ws-user",
+        token="expired-ws-token",
+        ttl=timedelta(seconds=-1),
+    )
+    revoked_user = await seed_auth_user(
+        sessionmaker,
+        username="revoked-ws-user",
+        token="revoked-ws-token",
+    )
+    async with sessionmaker() as session:
+        assert await revoke_session(session, "revoked-ws-token")
+    _ = expired_user, revoked_user
+
+    missing = WSClient(app, f"/api/documents/{doc_id}/ws", cookie=None)
+    assert await missing.expect_close() == 4401
+    await missing.finish()
+
+    unknown = WSClient(app, f"/api/documents/{doc_id}/ws", cookie="no-such-token")
+    assert await unknown.expect_close() == 4401
+    await unknown.finish()
+
+    expired = WSClient(app, f"/api/documents/{doc_id}/ws", cookie="expired-ws-token")
+    assert await expired.expect_close() == 4401
+    await expired.finish()
+
+    revoked = WSClient(app, f"/api/documents/{doc_id}/ws", cookie="revoked-ws-token")
+    assert await revoked.expect_close() == 4401
+    await revoked.finish()
+
+
+async def test_foreign_null_and_missing_documents_close_identically_4404(
+    fake_stt: FakeSttServer,
+    make_service: Any,
+) -> None:
+    make_service(fake_stt)
+    app = create_app()
+    await ensure_ws_auth_user()
+    other = await seed_auth_user(
+        db.get_sessionmaker(),
+        username=TEST_USER_USERNAME,
+        token=TEST_USER_SESSION_TOKEN,
+    )
+    foreign_doc = await create_document(owner_id=other)
+    null_doc = await create_document(owner_id=None)
+
+    codes: list[int] = []
+    for doc_id in (foreign_doc, null_doc, 999999):
+        client = WSClient(app, f"/api/documents/{doc_id}/ws")
+        codes.append(await client.expect_close())
+        await client.finish()
+    assert codes == [4404, 4404, 4404]
+
+
+async def test_session_revoked_after_accept_closes_4401(
+    fake_stt: FakeSttServer,
+    make_service: Any,
+) -> None:
+    make_service(fake_stt, session_revalidation_interval=0.05)
+    app = create_app()
+    doc_id = await create_document()
+    client, _ = await open_ws(app, doc_id)
+    async with db.get_sessionmaker()() as session:
+        assert await revoke_session(session, TEST_SESSION_TOKEN)
+    assert await client.expect_close(timeout=3.0) == 4401
+    await client.finish()
+
+
+async def test_session_expiry_after_accept_closes_4401(
+    fake_stt: FakeSttServer,
+    make_service: Any,
+) -> None:
+    make_service(fake_stt, session_revalidation_interval=0.05)
+    app = create_app()
+    expiring_user = await seed_auth_user(
+        db.get_sessionmaker(),
+        username="expiring-ws-user",
+        token="expiring-ws-token",
+        ttl=timedelta(milliseconds=400),
+    )
+    doc_id = await create_document(owner_id=expiring_user)
+    client = WSClient(app, f"/api/documents/{doc_id}/ws", cookie="expiring-ws-token")
+    assert (await client.connect())["type"] == "accept"
+    assert (await client.receive_json())["type"] == "ready"
+    assert await client.expect_close(timeout=3.0) == 4401
+    await client.finish()
+
+
+async def test_revalidation_db_error_closes_1011_without_logging_token(
+    fake_stt: FakeSttServer,
+    make_service: Any,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    service = make_service(fake_stt, session_revalidation_interval=0.05)
+    app = create_app()
+    doc_id = await create_document()
+    client, _ = await open_ws(app, doc_id)
+    service._sessionmaker = _RaisingSessionmaker()
+    assert await client.expect_close(timeout=3.0) == 1011
+    await client.finish()
+    assert TEST_SESSION_TOKEN not in caplog.text
+
+
+async def test_two_users_keep_independent_sockets_without_cross_events(
+    fake_stt: FakeSttServer,
+    make_service: Any,
+) -> None:
+    fake_stt.default_stream_text = "private text"
+    make_service(fake_stt)
+    app = create_app()
+    user_a = await ensure_ws_auth_user()
+    user_b = await seed_auth_user(
+        db.get_sessionmaker(),
+        username=TEST_USER_USERNAME,
+        token=TEST_USER_SESSION_TOKEN,
+    )
+    doc_a = await create_document(owner_id=user_a)
+    doc_b = await create_document(owner_id=user_b)
+    client_a, _ = await open_ws(app, doc_a)
+    client_b, _ = await open_ws(app, doc_b, cookie=TEST_USER_SESSION_TOKEN)
+    await start_recording(client_a)
+    await send_audio(client_a, tone_pcm(1.0))
+    await client_a.send_json({"type": "pause"})
+    await client_a.receive_until(
+        lambda ev: ev["type"] == "utterance" and ev["status"] == "pending"
+    )
+    with pytest.raises(AssertionError):
+        await client_b.receive_until(lambda ev: True, timeout=0.3)
+    await client_a.disconnect()
+    await client_b.disconnect()
+
+
+async def test_revalidation_task_does_not_survive_disconnect(
+    fake_stt: FakeSttServer,
+    make_service: Any,
+) -> None:
+    make_service(fake_stt, session_revalidation_interval=0.05)
+    app = create_app()
+    doc_id = await create_document()
+    client, _ = await open_ws(app, doc_id)
+    await client.disconnect()
+    await client.finish()
+    await asyncio.sleep(0.05)
+    remaining = [
+        task
+        for task in asyncio.all_tasks()
+        if task.get_name().startswith("scribe-ws-revalidate-")
+    ]
+    assert remaining == []

@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from conftest import AUTH_COOKIE_NAME, TEST_SESSION_TOKEN, seed_auth_user
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from test_auto_proofread import ControlledAutoSleep
@@ -50,6 +51,10 @@ from scribe.services.settings import set_llm_key
 from scribe.services.worker import WorkerManager
 
 JSON_HEADERS = {"X-Scribe": "1", "Content-Type": "application/json"}
+AUTH_JSON_HEADERS = {
+    **JSON_HEADERS,
+    "Cookie": f"{AUTH_COOKIE_NAME}={TEST_SESSION_TOKEN}",
+}
 
 
 @pytest.fixture
@@ -179,6 +184,7 @@ async def pipeline(
     manager = WorkerManager(editor=editor, proofreader=proofreader)
     monkeypatch.setattr(worker_service, "worker_manager", manager)
     await manager.startup()
+    await seed_auth_user(db.get_sessionmaker())
     app = create_app()
     try:
         yield {
@@ -201,7 +207,7 @@ async def create_document_rest(app: Any, title: str) -> int:
         transport=transport, base_url="http://127.0.0.1"
     ) as client:
         response = await client.post(
-            "/api/documents", json={"title": title}, headers=JSON_HEADERS
+            "/api/documents", json={"title": title}, headers=AUTH_JSON_HEADERS
         )
         assert response.status_code == 200, response.text
         return int(response.json()["id"])
@@ -212,7 +218,7 @@ async def rest_get(app: Any, path: str) -> Any:
     async with AsyncClient(
         transport=transport, base_url="http://127.0.0.1"
     ) as client:
-        response = await client.get(path, headers=JSON_HEADERS)
+        response = await client.get(path, headers=AUTH_JSON_HEADERS)
         assert response.status_code == 200, response.text
         return response
 
@@ -225,7 +231,7 @@ async def post_text_utterance(app: Any, doc_id: int, text: str) -> Any:
         response = await client.post(
             f"/api/documents/{doc_id}/utterances",
             json={"text": text},
-            headers=JSON_HEADERS,
+            headers=AUTH_JSON_HEADERS,
         )
         assert response.status_code == 200, response.text
         return response
@@ -337,7 +343,7 @@ async def test_pipeline_speech_to_committed_version_export_and_history(
                 "markdown": export2.text + "\n\nРучная правка релиза\n",  # noqa: RUF001
                 "base_version_id": body2["head_version_id"],
             },
-            headers=JSON_HEADERS,
+            headers=AUTH_JSON_HEADERS,
         )
         assert put.status_code == 200, put.text
     detail3 = await rest_get(app, f"/api/documents/{doc_id}")
@@ -474,7 +480,7 @@ async def test_pipeline_manual_proofread_correction_restore_and_noop(
         transport=transport, base_url="http://127.0.0.1"
     ) as http:
         posted = await http.post(
-            f"/api/documents/{doc_id}/proofread", headers=JSON_HEADERS
+            f"/api/documents/{doc_id}/proofread", headers=AUTH_JSON_HEADERS
         )
         assert posted.status_code == 200, posted.text
         posted_body = posted.json()
@@ -576,7 +582,7 @@ async def test_pipeline_manual_proofread_correction_restore_and_noop(
         restored = await http.post(
             f"/api/documents/{doc_id}/restore/{previous_version_id}",
             json={"base_version_id": detail_after["head_version_id"]},
-            headers=JSON_HEADERS,
+            headers=AUTH_JSON_HEADERS,
         )
         assert restored.status_code == 200, restored.text
         restored_body = restored.json()
@@ -610,7 +616,7 @@ async def test_pipeline_manual_proofread_correction_restore_and_noop(
         transport=transport, base_url="http://127.0.0.1"
     ) as http:
         posted_noop = await http.post(
-            f"/api/documents/{doc_id}/proofread", headers=JSON_HEADERS
+            f"/api/documents/{doc_id}/proofread", headers=AUTH_JSON_HEADERS
         )
         assert posted_noop.status_code == 200, posted_noop.text
         posted_noop_body = posted_noop.json()

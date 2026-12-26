@@ -52,6 +52,8 @@ class QdrantSearcher(Protocol):
         vector: Sequence[float],
         limit: int,
         exclude_document_id: int | None = None,
+        *,
+        owner_id: int | None = None,
     ) -> list[dict[str, Any]]: ...
 
 
@@ -384,7 +386,14 @@ async def _query_collection(
     qdrant: QdrantSearcher,
     vector: Sequence[float],
     document_id: int,
+    owner_id: int | None,
 ) -> list[_Candidate]:
+    if entry.collection == semantic.index_collection and owner_id is None:
+        logger.warning(
+            "semantic_collection_skipped code=owner_unavailable idx=%s",
+            idx,
+        )
+        return []
     size = await _collection_size(
         qdrant,
         semantic,
@@ -397,16 +406,14 @@ async def _query_collection(
             idx,
         )
         return []
-    exclude_document_id = (
-        document_id if entry.collection == semantic.index_collection else None
-    )
-    if exclude_document_id is not None:
+    if entry.collection == semantic.index_collection:
         hits = await qdrant.search(
             entry.collection,
             entry.vector_name,
             vector,
             semantic.top_k,
-            exclude_document_id=exclude_document_id,
+            exclude_document_id=document_id,
+            owner_id=owner_id,
         )
     else:
         hits = await qdrant.search(
@@ -451,6 +458,7 @@ async def _retrieve(
     replica: str,
     blocks: Sequence[Block | Mapping[str, Any]],
     document_id: int,
+    owner_id: int | None,
     enabled: Sequence[tuple[int, SearchCollection]],
     embedder_factory: EmbedderFactory | None,
     qdrant_factory: QdrantFactory | None,
@@ -481,6 +489,7 @@ async def _retrieve(
                 qdrant,
                 vector,
                 document_id,
+                owner_id,
             )
             for idx, entry in enabled
         )
@@ -503,6 +512,7 @@ async def retrieve_reference_context(
     recent: Sequence[str],
     blocks: Sequence[Block | Mapping[str, Any]],
     document_id: int,
+    owner_id: int | None = None,
     embedder_factory: EmbedderFactory | None = None,
     qdrant_factory: QdrantFactory | None = None,
 ) -> list[dict[str, Any]]:
@@ -523,6 +533,7 @@ async def retrieve_reference_context(
                 replica=replica,
                 blocks=blocks,
                 document_id=document_id,
+                owner_id=owner_id,
                 enabled=enabled,
                 embedder_factory=embedder_factory,
                 qdrant_factory=qdrant_factory,

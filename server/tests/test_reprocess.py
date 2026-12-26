@@ -9,6 +9,7 @@ from typing import Any
 
 import httpx
 import pytest
+from conftest import TEST_ADMIN_USERNAME, seeded_user_id
 from httpx import AsyncClient
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import (
@@ -248,9 +249,14 @@ async def _import_document(
     markdown: str = "Alpha\n\nBeta\n",
     title: str = "Reprocess doc",
 ) -> tuple[int, documents_service.DocumentDetailOut]:
+    owner_id = await seeded_user_id(sm, TEST_ADMIN_USERNAME)
     async with sm() as session:
         doc = await documents_service.import_document(
-            session, filename="doc.md", content=markdown, title=title
+            session,
+            filename="doc.md",
+            content=markdown,
+            title=title,
+            owner_id=owner_id,
         )
         detail = await documents_service.get_document_detail_response(
             session, doc.id
@@ -261,8 +267,9 @@ async def _import_document(
 async def _create_document(
     sm: async_sessionmaker[AsyncSession], title: str = "Empty doc"
 ) -> int:
+    owner_id = await seeded_user_id(sm, TEST_ADMIN_USERNAME)
     async with sm() as session:
-        doc = await documents_service.create_document(session, title)
+        doc = await documents_service.create_document(session, title, owner_id=owner_id)
         return doc.id
 
 

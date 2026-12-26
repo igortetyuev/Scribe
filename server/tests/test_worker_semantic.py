@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from sqlalchemy import event, select
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -23,7 +24,7 @@ from scribe.llm.proofread import (
     DEFAULT_PROOFREAD_MAX_DOC_CHARS,
     ProofreadOutcome,
 )
-from scribe.models import Utterance
+from scribe.models import User, Utterance
 from scribe.semantic.errors import SemanticError
 from scribe.services import documents as documents_service
 from scribe.services import worker as worker_service
@@ -42,6 +43,8 @@ from scribe.services.worker import WorkerManager
 QDRANT_URL = "http://qdrant.example.test:6333"
 EMBEDDING_URL = "http://embedding.example.test:11434"
 _MISSING = object()
+_UNSET_OWNER = object()
+TEST_OWNER_USERNAME = "worker-owner"
 
 
 @pytest.fixture
@@ -50,6 +53,13 @@ async def engine(tmp_path: Path) -> AsyncIterator[AsyncEngine]:
         f"sqlite+aiosqlite:///{tmp_path / 'worker-semantic.sqlite'}",
         connect_args={"timeout": 30},
     )
+
+    @event.listens_for(eng.sync_engine, "connect")
+    def _enable_sqlite_fks(dbapi_connection: Any, _connection_record: Any) -> None:
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.close()
+
     async with eng.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
     db.set_engine(eng)
@@ -97,14 +107,38 @@ async def _enable_semantic(
         )
 
 
+async def _ensure_owner(
+    sm: async_sessionmaker[AsyncSession],
+    *,
+    username: str = TEST_OWNER_USERNAME,
+) -> int:
+    async with sm() as session:
+        user = await session.scalar(
+            select(User).where(User.username == username)
+        )
+        if user is None:
+            user = User(username=username, password_hash=None)
+            session.add(user)
+        await session.commit()
+        return int(user.id)
+
+
 async def _import_document(
     sm: async_sessionmaker[AsyncSession],
     markdown: str = "Alpha\n\nBeta\n",
     title: str = "Semantic doc",
+    *,
+    owner_id: Any = _UNSET_OWNER,
 ) -> tuple[int, documents_service.DocumentDetailOut]:
+    if owner_id is _UNSET_OWNER:
+        owner_id = await _ensure_owner(sm)
     async with sm() as session:
         doc = await documents_service.import_document(
-            session, filename="doc.md", content=markdown, title=title
+            session,
+            filename="doc.md",
+            content=markdown,
+            title=title,
+            owner_id=owner_id,
         )
         detail = await documents_service.get_document_detail_response(session, doc.id)
     return doc.id, detail
@@ -173,6 +207,7 @@ class RetrieverSpy:
         recent: Sequence[str],
         blocks: Sequence[Block | Mapping[str, Any]],
         document_id: int,
+        owner_id: int | None = None,
     ) -> list[dict[str, Any]]:
         self.calls.append(
             {
@@ -182,6 +217,7 @@ class RetrieverSpy:
                 "recent": list(recent),
                 "blocks": list(blocks),
                 "document_id": document_id,
+                "owner_id": owner_id,
             }
         )
         if self.on_call is not None:
@@ -338,6 +374,7 @@ async def test_speech_retrieval_hits_reach_editor_and_run_outside_db_session(
     assert call["title"] == "Semantic doc"
     assert call["replica"] == "update beta"
     assert call["document_id"] == doc_id
+    assert call["owner_id"] == await _ensure_owner(sm)
     assert [block.id for block in call["blocks"]] == [
         block["id"] for block in imported.head_version.content["blocks"]
     ]
@@ -352,6 +389,32 @@ async def test_speech_retrieval_hits_reach_editor_and_run_outside_db_session(
         "Beta",
         "Applied edit",
     ]
+
+
+async def test_null_owned_document_passes_none_owner_to_retriever(
+    engine: AsyncEngine,
+) -> None:
+    sm = _sessions()
+    doc_id, _ = await _import_document(sm, owner_id=None)
+    await _enable_semantic(sm)
+    utterance_id = await _enqueue(sm, doc_id, "update beta")
+    retriever = RetrieverSpy([])
+    editor = ContextStubEditor()
+    manager = WorkerManager(
+        sessionmaker=sm,
+        hub=Hub(),
+        editor=editor,
+        retriever=retriever,
+        lease_poll_interval=0.005,
+    )
+    try:
+        assert await manager.process_next(doc_id) is True
+    finally:
+        await manager.shutdown()
+
+    assert await _utterance_status(sm, utterance_id) == "applied"
+    assert len(retriever.calls) == 1
+    assert retriever.calls[0]["owner_id"] is None
 
 
 @pytest.mark.parametrize(

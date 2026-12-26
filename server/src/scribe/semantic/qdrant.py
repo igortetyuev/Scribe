@@ -24,6 +24,7 @@ DOCUMENT_PAYLOAD_FIELDS = [
     "chunk_key",
     "version_id",
     "title",
+    "owner_id",
 ]
 
 _SEMANTIC_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
@@ -284,6 +285,7 @@ class QdrantClient:
         limit: int,
         exclude_document_id: int | None = None,
         *,
+        owner_id: int | None = None,
         payload_fields: Sequence[str] | None = None,
     ) -> list[dict[str, Any]]:
         collection = _validate_name(collection)
@@ -291,6 +293,10 @@ class QdrantClient:
         normalized_vector = _normalize_search_vector(vector)
         if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
             raise ValueError("limit must be a positive integer")
+        if owner_id is not None and (
+            isinstance(owner_id, bool) or not isinstance(owner_id, int)
+        ):
+            raise ValueError("owner_id must be an integer")
         with_payload: bool | list[str] = (
             True if payload_fields is None else list(payload_fields)
         )
@@ -303,15 +309,23 @@ class QdrantClient:
             "with_payload": with_payload,
             "with_vector": False,
         }
+        search_filter: dict[str, Any] = {}
+        if owner_id is not None:
+            search_filter["must"] = [
+                {
+                    "key": "owner_id",
+                    "match": {"value": owner_id},
+                }
+            ]
         if exclude_document_id is not None:
-            body["filter"] = {
-                "must_not": [
-                    {
-                        "key": "document_id",
-                        "match": {"value": exclude_document_id},
-                    }
-                ]
-            }
+            search_filter["must_not"] = [
+                {
+                    "key": "document_id",
+                    "match": {"value": exclude_document_id},
+                }
+            ]
+        if search_filter:
+            body["filter"] = search_filter
         payload = await self._request_json(
             "POST",
             f"{self._collection_path(collection)}/points/search",

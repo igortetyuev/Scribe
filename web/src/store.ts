@@ -1,21 +1,28 @@
 import { atom, computed } from 'nanostores'
 
 import {
+  ApiError,
+  changePassword as changePasswordApi,
   copyDocument as copyDocumentApi,
   createDocument as createDocumentApi,
   createFolder as createFolderApi,
   deleteDocument as deleteDocumentApi,
   deleteFolder as deleteFolderApi,
   describeApiError,
+  fetchCurrentUser,
   getDocument as getDocumentApi,
   importDocument as importDocumentApi,
   listDocuments as listDocumentsApi,
   listFolders as listFoldersApi,
+  loginRequest,
+  logoutRequest,
   patchDocument as patchDocumentApi,
   patchFolder as patchFolderApi,
+  setAuthenticationRequiredHandler,
 } from './api'
 import { wouldCreateCycle, type SortDirection, type SortKey } from './lib/filetree'
 import type {
+  AuthUser,
   DocumentDetailOut,
   DocumentOut,
   FolderOut,
@@ -43,6 +50,17 @@ export const loading = atom<boolean>(false)
 export const error = atom<string | null>(null)
 export const folderList = atom<FolderOut[]>([])
 export const currentFolderId = atom<number | null>(null)
+
+export type AuthState = 'unknown' | 'unauthenticated' | 'authenticated' | 'error'
+
+export const authState = atom<AuthState>('unknown')
+export const authUser = atom<AuthUser | null>(null)
+export const authError = atom<string | null>(null)
+
+export const canManageSettings = computed(
+  authUser,
+  (user) => user !== null && user.is_admin,
+)
 
 const SORT_STORAGE_KEY = 'scribe.fileSort'
 const DEFAULT_SORT_KEY: SortKey = 'updated'
@@ -180,6 +198,164 @@ export function upsertVersion(version: VersionOut): void {
     head_version: head,
     head_version_id: head.id,
   })
+}
+
+/**
+ * Clears all sensitive in-memory document/folder state so a different user
+ * never sees stale data after re-login. Auth user is cleared by callers.
+ */
+export function clearSessionState(): void {
+  documentList.set([])
+  setCurrentDocument(null)
+  folderList.set([])
+  currentFolderId.set(null)
+  selectedUtteranceId.set(null)
+  error.set(null)
+  loading.set(false)
+  connectionState.set('disconnected')
+}
+
+// Central 401 handling for direct component API calls (SettingsDialog,
+// DocumentPane, ReplicaPane, DocList, edit lease). No-op unless currently
+// authenticated, so startup `me` 401 and login failures never loop.
+setAuthenticationRequiredHandler(() => {
+  if (authState.get() !== 'authenticated') {
+    return
+  }
+  authState.set('unauthenticated')
+  authUser.set(null)
+  clearSessionState()
+})
+
+/**
+ * Initializes the document workspace after successful authentication:
+ * refreshes the document list and opens the first document when none is
+ * current. Kept outside React rendering so it stays testable.
+ */
+export async function initializeDocumentWorkspace(): Promise<void> {
+  await refreshDocumentList()
+  const docs = documentList.get()
+  if (!currentDocument.get() && docs.length > 0 && docs[0]) {
+    await openDocument(docs[0].id)
+  }
+}
+
+/**
+ * Startup auth check. Calls GET /api/auth/me before any document
+ * initialization. Unauthenticated means no document list refresh/open.
+ * Network failure is a recoverable error state with retry, not silent
+ * access and not a credential failure.
+ */
+export async function startAuth(): Promise<void> {
+  authState.set('unknown')
+  authError.set(null)
+  try {
+    const user = await fetchCurrentUser()
+    authUser.set(user)
+    authState.set('authenticated')
+    await initializeDocumentWorkspace()
+  } catch (err) {
+    if (
+      err instanceof ApiError &&
+      err.status === 401 &&
+      err.code === 'authentication_required'
+    ) {
+      authUser.set(null)
+      authState.set('unauthenticated')
+      return
+    }
+    authError.set(describeApiError(err))
+    authState.set('error')
+  }
+}
+
+export interface LoginResult {
+  ok: boolean
+  message: string | null
+}
+
+/**
+ * Attempts login. Success sets the user/state and initializes documents.
+ * Invalid credentials (and any other failure) stay an inline login error
+ * and never clear/reset auth state recursively.
+ */
+export async function loginAction(
+  username: string,
+  password: string,
+): Promise<LoginResult> {
+  try {
+    const user = await loginRequest({ username, password })
+    authUser.set(user)
+    authState.set('authenticated')
+    authError.set(null)
+    await initializeDocumentWorkspace()
+    return { ok: true, message: null }
+  } catch (err) {
+    return { ok: false, message: describeApiError(err) }
+  }
+}
+
+/**
+ * Logs out. Local auth and document/folder state are cleared after the
+ * server logout completes. On network failure the client-side logout still
+ * proceeds (honest UX: the UI returns to login); the stale server cookie
+ * expires by TTL. Returns whether the server call succeeded.
+ */
+export async function logoutAction(): Promise<boolean> {
+  try {
+    await logoutRequest()
+    return true
+  } catch {
+    return false
+  } finally {
+    authState.set('unauthenticated')
+    authUser.set(null)
+    authError.set(null)
+    clearSessionState()
+  }
+}
+
+/**
+ * Client-side password-change validation. The confirm field is checked
+ * locally only and is never sent to the server.
+ */
+export function validatePasswordChange(
+  current: string,
+  next: string,
+  confirm: string,
+): string | null {
+  if (current === '') {
+    return 'Введите текущий пароль.'
+  }
+  if (next === '') {
+    return 'Введите новый пароль.'
+  }
+  if (next.length < 8 || next.length > 256) {
+    return 'Новый пароль должен содержать от 8 до 256 символов.'
+  }
+  if (next === current) {
+    return 'Новый пароль должен отличаться от текущего.'
+  }
+  if (next !== confirm) {
+    return 'Пароли не совпадают.'
+  }
+  return null
+}
+
+/**
+ * Sends the password change (current/new only; confirm is never sent).
+ * Returns a localized error message or null on success.
+ */
+export async function changePasswordAction(
+  current: string,
+  next: string,
+): Promise<string | null> {
+  try {
+    await changePasswordApi({ current_password: current, new_password: next })
+    return null
+  } catch (err) {
+    return describeApiError(err)
+  }
 }
 
 export async function refreshDocumentList(): Promise<void> {

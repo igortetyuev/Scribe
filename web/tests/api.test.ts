@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import {
   ApiError,
+  changePassword,
   checkSemantic,
   copyDocument,
   createFolder,
@@ -9,10 +10,14 @@ import {
   deleteFolder,
   deleteUtterance,
   describeApiError,
+  fetchCurrentUser,
   listFolders,
+  loginRequest,
+  logoutRequest,
   patchDocument,
   patchFolder,
   proofreadDocument,
+  setAuthenticationRequiredHandler,
   withBasePath,
 } from '../src/api'
 import { describeProofreadError } from '../src/lib/proofread'
@@ -21,6 +26,7 @@ import type { DocumentDetailOut } from '../src/types'
 afterEach(() => {
   vi.unstubAllGlobals()
   vi.restoreAllMocks()
+  setAuthenticationRequiredHandler(null)
 })
 
 describe('withBasePath', () => {
@@ -327,6 +333,148 @@ describe('folder and copy error mapping', () => {
     expect(notEmpty).not.toBe(cycle)
     expect(notEmpty).toContain('папк')
     expect(cycle).toContain('папк')
+  })
+})
+
+describe('auth API request shapes', () => {
+  const user = { id: 1, username: 'admin', is_admin: true }
+
+  it('logs in via POST /api/auth/login with snake_case credentials', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify(user), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+
+    const result = await loginRequest({ username: 'admin', password: 'secret123' })
+
+    expect(result).toEqual(user)
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit]
+    expect(url).toBe(withBasePath('/api/auth/login'))
+    expect(init.method).toBe('POST')
+    expect(init.body).toBe(JSON.stringify({ username: 'admin', password: 'secret123' }))
+    expect(init.credentials).toBe('same-origin')
+    const headers = new Headers(init.headers)
+    expect(headers.get('X-Scribe')).toBe('1')
+    expect(headers.get('Content-Type')).toBe('application/json')
+  })
+
+  it('logs out via POST /api/auth/logout and returns void on 204', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response(null, { status: 204 }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(logoutRequest()).resolves.toBeUndefined()
+
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit]
+    expect(url).toBe(withBasePath('/api/auth/logout'))
+    expect(init.method).toBe('POST')
+    expect(init.body).toBeUndefined()
+    expect(init.credentials).toBe('same-origin')
+  })
+
+  it('fetches the current user via GET /api/auth/me', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify(user), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+
+    const result = await fetchCurrentUser()
+
+    expect(result).toEqual(user)
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit]
+    expect(url).toBe(withBasePath('/api/auth/me'))
+    expect(init.method).toBe('GET')
+    expect(init.body).toBeUndefined()
+    expect(init.credentials).toBe('same-origin')
+    const headers = new Headers(init.headers)
+    expect(headers.get('X-Scribe')).toBe('1')
+  })
+
+  it('changes the password without ever sending a confirm field', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response(null, { status: 204 }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(
+      changePassword({ current_password: 'old-pass-123', new_password: 'new-pass-456' }),
+    ).resolves.toBeUndefined()
+
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit]
+    expect(url).toBe(withBasePath('/api/auth/password'))
+    expect(init.method).toBe('POST')
+    expect(init.body).toBe(
+      JSON.stringify({ current_password: 'old-pass-123', new_password: 'new-pass-456' }),
+    )
+    expect(String(init.body)).not.toContain('confirm')
+    expect(init.credentials).toBe('same-origin')
+  })
+
+  it.each([
+    [401, 'invalid_credentials'],
+    [401, 'authentication_required'],
+    [401, 'invalid_current_password'],
+    [429, 'too_many_attempts'],
+    [403, 'admin_required'],
+    [422, 'invalid_password'],
+  ])(
+    'maps %i %s to a localized message without leaking the raw body',
+    async (status, code) => {
+      const rawBody = 'internal backend detail that must not leak'
+      const fetchMock = vi.fn().mockResolvedValue(
+        new Response(JSON.stringify({ detail: { code, message: rawBody } }), {
+          status,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      )
+      vi.stubGlobal('fetch', fetchMock)
+
+      let caught: unknown
+      try {
+        await fetchCurrentUser()
+      } catch (err) {
+        caught = err
+      }
+
+      expect(caught).toBeInstanceOf(ApiError)
+      const apiError = caught as ApiError
+      expect(apiError.status).toBe(status)
+      expect(apiError.code).toBe(code)
+      const displayed = describeApiError(apiError)
+      expect(displayed).not.toBe(code)
+      expect(displayed).not.toContain(rawBody)
+      expect(displayed).toMatch(/[а-яА-Я]/)
+    },
+  )
+
+  it('invokes the registered handler only for 401 authentication_required', async () => {
+    const calls: string[] = []
+    setAuthenticationRequiredHandler(() => calls.push('handler'))
+
+    const unauthorized = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ detail: { code: 'authentication_required' } }), {
+        status: 401,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    )
+    vi.stubGlobal('fetch', unauthorized)
+    await expect(fetchCurrentUser()).rejects.toBeInstanceOf(ApiError)
+    expect(calls).toEqual(['handler'])
+
+    const invalidCredentials = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ detail: { code: 'invalid_credentials' } }), {
+        status: 401,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    )
+    vi.stubGlobal('fetch', invalidCredentials)
+    await expect(
+      loginRequest({ username: 'admin', password: 'secret123' }),
+    ).rejects.toBeInstanceOf(ApiError)
+    expect(calls).toEqual(['handler'])
   })
 })
 

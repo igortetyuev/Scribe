@@ -374,9 +374,14 @@ class DocumentDetailData:
     edits_by_utterance: dict[int, list[Edit]]
 
 
-async def list_documents(session: AsyncSession) -> list[Document]:
+async def list_documents(
+    session: AsyncSession, owner_id: int | None = None
+) -> list[Document]:
+    stmt = select(Document)
+    if owner_id is not None:
+        stmt = stmt.where(Document.owner_id == owner_id)
     result = await session.execute(
-        select(Document).order_by(Document.created_at.desc(), Document.id.desc())
+        stmt.order_by(Document.created_at.desc(), Document.id.desc())
     )
     return list(result.scalars().all())
 
@@ -403,9 +408,11 @@ async def _get_head_version(session: AsyncSession, doc: Document) -> Version | N
     return version
 
 
-async def _insert_document(session: AsyncSession, title: str | None) -> Document:
+async def _insert_document(
+    session: AsyncSession, title: str | None, owner_id: int | None = None
+) -> Document:
     if session.get_bind().dialect.name != "sqlite":
-        doc = Document(title=title)
+        doc = Document(title=title, owner_id=owner_id)
         session.add(doc)
         await session.flush()
         return doc
@@ -428,6 +435,7 @@ async def _insert_document(session: AsyncSession, title: str | None) -> Document
         .values(
             id=next_id,
             title=title,
+            owner_id=owner_id,
             next_seq=0,
             next_version_seq=0,
             created_at=now,
@@ -438,10 +446,12 @@ async def _insert_document(session: AsyncSession, title: str | None) -> Document
     return result.scalar_one()
 
 
-async def create_document(session: AsyncSession, title: str | None) -> Document:
+async def create_document(
+    session: AsyncSession, title: str | None, owner_id: int | None = None
+) -> Document:
     if title is not None:
         validate_title(title)
-    doc = await _insert_document(session, title)
+    doc = await _insert_document(session, title, owner_id)
     version = Version(
         document_id=doc.id,
         seq=0,
@@ -457,7 +467,9 @@ async def create_document(session: AsyncSession, title: str | None) -> Document:
     return doc
 
 
-async def copy_document(session: AsyncSession, doc_id: int) -> Document:
+async def copy_document(
+    session: AsyncSession, doc_id: int, owner_id: int | None = None
+) -> Document:
     """Create an independent copy of the source head content in one commit."""
     source = await get_document(session, doc_id)
     head = await _get_head_version(session, source)
@@ -466,7 +478,7 @@ async def copy_document(session: AsyncSession, doc_id: int) -> Document:
         if head is not None
         else serialize_blocks([])
     )
-    doc = await _insert_document(session, copy_title(source.title))
+    doc = await _insert_document(session, copy_title(source.title), owner_id)
     doc.folder_id = source.folder_id
     version = Version(
         document_id=doc.id,
@@ -523,6 +535,15 @@ async def update_document(
     doc = await get_document(session, doc_id)
     if not title_provided and not folder_provided:
         raise DocumentValidationError("empty_patch")
+    if folder_provided and folder_id is not None:
+        # Validate the move target before any mutation so a rejected patch
+        # never partially applies the title. Foreign, missing, and NULL-owned
+        # folders are all invalid targets.
+        folder_owner_id = await session.scalar(
+            select(Folder.owner_id).where(Folder.id == folder_id)
+        )
+        if folder_owner_id is None or folder_owner_id != doc.owner_id:
+            raise DocumentValidationError("invalid_folder")
     dirtied = False
     if title_provided:
         if title is not None:
@@ -532,12 +553,6 @@ async def update_document(
             session, doc_id, create_if_enabled=False
         )
     if folder_provided:
-        if folder_id is not None:
-            folder_exists = await session.scalar(
-                select(Folder.id).where(Folder.id == folder_id)
-            )
-            if folder_exists is None:
-                raise DocumentValidationError("invalid_folder")
         doc.folder_id = folder_id
     doc.updated_at = utcnow()
     await session.commit()
@@ -699,6 +714,7 @@ async def import_document(
     filename: str,
     content: str,
     title: str | None = None,
+    owner_id: int | None = None,
 ) -> Document:
     validate_filename(filename)
     effective_title = title if title is not None else title_from_filename(filename)
@@ -706,7 +722,7 @@ async def import_document(
         validate_title(effective_title)
     blocks = _parse_import(filename, content)
 
-    doc = await _insert_document(session, effective_title)
+    doc = await _insert_document(session, effective_title, owner_id)
 
     utterance = await _create_utterance(
         session,

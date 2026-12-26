@@ -5,11 +5,16 @@ import { describeApiError } from './api'
 import { DocList } from './components/DocList'
 import { DocumentPane } from './components/DocumentPane'
 import { Icon } from './components/Icon'
+import { LoginForm } from './components/LoginForm'
 import { ReplicaPane } from './components/ReplicaPane'
 import { SettingsDialog } from './components/SettingsDialog'
 import { SplitPane } from './components/SplitPane'
 import { TitleEditor } from './components/TitleEditor'
 import {
+  authError,
+  authState,
+  authUser,
+  canManageSettings,
   clearError,
   connectionState,
   createDocumentAction,
@@ -18,10 +23,10 @@ import {
   error,
   importDocumentAction,
   loading,
-  openDocument,
-  refreshDocumentList,
+  logoutAction,
   selectedUtteranceId,
   setError,
+  startAuth,
   utterances,
   viewMode,
 } from './store'
@@ -31,6 +36,10 @@ const MAX_IMPORT_CHARS = 1_000_000
 const ACCEPTED_FILE_PATTERN = /\.(md|txt)$/i
 
 export default function App() {
+  const auth = useStore(authState)
+  const user = useStore(authUser)
+  const startupError = useStore(authError)
+  const isAdmin = useStore(canManageSettings)
   const docCount = useStore(documentList).length
   const document = useStore(currentDocument)
   const utteranceList = useStore(utterances)
@@ -100,22 +109,47 @@ export default function App() {
   }
 
   useEffect(() => {
-    let cancelled = false
-    async function initialize(): Promise<void> {
-      await refreshDocumentList()
-      if (cancelled) {
-        return
-      }
-      const docs = documentList.get()
-      if (!currentDocument.get() && docs.length > 0 && docs[0]) {
-        await openDocument(docs[0].id)
-      }
-    }
-    void initialize()
-    return () => {
-      cancelled = true
-    }
+    void startAuth()
   }, [])
+
+  if (auth === 'unknown') {
+    return (
+      <div className="app-shell">
+        <div className="login-screen">
+          <p className="muted">Загрузка…</p>
+        </div>
+      </div>
+    )
+  }
+
+  if (auth === 'error') {
+    return (
+      <div className="app-shell">
+        <div className="login-screen">
+          <div className="login-form">
+            <p className="error-text" role="alert">
+              {startupError ?? 'Не удалось проверить сессию.'}
+            </p>
+            <button
+              type="button"
+              className="btn btn--primary"
+              onClick={() => void startAuth()}
+            >
+              Повторить
+            </button>
+          </div>
+        </div>
+      </div>
+    )
+  }
+
+  if (auth === 'unauthenticated' || !user) {
+    return (
+      <div className="app-shell">
+        <LoginForm />
+      </div>
+    )
+  }
 
   return (
     <div className="app-shell">
@@ -177,6 +211,9 @@ export default function App() {
           >
             <Icon name="settings" />
           </button>
+          <span className="app-user muted" title={user.username}>
+            {user.username}
+          </span>
         </div>
       </header>
 
@@ -242,7 +279,13 @@ export default function App() {
       </main>
 
       <DocList open={listOpen} onClose={() => setListOpen(false)} />
-      <SettingsDialog open={settingsOpen} onClose={() => setSettingsOpen(false)} />
+      <SettingsDialog
+        open={settingsOpen}
+        onClose={() => setSettingsOpen(false)}
+        isAdmin={isAdmin}
+        username={user.username}
+        onLogout={() => void logoutAction()}
+      />
     </div>
   )
 }

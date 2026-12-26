@@ -19,6 +19,49 @@ from scribe.db import Base, JSONBType, utcnow
 ID_TYPE = BigInteger().with_variant(Integer, "sqlite")
 
 
+class User(Base):
+    __tablename__ = "users"
+    __table_args__ = (
+        UniqueConstraint("username", name="uq_users_username"),
+    )
+
+    id: Mapped[int] = mapped_column(ID_TYPE, primary_key=True, autoincrement=True)
+    username: Mapped[str] = mapped_column(String(64), nullable=False)
+    password_hash: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow
+    )
+
+
+class AuthSession(Base):
+    __tablename__ = "auth_sessions"
+    __table_args__ = (
+        UniqueConstraint("token_digest", name="uq_auth_sessions_token_digest"),
+    )
+
+    id: Mapped[int] = mapped_column(ID_TYPE, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(
+        ID_TYPE,
+        ForeignKey(
+            "users.id",
+            name="fk_auth_sessions_user_id_users",
+            ondelete="CASCADE",
+        ),
+        nullable=False,
+        index=True,
+    )
+    token_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    expires_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
+
+
 class Document(Base):
     __tablename__ = "documents"
 
@@ -50,6 +93,16 @@ class Document(Base):
         nullable=True,
         index=True,
     )
+    owner_id: Mapped[int | None] = mapped_column(
+        ID_TYPE,
+        ForeignKey(
+            "users.id",
+            name="fk_documents_owner_id_users",
+            ondelete="RESTRICT",
+        ),
+        nullable=True,
+        index=True,
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utcnow
     )
@@ -71,6 +124,16 @@ class Folder(Base):
             ondelete="SET NULL",
         ),
         nullable=True,
+    )
+    owner_id: Mapped[int | None] = mapped_column(
+        ID_TYPE,
+        ForeignKey(
+            "users.id",
+            name="fk_folders_owner_id_users",
+            ondelete="RESTRICT",
+        ),
+        nullable=True,
+        index=True,
     )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utcnow

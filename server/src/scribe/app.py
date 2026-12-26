@@ -2,12 +2,17 @@ import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Request
+from fastapi import Depends, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import text
 
+from scribe.api.auth import (
+    require_admin,
+    require_auth,
+)
+from scribe.api.auth import router as auth_router
 from scribe.api.documents import router as documents_router
 from scribe.api.folders import router as folders_router
 from scribe.api.scribe_ws import router as scribe_ws_router
@@ -28,6 +33,11 @@ from scribe.security import (
 from scribe.semantic.indexer import semantic_indexer
 from scribe.services import scribing as scribing_service
 from scribe.services import worker as worker_service
+from scribe.services.auth import (
+    AuthValidationError,
+    LoginThrottle,
+    canonicalize_username,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -79,11 +89,21 @@ def create_app() -> FastAPI:
         TrustedHostMiddleware,
         allowed_hosts=settings.allowed_host_list,
     )
+    app.state.login_throttle = LoginThrottle()
 
-    app.include_router(settings_router)
-    app.include_router(semantic_router)
-    app.include_router(documents_router)
-    app.include_router(folders_router)
+    raw_admin = settings.admin_username.strip()
+    if raw_admin:
+        try:
+            canonicalize_username(raw_admin)
+        except AuthValidationError:
+            # Never log the invalid value itself.
+            logger.warning("invalid_admin_username")
+
+    app.include_router(auth_router)
+    app.include_router(settings_router, dependencies=[Depends(require_admin)])
+    app.include_router(semantic_router, dependencies=[Depends(require_admin)])
+    app.include_router(documents_router, dependencies=[Depends(require_auth)])
+    app.include_router(folders_router, dependencies=[Depends(require_auth)])
     app.include_router(scribe_ws_router)
 
     @app.get("/api/healthz")

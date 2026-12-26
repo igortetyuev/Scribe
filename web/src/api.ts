@@ -11,9 +11,12 @@ import type {
   FolderCreateRequest,
   FolderOut,
   FolderPatchRequest,
+  AuthUser,
   KeyStatus,
   LeaseOut,
   LlmKeyRequest,
+  LoginRequest,
+  PasswordChangeRequest,
   ManualOpRequest,
   RestoreRequest,
   SemanticCheckResult,
@@ -90,6 +93,12 @@ const ERROR_MESSAGES: Record<string, string> = {
   invalid_host: 'Недопустимый адрес хоста.',
   llm_key_missing: 'Ключ LLM не задан для текущего base_url.',
   llm_key_unreadable: 'Сохранённый ключ LLM не удаётся расшифровать. Введите ключ заново.',
+  invalid_credentials: 'Неверное имя пользователя или пароль.',
+  authentication_required: 'Сессия истекла. Войдите заново.',
+  invalid_current_password: 'Текущий пароль неверен.',
+  too_many_attempts: 'Слишком много попыток входа. Подождите и повторите позже.',
+  admin_required: 'Действие доступно только администратору.',
+  invalid_password: 'Пароль должен содержать от 8 до 256 символов.',
   ...PROOFREAD_ERROR_MESSAGES,
   ...REPROCESS_ERROR_MESSAGES,
 }
@@ -155,6 +164,20 @@ function extractErrorInfo(payload: unknown, status: number): {
   return { message, code }
 }
 
+let authenticationRequiredHandler: (() => void) | null = null
+
+/**
+ * Registers a callback invoked whenever any API request fails with
+ * 401 `authentication_required`. The store uses this to centrally clear
+ * auth state for direct component API calls. The handler must be a no-op
+ * when auth state is already unknown/unauthenticated to avoid loops.
+ */
+export function setAuthenticationRequiredHandler(
+  handler: (() => void) | null,
+): void {
+  authenticationRequiredHandler = handler
+}
+
 async function requestRaw(
   path: string,
   options: ApiRequestOptions = {},
@@ -181,6 +204,11 @@ async function requestRaw(
       payload = null
     }
     const info = extractErrorInfo(payload, response.status)
+    if (response.status === 401 && info.code === 'authentication_required') {
+      if (authenticationRequiredHandler) {
+        authenticationRequiredHandler()
+      }
+    }
     throw new ApiError(response.status, info.message, info.code)
   }
   return response
@@ -477,6 +505,38 @@ export async function checkSemantic(
   return apiFetch<SemanticCheckResult>('/api/semantic/check', {
     method: 'POST',
     body: query === undefined ? undefined : { query },
+    signal,
+  })
+}
+
+export async function loginRequest(
+  payload: LoginRequest,
+  signal?: AbortSignal,
+): Promise<AuthUser> {
+  return apiFetch<AuthUser>('/api/auth/login', {
+    method: 'POST',
+    body: payload,
+    signal,
+  })
+}
+
+export async function logoutRequest(): Promise<void> {
+  await apiFetch<void>('/api/auth/logout', { method: 'POST' })
+}
+
+export async function fetchCurrentUser(
+  signal?: AbortSignal,
+): Promise<AuthUser> {
+  return apiFetch<AuthUser>('/api/auth/me', { signal })
+}
+
+export async function changePassword(
+  payload: PasswordChangeRequest,
+  signal?: AbortSignal,
+): Promise<void> {
+  await apiFetch<void>('/api/auth/password', {
+    method: 'POST',
+    body: payload,
     signal,
   })
 }

@@ -8,8 +8,10 @@ from typing import Annotated, NoReturn
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from scribe.api.auth import require_auth, require_document_owner
 from scribe.db import get_session
 from scribe.doc.ops import OpError
+from scribe.models import User
 from scribe.services import documents as documents_service
 from scribe.services import scribing
 from scribe.services import worker as worker_service
@@ -37,6 +39,7 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/documents", tags=["documents"])
 SessionDep = Annotated[AsyncSession, Depends(get_session)]
+CurrentUser = Annotated[User, Depends(require_auth)]
 
 
 def _raise_http(exc: Exception) -> NoReturn:
@@ -72,19 +75,24 @@ def _raise_http(exc: Exception) -> NoReturn:
 
 
 @router.get("", response_model=list[DocumentOut])
-async def read_documents(session: SessionDep) -> list[DocumentOut]:
-    docs = await documents_service.list_documents(session)
+async def read_documents(
+    session: SessionDep, user: CurrentUser
+) -> list[DocumentOut]:
+    docs = await documents_service.list_documents(session, owner_id=user.id)
     return [documents_service.document_out(doc) for doc in docs]
 
 
 @router.post("", response_model=DocumentDetailOut)
 async def create_document(
     session: SessionDep,
+    user: CurrentUser,
     payload: DocumentCreateRequest | None = None,
 ) -> DocumentDetailOut:
     try:
         title = payload.title if payload is not None else None
-        doc = await documents_service.create_document(session, title)
+        doc = await documents_service.create_document(
+            session, title, owner_id=user.id
+        )
         return await documents_service.get_document_detail_response(session, doc.id)
     except Exception as exc:
         _raise_http(exc)
@@ -94,6 +102,7 @@ async def create_document(
 async def import_document(
     payload: DocumentImportRequest,
     session: SessionDep,
+    user: CurrentUser,
 ) -> DocumentDetailOut:
     try:
         doc = await documents_service.import_document(
@@ -101,6 +110,7 @@ async def import_document(
             filename=payload.filename,
             content=payload.content,
             title=payload.title,
+            owner_id=user.id,
         )
         return await documents_service.get_document_detail_response(session, doc.id)
     except Exception as exc:
@@ -108,7 +118,10 @@ async def import_document(
 
 
 @router.get("/{doc_id}", response_model=DocumentDetailOut)
-async def read_document(doc_id: int, session: SessionDep) -> DocumentDetailOut:
+async def read_document(
+    doc_id: int, session: SessionDep, user: CurrentUser
+) -> DocumentDetailOut:
+    await require_document_owner(session, doc_id, user)
     try:
         return await documents_service.get_document_detail_response(session, doc_id)
     except Exception as exc:
@@ -120,7 +133,9 @@ async def patch_document(
     doc_id: int,
     payload: DocumentPatchRequest,
     session: SessionDep,
+    user: CurrentUser,
 ) -> DocumentOut:
+    await require_document_owner(session, doc_id, user)
     try:
         fields = payload.model_fields_set
         doc = await documents_service.update_document(
@@ -137,7 +152,10 @@ async def patch_document(
 
 
 @router.delete("/{doc_id}", status_code=204)
-async def delete_document(doc_id: int, session: SessionDep) -> Response:
+async def delete_document(
+    doc_id: int, session: SessionDep, user: CurrentUser
+) -> Response:
+    await require_document_owner(session, doc_id, user)
     try:
         await documents_service.delete_document(session, doc_id)
     except Exception as exc:
@@ -151,7 +169,9 @@ async def read_version(
     doc_id: int,
     version_id: int,
     session: SessionDep,
+    user: CurrentUser,
 ) -> VersionOut:
+    await require_document_owner(session, doc_id, user)
     try:
         version = await documents_service.get_document_version(session, doc_id, version_id)
         return documents_service.version_out(version)
@@ -163,8 +183,10 @@ async def read_version(
 async def export_document(
     doc_id: int,
     session: SessionDep,
+    user: CurrentUser,
     version_id: int | None = Query(default=None, ge=1),
 ) -> Response:
+    await require_document_owner(session, doc_id, user)
     try:
         markdown = await documents_service.export_document_markdown(
             session, doc_id, version_id
@@ -179,7 +201,9 @@ async def manual_op(
     doc_id: int,
     payload: ManualOpRequest,
     session: SessionDep,
+    user: CurrentUser,
 ) -> DocumentDetailOut:
+    await require_document_owner(session, doc_id, user)
     trigger_enqueued = False
     try:
         await documents_service.apply_manual_op(
@@ -203,7 +227,9 @@ async def put_content(
     doc_id: int,
     payload: ContentUpdateRequest,
     session: SessionDep,
+    user: CurrentUser,
 ) -> DocumentDetailOut:
+    await require_document_owner(session, doc_id, user)
     trigger_enqueued = False
     try:
         await documents_service.update_document_content(
@@ -228,8 +254,10 @@ async def restore_document(
     doc_id: int,
     version_id: int,
     session: SessionDep,
+    user: CurrentUser,
     payload: RestoreRequest | None = None,
 ) -> DocumentDetailOut:
+    await require_document_owner(session, doc_id, user)
     try:
         base_version_id = payload.base_version_id if payload is not None else None
         await documents_service.restore_document_version(
@@ -241,30 +269,33 @@ async def restore_document(
 
 
 @router.post("/{doc_id}/copy", response_model=DocumentOut)
-async def copy_document(doc_id: int, session: SessionDep) -> DocumentOut:
+async def copy_document(
+    doc_id: int, session: SessionDep, user: CurrentUser
+) -> DocumentOut:
+    await require_document_owner(session, doc_id, user)
     try:
-        doc = await documents_service.copy_document(session, doc_id)
+        doc = await documents_service.copy_document(
+            session, doc_id, owner_id=user.id
+        )
         return documents_service.document_out(doc)
     except Exception as exc:
         _raise_http(exc)
 
 
 @router.post("/{doc_id}/edit-lease", response_model=LeaseOut)
-async def create_edit_lease(doc_id: int, session: SessionDep) -> LeaseOut:
-    try:
-        await documents_service.ensure_document_exists(session, doc_id)
-    except Exception as exc:
-        _raise_http(exc)
+async def create_edit_lease(
+    doc_id: int, session: SessionDep, user: CurrentUser
+) -> LeaseOut:
+    await require_document_owner(session, doc_id, user)
     ttl = documents_service.acquire_edit_lease(doc_id)
     return LeaseOut(document_id=doc_id, active=True, ttl_seconds=ttl)
 
 
 @router.delete("/{doc_id}/edit-lease", status_code=204)
-async def delete_edit_lease(doc_id: int, session: SessionDep) -> Response:
-    try:
-        await documents_service.ensure_document_exists(session, doc_id)
-    except Exception as exc:
-        _raise_http(exc)
+async def delete_edit_lease(
+    doc_id: int, session: SessionDep, user: CurrentUser
+) -> Response:
+    await require_document_owner(session, doc_id, user)
     documents_service.release_edit_lease(doc_id)
     return Response(status_code=204)
 
@@ -273,7 +304,9 @@ async def delete_edit_lease(doc_id: int, session: SessionDep) -> Response:
 async def proofread_document(
     doc_id: int,
     session: SessionDep,
+    user: CurrentUser,
 ) -> DocumentDetailOut:
+    await require_document_owner(session, doc_id, user)
     enqueued = False
     try:
         await worker_service.enqueue_proofread(session, doc_id, wake=False)
@@ -291,7 +324,9 @@ async def proofread_document(
 async def reprocess_document(
     doc_id: int,
     session: SessionDep,
+    user: CurrentUser,
 ) -> DocumentDetailOut:
+    await require_document_owner(session, doc_id, user)
     enqueued = False
     try:
         await worker_service.enqueue_reprocess(session, doc_id, wake=False)
@@ -310,7 +345,9 @@ async def create_text_utterance(
     doc_id: int,
     payload: TextUtteranceCreateRequest,
     session: SessionDep,
+    user: CurrentUser,
 ) -> DocumentDetailOut:
+    await require_document_owner(session, doc_id, user)
     enqueued = False
     try:
         await worker_service.enqueue_text_utterance(
@@ -337,7 +374,9 @@ async def delete_utterance(
     doc_id: int,
     utterance_id: int,
     session: SessionDep,
+    user: CurrentUser,
 ) -> DocumentDetailOut:
+    await require_document_owner(session, doc_id, user)
     try:
         await documents_service.delete_last_utterance(session, doc_id, utterance_id)
         return await documents_service.get_document_detail_response(session, doc_id)
@@ -353,7 +392,9 @@ async def retry_utterance(
     doc_id: int,
     utterance_id: int,
     session: SessionDep,
+    user: CurrentUser,
 ) -> DocumentDetailOut:
+    await require_document_owner(session, doc_id, user)
     try:
         await worker_service.retry_failed_utterance(
             session, doc_id, utterance_id, wake=False

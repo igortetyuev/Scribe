@@ -3,7 +3,18 @@
  *
  * NOT part of the default test suite (`pnpm test`); run explicitly:
  *
- *   SCRIBE_LIVE_HOST=<server-host> node tests/e2e-live.cjs
+ *   SCRIBE_LIVE_HOST=<server-host> \
+ *   SCRIBE_LIVE_USERNAME=<login-username> \
+ *   SCRIBE_LIVE_PASSWORD_FILE=<path-to-mode-0600-password-file> \
+ *     node tests/e2e-live.cjs
+ *
+ * Credential requirements:
+ *   - SCRIBE_LIVE_USERNAME: the account username (never the password);
+ *   - SCRIBE_LIVE_PASSWORD_FILE: path to a file containing only the password.
+ *     Exactly one trailing line ending (CRLF, LF, or CR) is stripped, mirroring
+ *     the provider verifier/CLI; files of 1027+ bytes are rejected. The
+ *     password is never accepted through argv and never printed or logged —
+ *     failure paths must not include it.
  *
  * Requirements:
  *   - a deployed instance reachable at https://$SCRIBE_LIVE_HOST/scribe with a
@@ -16,21 +27,69 @@
  *
  * The microphone is faked by injecting a WebAudio MediaStream in place of
  * getUserMedia, so no physical microphone or permission prompt is exercised;
- * those remain a manual residual. The test creates uniquely titled documents
- * and deletes only the exact document created by the current run — other
- * artifacts, including earlier E2E-LIVE-* leftovers, are never deleted
- * (they are only reported).
+ * those remain a manual residual. The test proves anonymous access is rejected
+ * (401), logs in through the real login form, drives the authenticated
+ * workspace with the browser session cookie, creates uniquely titled
+ * documents and deletes only the exact document created by the current run —
+ * other artifacts, including earlier E2E-LIVE-* leftovers, are never deleted
+ * (they are only reported). On completion it logs out through the settings
+ * UI so the run does not leave a reusable server session behind.
  * Exits 0 when all steps pass, 1 on failure, 2 when skipped/misconfigured.
  */
 const { chromium } = require('playwright-core');
 const fs = require('fs');
 const path = require('path');
 
-const HOST = process.env.SCRIBE_LIVE_HOST;
-if (!HOST) {
-  console.log('SKIP: SCRIBE_LIVE_HOST is not set (opt-in live smoke)');
+function skip(reason) {
+  console.log(`SKIP: ${reason} (opt-in live smoke)`);
   process.exit(2);
 }
+
+const HOST = process.env.SCRIBE_LIVE_HOST;
+if (!HOST) {
+  skip('SCRIBE_LIVE_HOST is not set');
+}
+const USERNAME = process.env.SCRIBE_LIVE_USERNAME;
+if (!USERNAME) {
+  skip('SCRIBE_LIVE_USERNAME is not set (auth-required deployment)');
+}
+const PASSWORD_FILE = process.env.SCRIBE_LIVE_PASSWORD_FILE;
+if (!PASSWORD_FILE) {
+  skip('SCRIBE_LIVE_PASSWORD_FILE is not set (auth-required deployment)');
+}
+
+// Read the password file without ever printing or logging its content.
+// Mirrors the verifier/CLI: bounded size, exactly one trailing line ending
+// (CRLF first, then a single LF or CR) stripped, UTF-8 decoded.
+function readPasswordFile(filePath) {
+  let raw;
+  try {
+    raw = fs.readFileSync(filePath);
+  } catch {
+    skip(`SCRIBE_LIVE_PASSWORD_FILE is unreadable: ${filePath}`);
+  }
+  if (raw.length >= 1027) {
+    skip('SCRIBE_LIVE_PASSWORD_FILE exceeds the password size limit');
+  }
+  if (raw.length >= 2 && raw[raw.length - 2] === 0x0d && raw[raw.length - 1] === 0x0a) {
+    raw = raw.subarray(0, raw.length - 2);
+  } else if (raw.length >= 1 && (raw[raw.length - 1] === 0x0a || raw[raw.length - 1] === 0x0d)) {
+    raw = raw.subarray(0, raw.length - 1);
+  }
+  let password;
+  try {
+    password = new TextDecoder('utf-8', { fatal: true }).decode(raw);
+  } catch {
+    skip('SCRIBE_LIVE_PASSWORD_FILE is not valid UTF-8');
+  }
+  if (!password) {
+    skip('SCRIBE_LIVE_PASSWORD_FILE contains no password');
+  }
+  return password;
+}
+
+const PASSWORD = readPasswordFile(PASSWORD_FILE);
+
 const BASE = `https://${HOST}/scribe`;
 const RUN = `${Date.now()}`;
 const DOC_TITLE = `E2E-LIVE-${RUN}`;
@@ -88,11 +147,45 @@ function report(step, ok, detail) {
   report('secure-context-ui-loads', sec.secure && sec.media && sec.proto === 'https:',
     JSON.stringify(sec));
 
-  await page.click('button[aria-label^="Документы"]');
-  await page.waitForSelector('.doc-list__create input[type="text"]', { timeout: 5000 });
-  await page.fill('.doc-list__create input[type="text"]', DOC_TITLE);
-  await page.click('button:has-text("Создать")');
-  await page.waitForSelector('.modal-backdrop', { state: 'detached', timeout: 8000 }).catch(() => {});
+  // Anonymous access must be rejected before we log in.
+  const anon = await page.evaluate(async () => {
+    const res = await fetch('/scribe/api/documents', { headers: { 'X-Scribe': '1' } });
+    return res.status;
+  });
+  report('anonymous-documents-401', anon === 401, `status=${anon}`);
+
+  // Log in through the real login form; the browser session cookie carries
+  // every later step. The password is never printed in any report line.
+  await page.waitForSelector('.login-form input[type="password"]', { timeout: 10000 });
+  await page.fill('.login-form input[type="text"]', USERNAME);
+  await page.fill('.login-form input[type="password"]', PASSWORD);
+  await page.click('.login-form button:has-text("Войти")');
+  let loggedIn = true;
+  try {
+    await page.waitForSelector('main.workspace', { timeout: 15000 });
+  } catch {
+    loggedIn = false;
+  }
+  const shownUser = loggedIn
+    ? await page.evaluate(() => {
+      const el = document.querySelector('.app-user');
+      return el ? el.textContent : null;
+    })
+    : null;
+  report('login-form-authenticates', loggedIn && shownUser === USERNAME,
+    `workspace=${loggedIn} user=${shownUser}`);
+  if (!loggedIn) throw new Error('login did not reach the authenticated workspace');
+
+  await page.click('button[aria-label="Новый документ"]');
+  await page.waitForSelector('.title-editor__display', { timeout: 8000 });
+  await page.click('.title-editor__display');
+  await page.fill('.title-editor__input', DOC_TITLE);
+  await page.press('.title-editor__input', 'Enter');
+  await page.waitForFunction(
+    (expected) => document.querySelector('.title-editor__display')?.textContent === expected,
+    DOC_TITLE,
+    { timeout: 8000 },
+  );
   const docId = await page.evaluate(async (title) => {
     const res = await fetch('/scribe/api/documents', { headers: { 'X-Scribe': '1' } });
     const docs = await res.json();
@@ -205,6 +298,18 @@ function report(step, ok, detail) {
   report('own-artifacts-cleanup',
     cleanup.deleted.length === 1 && cleanup.deleted[0].status === 204,
     JSON.stringify(cleanup));
+
+  // End the server session through the same settings UI a user sees, then
+  // prove the cookie can no longer be replayed.
+  await page.click('button[aria-label="Настройки"]');
+  await page.waitForSelector('.settings-account', { timeout: 8000 });
+  await page.click('.settings-account button:has-text("Выйти")');
+  await page.waitForSelector('.login-form input[type="password"]', { timeout: 10000 });
+  const replayStatus = await page.evaluate(async () => {
+    const res = await fetch('/scribe/api/auth/me');
+    return res.status;
+  }).catch(() => 0);
+  report('session-logout', replayStatus === 401, `postLogoutMe=${replayStatus}`);
 
   await browser.close();
   const failed = results.filter((r) => !r.ok);

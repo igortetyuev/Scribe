@@ -52,6 +52,7 @@ class QdrantChecker(Protocol):
         limit: int,
         exclude_document_id: int | None = None,
         *,
+        owner_id: int | None = None,
         payload_fields: Sequence[str] | None = None,
     ) -> list[dict[str, Any]]: ...
 
@@ -440,6 +441,7 @@ async def _search_target(
     pair: tuple[str, str],
     vector: Sequence[float],
     limit: int,
+    owner_id: int | None = None,
 ) -> tuple[list[dict[str, Any]], str | None]:
     collection, vector_name = pair
     try:
@@ -448,6 +450,7 @@ async def _search_target(
             vector_name,
             vector,
             limit,
+            owner_id=owner_id,
             payload_fields=_SEARCH_PAYLOAD_FIELDS,
         )
         if not isinstance(raw_hits, list) or len(raw_hits) > limit:
@@ -500,6 +503,7 @@ async def _run_qdrant_stage(
     query_vector: list[float] | None,
     query_error: str | None,
     timeout_s: float,
+    owner_id: int | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
     if qdrant is None:
         code = init_error or "not_configured"
@@ -587,7 +591,15 @@ async def _run_qdrant_stage(
                 ] = [
                     (
                         _search_target(
-                            qdrant, pair, query_vector, semantic.top_k
+                            qdrant,
+                            pair,
+                            query_vector,
+                            semantic.top_k,
+                            owner_id=(
+                                owner_id
+                                if pair[0] == semantic.index_collection
+                                else None
+                            ),
                         ),
                         ([], "timeout"),
                     )
@@ -628,10 +640,15 @@ async def run_semantic_check(
     session: AsyncSession,
     *,
     query: str | None = None,
+    owner_id: int | None = None,
     embedder_factory: EmbedderFactory | None = None,
     qdrant_factory: QdrantFactory | None = None,
 ) -> dict[str, Any]:
-    """Run a bounded, read-only semantic connectivity check."""
+    """Run a bounded, read-only semantic connectivity check.
+
+    ``owner_id`` filters the generated Scribe index collection only;
+    ``None`` is the approved operator diagnostic mode (no owner filter).
+    """
     if query is not None and len(query) > MAX_QUERY_CHARS:
         raise ValueError("query_too_long")
     effective = await get_effective_settings(session)
@@ -670,6 +687,7 @@ async def run_semantic_check(
         query_vector,
         query_error,
         timeout_s,
+        owner_id,
     )
 
     result: dict[str, Any] = {

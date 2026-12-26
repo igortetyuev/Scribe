@@ -84,29 +84,50 @@ def folder_out(folder: Folder) -> FolderOut:
     return FolderOut.model_validate(folder)
 
 
-async def list_folders(session: AsyncSession) -> list[Folder]:
+async def list_folders(
+    session: AsyncSession, owner_id: int | None = None
+) -> list[Folder]:
+    stmt = select(Folder)
+    if owner_id is not None:
+        stmt = stmt.where(Folder.owner_id == owner_id)
     result = await session.execute(
-        select(Folder).order_by(Folder.created_at.asc(), Folder.id.asc())
+        stmt.order_by(Folder.created_at.asc(), Folder.id.asc())
     )
     return list(result.scalars().all())
 
 
-async def _get_folder(session: AsyncSession, folder_id: int) -> Folder:
+async def _get_folder(
+    session: AsyncSession, folder_id: int, owner_id: int | None = None
+) -> Folder:
     folder = await session.get(Folder, folder_id)
     if folder is None:
+        raise FolderNotFoundError(folder_id)
+    if owner_id is not None and folder.owner_id != owner_id:
         raise FolderNotFoundError(folder_id)
     return folder
 
 
-async def _ensure_folder_exists(session: AsyncSession, folder_id: int) -> None:
-    if await session.scalar(select(Folder.id).where(Folder.id == folder_id)) is None:
+async def _ensure_folder_exists(
+    session: AsyncSession, folder_id: int, owner_id: int | None = None
+) -> None:
+    stmt = select(Folder.id).where(Folder.id == folder_id)
+    if owner_id is not None:
+        stmt = stmt.where(Folder.owner_id == owner_id)
+    if await session.scalar(stmt) is None:
         raise FolderValidationError("invalid_folder")
 
 
 async def _ensure_no_cycle(
-    session: AsyncSession, folder: Folder, parent_id: int
+    session: AsyncSession,
+    folder: Folder,
+    parent_id: int,
+    owner_id: int | None = None,
 ) -> None:
-    """Reject a move whose target parent is the folder or one of its descendants."""
+    """Reject a move whose target parent is the folder or one of its descendants.
+
+    When an owner is given, traversal stops at folders owned by another user
+    so cycle detection never depends on cross-user folders.
+    """
     current: int | None = parent_id
     seen: set[int] = set()
     while current is not None:
@@ -118,16 +139,22 @@ async def _ensure_no_cycle(
         parent = await session.get(Folder, current)
         if parent is None:
             break
+        if owner_id is not None and parent.owner_id != owner_id:
+            break
         current = parent.parent_id
 
 
 async def create_folder(
-    session: AsyncSession, *, name: str, parent_id: int | None = None
+    session: AsyncSession,
+    *,
+    name: str,
+    parent_id: int | None = None,
+    owner_id: int | None = None,
 ) -> Folder:
     validate_folder_name(name)
     if parent_id is not None:
-        await _ensure_folder_exists(session, parent_id)
-    folder = Folder(name=name, parent_id=parent_id)
+        await _ensure_folder_exists(session, parent_id, owner_id=owner_id)
+    folder = Folder(name=name, parent_id=parent_id, owner_id=owner_id)
     session.add(folder)
     await session.flush()
     await session.commit()
@@ -143,8 +170,9 @@ async def update_folder(
     parent_id: int | None = None,
     name_provided: bool = False,
     parent_provided: bool = False,
+    owner_id: int | None = None,
 ) -> Folder:
-    folder = await _get_folder(session, folder_id)
+    folder = await _get_folder(session, folder_id, owner_id=owner_id)
     if not name_provided and not parent_provided:
         raise FolderValidationError("empty_patch")
     if name_provided:
@@ -154,10 +182,10 @@ async def update_folder(
         folder.name = name
     if parent_provided:
         if parent_id is not None:
-            await _ensure_folder_exists(session, parent_id)
+            await _ensure_folder_exists(session, parent_id, owner_id=owner_id)
             if parent_id == folder.id:
                 raise FolderCycleError
-            await _ensure_no_cycle(session, folder, parent_id)
+            await _ensure_no_cycle(session, folder, parent_id, owner_id=owner_id)
         folder.parent_id = parent_id
     folder.updated_at = utcnow()
     await session.commit()
@@ -165,8 +193,10 @@ async def update_folder(
     return folder
 
 
-async def delete_folder(session: AsyncSession, folder_id: int) -> None:
-    folder = await _get_folder(session, folder_id)
+async def delete_folder(
+    session: AsyncSession, folder_id: int, owner_id: int | None = None
+) -> None:
+    folder = await _get_folder(session, folder_id, owner_id=owner_id)
     child_folder_id = await session.scalar(
         select(Folder.id).where(Folder.parent_id == folder_id).limit(1)
     )

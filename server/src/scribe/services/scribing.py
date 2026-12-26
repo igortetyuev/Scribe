@@ -25,7 +25,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from scribe.config import get_settings
 from scribe.db import get_sessionmaker, utcnow
-from scribe.models import Document, Utterance
+from scribe.models import Document, User, Utterance
+from scribe.services import auth as auth_service
 from scribe.services import documents as documents_service
 from scribe.services import events as events_service
 from scribe.services import settings as settings_service
@@ -373,8 +374,10 @@ class ScribingService:
         sleep: SleepFn | None = None,
         auto_proofread_sleep: SleepFn | None = None,
         disconnect_drain_timeout: float = 70.0,
+        session_revalidation_interval: float = 5.0,
     ) -> None:
         self._sessionmaker = sessionmaker
+        self.session_revalidation_interval = session_revalidation_interval
         self.hub = hub if hub is not None else events_service.hub
         self._stt_client_factory = (
             stt_client_factory
@@ -423,10 +426,21 @@ class ScribingService:
                 type(exc).__name__,
             )
 
-    async def document_exists(self, doc_id: int) -> bool:
+    async def document_owned_by(self, doc_id: int, user_id: int) -> bool:
+        """True only when the document exists and is owned by ``user_id``.
+
+        Missing, foreign-owned, and NULL-owned documents are indistinguishable.
+        """
         async with self._sessions_factory()() as session:
-            value = await session.scalar(select(Document.id).where(Document.id == doc_id))
-            return value is not None
+            owner_id = await session.scalar(
+                select(Document.owner_id).where(Document.id == doc_id)
+            )
+        return owner_id is not None and owner_id == user_id
+
+    async def validate_session_token(self, token: str) -> User | None:
+        """Return the user for a valid, unexpired session token, else None."""
+        async with self._sessions_factory()() as session:
+            return await auth_service.validate_session(session, token)
 
     def _is_recording(self, doc_id: int) -> bool:
         session = self._sessions.get(doc_id)

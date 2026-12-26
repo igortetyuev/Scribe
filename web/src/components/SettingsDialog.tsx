@@ -8,6 +8,7 @@ import {
   setLlmKey as setLlmKeyApi,
   updateSettings,
 } from '../api'
+import { PasswordChangeForm } from './PasswordChangeForm'
 import type {
   EffectiveSettings,
   KeyStatus,
@@ -22,6 +23,9 @@ import type {
 export interface SettingsDialogProps {
   open: boolean
   onClose: () => void
+  isAdmin: boolean
+  username: string
+  onLogout: () => void
 }
 
 interface SttForm {
@@ -663,7 +667,7 @@ export function validateSettingsForm(form: SettingsFormState): {
   }
 }
 
-export function SettingsDialog({ open, onClose }: SettingsDialogProps) {
+export function SettingsDialog({ open, onClose, isAdmin, username, onLogout }: SettingsDialogProps) {
   const [settings, setSettings] = useState<EffectiveSettings | null>(null)
   const [form, setForm] = useState<SettingsFormState | null>(null)
   const [keyStatus, setKeyStatus] = useState<KeyStatus | null>(null)
@@ -715,9 +719,11 @@ export function SettingsDialog({ open, onClose }: SettingsDialogProps) {
       setSettings(null)
       setForm(null)
       setKeyStatus(null)
-      void loadSettings()
+      if (isAdmin) {
+        void loadSettings()
+      }
     }
-  }, [open, loadSettings])
+  }, [open, isAdmin, loadSettings])
 
   useEffect(() => {
     if (!open) {
@@ -979,10 +985,10 @@ export function SettingsDialog({ open, onClose }: SettingsDialogProps) {
           </button>
         </div>
         <div className="modal__body">
-          {loadingSettings && !settings && (
+          {isAdmin && loadingSettings && !settings && (
             <p className="muted">Загрузка настроек…</p>
           )}
-          {loadError && (
+          {isAdmin && loadError && (
             <div className="error-text" role="alert">
               <span>{loadError}</span>{' '}
               <button
@@ -995,7 +1001,26 @@ export function SettingsDialog({ open, onClose }: SettingsDialogProps) {
             </div>
           )}
 
-          {settings && form && (
+          <section className="settings-section settings-account">
+            <div className="settings-account__top">
+              <div>
+                <h3>Аккаунт</h3>
+                <p className="muted settings-account__user">
+                  Пользователь: <span title={username}>{username}</span>
+                </p>
+              </div>
+              <button
+                type="button"
+                className="btn btn--small"
+                onClick={onLogout}
+              >
+                Выйти
+              </button>
+            </div>
+            <PasswordChangeForm />
+          </section>
+
+          {isAdmin && settings && form && (
             <>
               {validationErrors.length > 0 && (
                 <ul className="error-list" role="alert">
@@ -1673,14 +1698,16 @@ export function SettingsDialog({ open, onClose }: SettingsDialogProps) {
           >
             Закрыть
           </button>
-          <button
-            type="submit"
-            form="settings-form"
-            className="btn btn--primary"
-            disabled={!form || saving || checkBusy}
-          >
-            Сохранить настройки
-          </button>
+          {isAdmin && (
+            <button
+              type="submit"
+              form="settings-form"
+              className="btn btn--primary"
+              disabled={!form || saving || checkBusy}
+            >
+              Сохранить настройки
+            </button>
+          )}
         </div>
       </div>
     </div>

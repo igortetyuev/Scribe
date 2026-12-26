@@ -9,6 +9,7 @@ from typing import cast
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
+from scribe.api.auth import COOKIE_NAME
 from scribe.services import scribing
 from scribe.services.scribing import (
     MAX_BINARY_FRAME_BYTES,
@@ -22,11 +23,78 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/documents", tags=["scribe-ws"])
 
 
+async def _revalidate_session(
+    service: scribing.ScribingService,
+    connection: scribing.ConnectionState,
+    user_id: int,
+    token: str,
+) -> None:
+    """Periodically re-check the session; close 4401/1011 on failure.
+
+    Never logs token/cookie material; only error class and connection ids.
+    """
+    try:
+        while not connection.closed:
+            await asyncio.sleep(service.session_revalidation_interval)
+            if connection.closed:
+                break
+            try:
+                user = await service.validate_session_token(token)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning(
+                    "ws_revalidation_error doc_id=%s connection_id=%s code=%s",
+                    connection.doc_id,
+                    connection.id,
+                    type(exc).__name__,
+                )
+                await connection.close(1011)
+                return
+            if user is None or user.id != user_id:
+                await connection.close(4401)
+                return
+    except asyncio.CancelledError:
+        raise
+
+
 @router.websocket("/{doc_id}/ws")
 async def scribe_document_ws(websocket: WebSocket, doc_id: int) -> None:
     service = scribing.scribing_service
+
+    # Origin first: bad origins close 4403 before any auth/resource probing.
+    origin = websocket.headers.get("origin")
+    host = websocket.headers.get("host")
+    if not origin_allowed(origin, host):
+        logger.info("ws_origin_rejected doc_id=%s", doc_id)
+        await websocket.close(code=4403)
+        return
+
+    # Cookie session before accept; missing/malformed/unknown/expired/revoked
+    # closes 4401. Token material is never logged.
+    token = websocket.cookies.get(COOKIE_NAME)
+    if not token:
+        await websocket.close(code=4401)
+        return
     try:
-        exists = await service.document_exists(doc_id)
+        user = await service.validate_session_token(token)
+    except Exception as exc:
+        logger.warning(
+            "ws_auth_error doc_id=%s code=%s",
+            doc_id,
+            type(exc).__name__,
+        )
+        with contextlib.suppress(Exception):
+            await websocket.close(code=1011)
+        return
+    if user is None:
+        await websocket.close(code=4401)
+        return
+
+    # Owner-aware document lookup before accept; missing, foreign-owned, and
+    # NULL-owned documents close identically 4404. No admin bypass.
+    try:
+        owned = await service.document_owned_by(doc_id, user.id)
     except Exception as exc:
         logger.warning(
             "ws_document_check_error doc_id=%s code=%s",
@@ -36,21 +104,20 @@ async def scribe_document_ws(websocket: WebSocket, doc_id: int) -> None:
         with contextlib.suppress(Exception):
             await websocket.close(code=1011)
         return
-    if not exists:
+    if not owned:
         await websocket.close(code=4404)
-        return
-
-    origin = websocket.headers.get("origin")
-    host = websocket.headers.get("host")
-    if not origin_allowed(origin, host):
-        logger.info("ws_origin_rejected doc_id=%s", doc_id)
-        await websocket.close(code=4403)
         return
 
     await websocket.accept()
     connection = await service.register_connection(
         doc_id, cast(SocketLike, websocket)
     )
+    revalidation_task: asyncio.Task[None] | None = None
+    if not connection.closed:
+        revalidation_task = asyncio.create_task(
+            _revalidate_session(service, connection, user.id, token),
+            name=f"scribe-ws-revalidate-{doc_id}-{connection.id}",
+        )
     try:
         while not connection.closed:
             receive_task = asyncio.create_task(websocket.receive())
@@ -107,5 +174,9 @@ async def scribe_document_ws(websocket: WebSocket, doc_id: int) -> None:
     except asyncio.CancelledError:
         pass
     finally:
+        if revalidation_task is not None:
+            revalidation_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await revalidation_task
         with contextlib.suppress(asyncio.CancelledError, Exception):
             await service.handle_disconnect(connection)

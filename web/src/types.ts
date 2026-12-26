@@ -286,3 +286,19 @@ export interface SettingsUpdate {
 export interface LlmKeyRequest {
   api_key: string
 }
+
+export interface AuthUser {
+  id: number
+  username: string
+  is_admin: boolean
+}
+
+export interface LoginRequest {
+  username: string
+  password: string
+}
+
+export interface PasswordChangeRequest {
+  current_password: string
+  new_password: string
+}

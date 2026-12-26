@@ -106,6 +106,7 @@ class DocumentSnapshot:
     title: str | None
     updated_at: str
     blocks: list[Any]
+    owner_id: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -271,6 +272,7 @@ class SemanticIndexer:
         self._runner_task: asyncio.Task[None] | None = None
         self._unregister: Callable[[], None] | None = None
         self._stopping = False
+        self._owner_index_ensured: set[tuple[str, str]] = set()
 
     def _sessions(self) -> async_sessionmaker[AsyncSession]:
         if self._sessionmaker is not None:
@@ -725,6 +727,7 @@ class SemanticIndexer:
                 blocks = list(document.blocks)
             updated_at = doc.updated_at
             title = doc.title
+            owner_id = doc.owner_id
             await session.rollback()
         updated_iso = (
             updated_at.isoformat()
@@ -738,6 +741,7 @@ class SemanticIndexer:
             title=title,
             updated_at=updated_iso,
             blocks=blocks,
+            owner_id=owner_id,
         )
 
     async def _collection_info(
@@ -782,6 +786,25 @@ class SemanticIndexer:
             normalized.append(item)
         return True, normalized
 
+    async def _ensure_owner_index(
+        self,
+        qdrant: IndexQdrant,
+        semantic: SemanticSettings,
+    ) -> None:
+        """Idempotently ensure the owner_id payload index for one collection.
+
+        Successes are cached per indexer instance keyed by backend identity
+        and collection; failures are never cached and propagate through the
+        existing classified retry path.
+        """
+        cache_key = (semantic.qdrant_url, semantic.index_collection)
+        if cache_key in self._owner_index_ensured:
+            return
+        await qdrant.ensure_payload_index(
+            semantic.index_collection, "owner_id"
+        )
+        self._owner_index_ensured.add(cache_key)
+
     async def _embed_chunks(
         self,
         embedder: Embedder,
@@ -807,6 +830,7 @@ class SemanticIndexer:
         return {
             "source": "scribe",
             "document_id": snapshot.document_id,
+            "owner_id": snapshot.owner_id,
             "version_id": snapshot.version_id,
             "version_seq": snapshot.version_seq,
             "chunk_key": chunk.key,
@@ -852,6 +876,23 @@ class SemanticIndexer:
                 missing_document=True,
             )
 
+        if snapshot.owner_id is None:
+            await refresh()
+            try:
+                await clients.qdrant.delete_document(
+                    semantic.index_collection, doc_id
+                )
+            except SemanticError as exc:
+                if exc.code not in MISSING_COLLECTION_CODES:
+                    raise
+            if not await self._complete(doc_id, target_seq, token, "full"):
+                raise ClaimLostError
+            return ReconcileResult(
+                document_id=doc_id,
+                mode="full",
+                deleted=1,
+            )
+
         chunks = chunk_blocks(snapshot.blocks, semantic.embedding_model)
         desired_by_id = {
             chunk_point_id(doc_id, chunk.key): chunk for chunk in chunks
@@ -867,6 +908,8 @@ class SemanticIndexer:
             if not still_exists:
                 exists = False
                 existing_points = []
+        if exists:
+            await self._ensure_owner_index(clients.qdrant, semantic)
         existing_by_id: dict[str, dict[str, Any]] = {}
         for item in existing_points:
             point_id = _point_id_of(item)
@@ -909,6 +952,12 @@ class SemanticIndexer:
                 )
                 await clients.qdrant.ensure_payload_index(
                     semantic.index_collection, "document_id"
+                )
+                await clients.qdrant.ensure_payload_index(
+                    semantic.index_collection, "owner_id"
+                )
+                self._owner_index_ensured.add(
+                    (semantic.qdrant_url, semantic.index_collection)
                 )
                 await refresh()
                 collection_size = dimension
@@ -966,6 +1015,7 @@ class SemanticIndexer:
             if (
                 payload.get("version_id") != snapshot.version_id
                 or payload.get("title") != snapshot.title
+                or payload.get("owner_id") != snapshot.owner_id
             ):
                 need_metadata = True
                 break
@@ -979,6 +1029,7 @@ class SemanticIndexer:
                     "version_seq": snapshot.version_seq,
                     "title": snapshot.title,
                     "updated_at": snapshot.updated_at,
+                    "owner_id": snapshot.owner_id,
                 },
             )
             await refresh()
@@ -1025,6 +1076,23 @@ class SemanticIndexer:
                 mode="cleanup",
                 deleted=1,
                 missing_document=True,
+            )
+
+        if snapshot.owner_id is None:
+            await refresh()
+            try:
+                await clients.qdrant.delete_document(
+                    semantic.index_collection, doc_id
+                )
+            except SemanticError as exc:
+                if exc.code not in MISSING_COLLECTION_CODES:
+                    raise
+            if not await self._complete(doc_id, target_seq, token, "cleanup"):
+                raise ClaimLostError
+            return ReconcileResult(
+                document_id=doc_id,
+                mode="cleanup",
+                deleted=1,
             )
 
         chunks = chunk_blocks(snapshot.blocks, semantic.embedding_model)

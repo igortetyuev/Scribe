@@ -8,7 +8,9 @@ from typing import Annotated, NoReturn
 from fastapi import APIRouter, Depends, HTTPException, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from scribe.api.auth import require_auth
 from scribe.db import get_session
+from scribe.models import User
 from scribe.services import folders as folders_service
 from scribe.services.folders import (
     FolderCreateRequest,
@@ -24,6 +26,7 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/folders", tags=["folders"])
 SessionDep = Annotated[AsyncSession, Depends(get_session)]
+CurrentUser = Annotated[User, Depends(require_auth)]
 
 
 def _raise_http(exc: Exception) -> NoReturn:
@@ -46,19 +49,25 @@ def _raise_http(exc: Exception) -> NoReturn:
 
 
 @router.get("", response_model=list[FolderOut])
-async def read_folders(session: SessionDep) -> list[FolderOut]:
-    folders = await folders_service.list_folders(session)
+async def read_folders(
+    session: SessionDep, user: CurrentUser
+) -> list[FolderOut]:
+    folders = await folders_service.list_folders(session, owner_id=user.id)
     return [folders_service.folder_out(folder) for folder in folders]
 
 
 @router.post("", response_model=FolderOut)
 async def create_folder(
     session: SessionDep,
+    user: CurrentUser,
     payload: FolderCreateRequest,
 ) -> FolderOut:
     try:
         folder = await folders_service.create_folder(
-            session, name=payload.name, parent_id=payload.parent_id
+            session,
+            name=payload.name,
+            parent_id=payload.parent_id,
+            owner_id=user.id,
         )
         return folders_service.folder_out(folder)
     except Exception as exc:
@@ -70,6 +79,7 @@ async def patch_folder(
     folder_id: int,
     payload: FolderPatchRequest,
     session: SessionDep,
+    user: CurrentUser,
 ) -> FolderOut:
     try:
         fields = payload.model_fields_set
@@ -80,6 +90,7 @@ async def patch_folder(
             parent_id=payload.parent_id,
             name_provided="name" in fields,
             parent_provided="parent_id" in fields,
+            owner_id=user.id,
         )
         return folders_service.folder_out(folder)
     except Exception as exc:
@@ -87,9 +98,11 @@ async def patch_folder(
 
 
 @router.delete("/{folder_id}", status_code=204)
-async def delete_folder(folder_id: int, session: SessionDep) -> Response:
+async def delete_folder(
+    folder_id: int, session: SessionDep, user: CurrentUser
+) -> Response:
     try:
-        await folders_service.delete_folder(session, folder_id)
+        await folders_service.delete_folder(session, folder_id, owner_id=user.id)
     except Exception as exc:
         _raise_http(exc)
     return Response(status_code=204)

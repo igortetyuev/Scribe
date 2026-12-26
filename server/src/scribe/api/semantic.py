@@ -4,7 +4,9 @@ from fastapi import APIRouter, Body, Depends
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from scribe.api.auth import require_admin
 from scribe.db import get_session
+from scribe.models import User
 from scribe.semantic import check as semantic_check
 
 router = APIRouter(prefix="/api/semantic", tags=["semantic"])
@@ -21,10 +23,13 @@ class SemanticCheckRequest(BaseModel):
 @router.post("/check")
 async def check_semantic(
     session: SessionDep,
+    user: Annotated[User, Depends(require_admin)],
     payload: Annotated[SemanticCheckRequest | None, Body()] = None,
 ) -> dict[str, Any]:
     query = payload.query if payload is not None else None
-    return await semantic_check.run_semantic_check(session, query=query)
+    return await semantic_check.run_semantic_check(
+        session, query=query, owner_id=user.id
+    )
 
 
 @router.get("/status")

@@ -7,6 +7,12 @@ from typing import Any
 
 import httpx
 import pytest
+from conftest import (
+    TEST_ADMIN_USERNAME,
+    auth_cookie,
+    seed_auth_user,
+    seeded_user_id,
+)
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
@@ -63,7 +69,9 @@ class FakeQdrant:
         self.server_calls = 0
         self.size_calls: list[tuple[str, str]] = []
         self.cancelled_collections: list[tuple[str, str]] = []
-        self.search_calls: list[tuple[str, str, int, int | None]] = []
+        self.search_calls: list[
+            tuple[str, str, int, int | None, int | None]
+        ] = []
         self.search_payload_fields: list[Sequence[str] | None] = []
 
     async def server_info(self) -> dict[str, Any]:
@@ -96,17 +104,25 @@ class FakeQdrant:
         limit: int,
         exclude_document_id: int | None = None,
         *,
+        owner_id: int | None = None,
         payload_fields: Sequence[str] | None = None,
     ) -> list[dict[str, Any]]:
         del vector
         self.search_calls.append(
-            (collection, vector_name, limit, exclude_document_id)
+            (collection, vector_name, limit, exclude_document_id, owner_id)
         )
         self.search_payload_fields.append(payload_fields)
         key = (collection, vector_name)
         if key in self.search_errors:
             raise self.search_errors[key]
-        return list(self.search_hits.get(collection, []))
+        hits = list(self.search_hits.get(collection, []))
+        if owner_id is not None:
+            hits = [
+                hit
+                for hit in hits
+                if hit.get("payload", {}).get("owner_id") == owner_id
+            ]
+        return hits
 
 
 def _install_fakes(
@@ -417,6 +433,10 @@ async def test_check_query_returns_metadata_without_text(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     await _configure(client)
+    admin_id = await seeded_user_id(
+        db_module.get_sessionmaker(), TEST_ADMIN_USERNAME
+    )
+    assert admin_id is not None
     query = "private query phrase"
     embedder = FakeEmbedder(dimension=4)
     qdrant = FakeQdrant(
@@ -443,6 +463,7 @@ async def test_check_query_returns_metadata_without_text(
                     "payload": {
                         "document_id": 2,
                         "title": "Doc Two",
+                        "owner_id": admin_id,
                         "text": "SECRET INDEX TEXT",
                     },
                 }
@@ -482,8 +503,8 @@ async def test_check_query_returns_metadata_without_text(
     assert "http://qdrant.example" not in caplog.text
     assert embedder.calls == [[check.EMBEDDING_TEST_TEXT], [query]]
     assert qdrant.search_calls == [
-        ("docs", "docs_vec", 5, None),
-        ("scribe_index", "index_vec", 5, None),
+        ("docs", "docs_vec", 5, None, None),
+        ("scribe_index", "index_vec", 5, None, admin_id),
     ]
     assert qdrant.search_payload_fields == [
         ("document_id", "title", "metadata"),
@@ -495,6 +516,10 @@ async def test_check_search_overflow_is_invalid_response(
     client: AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     await _configure(client, top_k=1)
+    admin_id = await seeded_user_id(
+        db_module.get_sessionmaker(), TEST_ADMIN_USERNAME
+    )
+    assert admin_id is not None
     embedder = FakeEmbedder(dimension=4)
     qdrant = FakeQdrant(
         search_hits={
@@ -511,7 +536,11 @@ async def test_check_search_overflow_is_invalid_response(
             "scribe_index": [
                 {
                     "score": 0.7,
-                    "payload": {"document_id": 3, "title": "Three"},
+                    "payload": {
+                        "document_id": 3,
+                        "title": "Three",
+                        "owner_id": admin_id,
+                    },
                 }
             ],
         }
@@ -546,13 +575,21 @@ async def test_check_deduplicates_same_collection_and_vector_for_roles(
         index_collection="shared",
         index_vector_name="vec",
     )
+    admin_id = await seeded_user_id(
+        db_module.get_sessionmaker(), TEST_ADMIN_USERNAME
+    )
+    assert admin_id is not None
     embedder = FakeEmbedder(dimension=4)
     qdrant = FakeQdrant(
         search_hits={
             "shared": [
                 {
                     "score": 0.5,
-                    "payload": {"document_id": 9, "title": "Shared"},
+                    "payload": {
+                        "document_id": 9,
+                        "title": "Shared",
+                        "owner_id": admin_id,
+                    },
                 }
             ]
         }
@@ -577,6 +614,119 @@ async def test_check_deduplicates_same_collection_and_vector_for_roles(
             "hits": [{"score": 0.5, "document_id": 9, "title": "Shared"}],
         }
     ]
+
+
+async def test_check_generated_index_owner_isolation(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await _configure(client)
+    admin_id = await seeded_user_id(
+        db_module.get_sessionmaker(), TEST_ADMIN_USERNAME
+    )
+    assert admin_id is not None
+    embedder = FakeEmbedder(dimension=4)
+    qdrant = FakeQdrant(
+        search_hits={
+            "docs": [
+                {
+                    "score": 0.95,
+                    "payload": {
+                        "document_id": 1,
+                        "title": "Shared Doc",
+                    },
+                }
+            ],
+            "scribe_index": [
+                {
+                    "score": 0.99,
+                    "payload": {
+                        "document_id": 10,
+                        "title": "Foreign Doc",
+                        "owner_id": admin_id + 100,
+                    },
+                },
+                {
+                    "score": 0.5,
+                    "payload": {
+                        "document_id": 11,
+                        "title": "Own Doc",
+                        "owner_id": admin_id,
+                    },
+                },
+                {
+                    "score": 0.9,
+                    "payload": {
+                        "document_id": 12,
+                        "title": "Legacy Doc",
+                    },
+                },
+            ],
+        }
+    )
+    _install_fakes(monkeypatch, embedder, qdrant)
+
+    response = await _post_check(client, {"query": "q"})
+    assert response.status_code == 200
+    data = response.json()
+    docs_entry, index_entry = data["search"]
+    assert docs_entry["collection"] == "docs"
+    assert [hit["title"] for hit in docs_entry["hits"]] == ["Shared Doc"]
+    assert index_entry["collection"] == "scribe_index"
+    assert [hit["title"] for hit in index_entry["hits"]] == ["Own Doc"]
+    assert "Foreign Doc" not in response.text
+    assert "Legacy Doc" not in response.text
+    calls = {call[0]: call for call in qdrant.search_calls}
+    assert calls["scribe_index"][4] == admin_id
+    assert calls["docs"][4] is None
+
+
+async def test_run_semantic_check_default_owner_is_unfiltered_operator_mode(
+    client: AsyncClient,
+    session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await _configure(client)
+    embedder = FakeEmbedder(dimension=4)
+    qdrant = FakeQdrant(
+        search_hits={
+            "scribe_index": [
+                {
+                    "score": 0.9,
+                    "payload": {
+                        "document_id": 1,
+                        "title": "Any Owner",
+                        "owner_id": 99,
+                    },
+                },
+                {
+                    "score": 0.8,
+                    "payload": {
+                        "document_id": 2,
+                        "title": "Legacy Doc",
+                    },
+                },
+            ],
+        }
+    )
+    _install_fakes(monkeypatch, embedder, qdrant)
+
+    result = await check.run_semantic_check(
+        session,
+        query="q",
+        embedder_factory=lambda _semantic: embedder,
+        qdrant_factory=lambda _semantic: qdrant,
+    )
+    index_entry = next(
+        item
+        for item in result["search"]
+        if item["collection"] == "scribe_index"
+    )
+    assert [hit["title"] for hit in index_entry["hits"]] == [
+        "Any Owner",
+        "Legacy Doc",
+    ]
+    calls = {call[0]: call for call in qdrant.search_calls}
+    assert calls["scribe_index"][4] is None
 
 
 @pytest.mark.parametrize(
@@ -788,10 +938,11 @@ async def test_cli_semantic_check_output_and_exit_codes(
         await conn.run_sync(Base.metadata.create_all)
     db_module.set_engine(engine)
     try:
+        await seed_auth_user(db_module.get_sessionmaker())
         app = create_app()
         transport = ASGITransport(app=app)
         async with AsyncClient(
-            transport=transport, base_url="http://127.0.0.1"
+            transport=transport, base_url="http://127.0.0.1", headers=auth_cookie()
         ) as client:
             await _configure(client)
         embedder = FakeEmbedder()

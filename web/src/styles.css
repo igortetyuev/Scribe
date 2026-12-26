@@ -838,6 +838,42 @@ textarea:focus-visible {
   font-size: 0.95rem;
 }
 
+.settings-account {
+  margin-bottom: 16px;
+}
+
+.settings-account__top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.settings-account__user {
+  margin: -4px 0 0;
+}
+
+.settings-account__user span {
+  font-weight: 600;
+  color: var(--text);
+}
+
+.password-change {
+  margin-top: 12px;
+}
+
+.password-change__form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.password-change__actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
 .settings-key {
   margin-top: 16px;
 }
@@ -1649,4 +1685,49 @@ textarea:focus-visible {
     overflow: visible;
     min-height: 0;
   }
+}
+
+.login-screen {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px 16px;
+  overflow-y: auto;
+}
+
+.login-form {
+  width: min(100%, 380px);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  box-shadow: var(--shadow);
+  padding: 24px;
+}
+
+.login-form .app-brand {
+  margin-bottom: 4px;
+}
+
+.app-user {
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.85rem;
+  align-self: center;
+}
+
+.modal--password {
+  width: min(100%, 460px);
+}
+
+.modal--password .modal__body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
 }

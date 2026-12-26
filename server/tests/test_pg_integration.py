@@ -29,7 +29,17 @@ SCRATCH_DB_NAME = "scribe_test"
 PG_URL = os.environ.get("SCRIBE_TEST_PG_URL", "").strip()
 SERVER_DIR = Path(__file__).resolve().parents[1]
 APP_TABLES = frozenset(
-    {"documents", "utterances", "versions", "edits", "app_settings", "semantic_index_state"}
+    {
+        "documents",
+        "utterances",
+        "versions",
+        "edits",
+        "app_settings",
+        "semantic_index_state",
+        "folders",
+        "users",
+        "auth_sessions",
+    }
 )
 
 pytestmark = [

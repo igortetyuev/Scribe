@@ -109,6 +109,8 @@ class FakeQdrant:
         vector: Sequence[float],
         limit: int,
         exclude_document_id: int | None = None,
+        *,
+        owner_id: int | None = None,
     ) -> list[dict[str, Any]]:
         self.search_calls.append(
             {
@@ -117,12 +119,27 @@ class FakeQdrant:
                 "vector": list(vector),
                 "limit": limit,
                 "exclude_document_id": exclude_document_id,
+                "owner_id": owner_id,
             }
         )
         error = self.errors.get(f"search:{collection}")
         if error is not None:
             raise error
-        return [dict(hit) for hit in self.hits.get(collection, [])]
+        hits = [dict(hit) for hit in self.hits.get(collection, [])]
+        if owner_id is not None:
+            hits = [
+                hit
+                for hit in hits
+                if hit.get("payload", {}).get("owner_id") == owner_id
+            ]
+        if exclude_document_id is not None:
+            hits = [
+                hit
+                for hit in hits
+                if hit.get("payload", {}).get("document_id")
+                != exclude_document_id
+            ]
+        return hits
 
 
 async def _run(
@@ -135,6 +152,7 @@ async def _run(
     blocks: Sequence[Block] | None = None,
     recent: Sequence[str] = (),
     document_id: int = 10,
+    owner_id: int | None = None,
     factories: tuple[Callable[..., Any], Callable[..., Any]] | None = None,
 ) -> list[dict[str, Any]]:
     embedder_factory, qdrant_factory = factories or (
@@ -148,6 +166,7 @@ async def _run(
         recent=recent,
         blocks=_blocks() if blocks is None else blocks,
         document_id=document_id,
+        owner_id=owner_id,
         embedder_factory=embedder_factory,
         qdrant_factory=qdrant_factory,
     )
@@ -595,7 +614,14 @@ async def test_self_exclusion_only_for_configured_index_collection() -> None:
     qdrant = FakeQdrant(
         hits={
             "scribe_index": [
-                {"score": 0.9, "payload": {"text": "index hit", "document_id": 1}}
+                {
+                    "score": 0.9,
+                    "payload": {
+                        "text": "index hit",
+                        "document_id": 1,
+                        "owner_id": 7,
+                    },
+                }
             ],
             "external": [
                 {"score": 0.8, "payload": {"text": "external hit", "document_id": 1}}
@@ -607,12 +633,82 @@ async def test_self_exclusion_only_for_configured_index_collection() -> None:
         embedder=FakeEmbedder(),
         qdrant=qdrant,
         document_id=42,
+        owner_id=7,
     )
 
     assert [item["text"] for item in result] == ["index hit", "external hit"]
     calls = {call["collection"]: call for call in qdrant.search_calls}
     assert calls["scribe_index"]["exclude_document_id"] == 42
+    assert calls["scribe_index"]["owner_id"] == 7
     assert calls["external"]["exclude_document_id"] is None
+    assert calls["external"]["owner_id"] is None
+
+
+async def test_generated_index_owner_isolation_and_fail_closed() -> None:
+    semantic = _settings(
+        index_collection="scribe_index",
+        search_collections=[
+            SearchCollection(collection="scribe_index", vector_name="vec"),
+            SearchCollection(collection="external", vector_name="vec"),
+        ],
+    )
+    qdrant = FakeQdrant(
+        hits={
+            "scribe_index": [
+                {
+                    "score": 0.99,
+                    "payload": {
+                        "text": "foreign hit",
+                        "document_id": 5,
+                        "owner_id": 99,
+                    },
+                },
+                {
+                    "score": 0.5,
+                    "payload": {
+                        "text": "own hit",
+                        "document_id": 43,
+                        "owner_id": 7,
+                    },
+                },
+                {
+                    "score": 0.9,
+                    "payload": {"text": "legacy hit", "document_id": 6},
+                },
+            ],
+            "external": [
+                {
+                    "score": 0.8,
+                    "payload": {"text": "external hit", "document_id": 1},
+                }
+            ],
+        }
+    )
+    result = await _run(
+        semantic,
+        embedder=FakeEmbedder(),
+        qdrant=qdrant,
+        document_id=42,
+        owner_id=7,
+    )
+
+    assert [item["text"] for item in result] == ["external hit", "own hit"]
+    calls = {call["collection"]: call for call in qdrant.search_calls}
+    assert calls["scribe_index"]["owner_id"] == 7
+    assert calls["scribe_index"]["exclude_document_id"] == 42
+    assert calls["external"]["owner_id"] is None
+    assert calls["external"]["exclude_document_id"] is None
+
+    qdrant.search_calls.clear()
+    result = await _run(
+        semantic,
+        embedder=FakeEmbedder(),
+        qdrant=qdrant,
+        document_id=42,
+    )
+
+    assert [item["text"] for item in result] == ["external hit"]
+    assert [call["collection"] for call in qdrant.search_calls] == ["external"]
 
 
 async def test_timeout_returns_empty_records_stats_and_redacted_log(

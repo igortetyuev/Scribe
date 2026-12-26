@@ -1189,6 +1189,7 @@ describe('scribeSocket reducer and protocol manager', () => {
 
   it('treats permanent close codes as terminal but reconnects normal closes', () => {
     const cases: Array<[number, RegExp]> = [
+      [4401, /Сессия истекла/],
       [4403, /Доступ/],
       [4404, /Документ не найден/],
       [4410, /Документ/],

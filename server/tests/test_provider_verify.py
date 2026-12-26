@@ -7,6 +7,7 @@ No live network or credentials: the Scribe API is faked with
 from __future__ import annotations
 
 import json
+import os
 import stat
 from pathlib import Path
 from typing import Any
@@ -19,7 +20,9 @@ from scribe.provider_verify import (
     RecoveryState,
     ReportRedactionError,
     RestoreError,
+    VerifyApiError,
     VerifyOptions,
+    VerifySetupError,
     _execute,
     assert_no_key_leak,
     build_provider_settings,
@@ -36,6 +39,10 @@ from scribe.services.documents import validate_title
 from scribe.services.settings import LlmSettings
 
 PROVIDER_KEY = "sk-test-provider-key"
+VERIFY_USERNAME = "verify-admin"
+VERIFY_PASSWORD = "verify-test-password-050"
+SESSION_COOKIE_NAME = "scribe_session"
+SESSION_TOKEN = "fake-session-token-050"
 
 
 def _llm_snapshot(**overrides: Any) -> dict[str, Any]:
@@ -135,6 +142,8 @@ class FakeApi:
         self.corrupt_exports = corrupt_exports
         self.imported: list[dict[str, Any]] = []
         self.proofread_enqueued: list[int] = []
+        self.login_calls: list[dict[str, Any]] = []
+        self.session_cookie_seen: list[str | None] = []
         self._next_doc_id = 100
 
     def handler(self, request: httpx.Request) -> httpx.Response:
@@ -143,6 +152,25 @@ class FakeApi:
         self.calls.append((method, path))
         if method != "GET":
             assert request.headers.get("x-scribe") == "1"
+        if path == "/api/auth/login" and method == "POST":
+            self.login_calls.append(
+                {
+                    "x_scribe": request.headers.get("x-scribe"),
+                    "content_type": request.headers.get("content-type"),
+                    "cookie": _request_cookie(request, SESSION_COOKIE_NAME),
+                }
+            )
+            return httpx.Response(
+                200,
+                json={"id": 1, "username": "verify-admin", "is_admin": True},
+                headers={
+                    "Set-Cookie": (
+                        f"{SESSION_COOKIE_NAME}={SESSION_TOKEN}; "
+                        "Path=/; HttpOnly; SameSite=lax"
+                    )
+                },
+            )
+        self.session_cookie_seen.append(_request_cookie(request, SESSION_COOKIE_NAME))
         if path == "/api/settings" and method == "GET":
             return httpx.Response(200, json=self.settings)
         if path == "/api/settings" and method == "PUT":
@@ -220,6 +248,28 @@ class FakeApi:
         return VerifyApiClient(
             "http://testserver", transport=httpx.MockTransport(self.handler)
         )
+
+
+def _request_cookie(request: httpx.Request, name: str) -> str | None:
+    """Parse one cookie from the raw Cookie header (httpx 0.29 has no
+    ``Request.cookies``)."""
+    for part in request.headers.get("cookie", "").split(";"):
+        key, _, value = part.strip().partition("=")
+        if key == name:
+            return value
+    return None
+
+
+def _auth_env(
+    tmp_path: Path, *, username: str = VERIFY_USERNAME
+) -> dict[str, str]:
+    password_file = tmp_path / "verify-password"
+    password_file.write_text(VERIFY_PASSWORD + "\n")
+    password_file.chmod(0o600)
+    return {
+        "SCRIBE_VERIFY_USERNAME": username,
+        "SCRIBE_VERIFY_PASSWORD_FILE": str(password_file),
+    }
 
 
 def _profile_env(
@@ -1439,8 +1489,9 @@ async def test_restore_mode_restores_from_state_file(tmp_path: Path) -> None:
     assert report["restoration"]["key_action"] == "restored"
     assert report["restoration"]["verification"]["verified"] is True
     methods = [method for method, _ in fake.calls]
-    # settings PUT, key PUT, then effective-settings readback verification
-    assert methods == ["PUT", "PUT", "GET"]
+    # read-only auth preflight GET, settings PUT, key PUT, then
+    # effective-settings readback verification
+    assert methods == ["GET", "PUT", "PUT", "GET"]
 
 
 async def test_restore_mode_db_key_unavailable_aborts(tmp_path: Path) -> None:
@@ -1483,3 +1534,443 @@ async def test_api_client_sends_csrf_headers_on_non_get() -> None:
     await client.aclose()
     assert seen[0].get("x-scribe") == "1"
     assert seen[0].get("content-type") == "application/json"
+
+# --- stage 050: operator cookie authentication --------------------------------
+
+
+async def test_cookie_auth_login_once_before_mode_endpoints(
+    tmp_path: Path,
+) -> None:
+    fake = FakeApi()
+    env = _profile_env(tmp_path, base_url="https://api.deepseek.com")
+    env.update(_auth_env(tmp_path))
+    report = await _execute(
+        _options(tmp_path),
+        env=env,
+        transport=httpx.MockTransport(fake.handler),
+        sleep=_noop_sleep,
+    )
+    assert report["status"] == "passed"
+    # login is the first API call and happens exactly once
+    assert fake.calls[0] == ("POST", "/api/auth/login")
+    assert sum(1 for method, path in fake.calls if path == "/api/auth/login") == 1
+    login = fake.login_calls[0]
+    assert login["x_scribe"] == "1"
+    assert login["content_type"] == "application/json"
+    assert login["cookie"] is None
+    # every subsequent API call carries the retained session cookie
+    assert fake.session_cookie_seen
+    assert all(cookie == SESSION_TOKEN for cookie in fake.session_cookie_seen)
+    # the cookie-authenticated mutation path succeeded
+    assert fake.proofread_enqueued
+
+
+async def test_restore_mode_logs_in_once_before_restore(tmp_path: Path) -> None:
+    fake = FakeApi()
+    state_path = tmp_path / "state.json"
+    write_recovery_state(
+        state_path,
+        RecoveryState(
+            api_base="http://testserver",
+            document_id=7,
+            llm=_llm_snapshot(),
+            llm_key={"configured": True, "source": "db", "origin_matches": True},
+            restore_key_file=None,
+        ),
+    )
+    key_file = tmp_path / "restore-key"
+    key_file.write_text(PROVIDER_KEY)
+    report = await _execute(
+        _options(
+            tmp_path,
+            mode="restore",
+            providers=[],
+            state_path=state_path,
+            restore_key_file=str(key_file),
+        ),
+        env=_auth_env(tmp_path),
+        transport=httpx.MockTransport(fake.handler),
+    )
+    assert report["status"] == "passed"
+    assert fake.calls[0] == ("POST", "/api/auth/login")
+    assert sum(1 for method, path in fake.calls if path == "/api/auth/login") == 1
+    # login first, then the read-only preflight, then the mutation
+    assert fake.calls[1] == ("GET", "/api/settings")
+    assert ("PUT", "/api/settings") in fake.calls
+
+
+@pytest.mark.parametrize(
+    ("status", "code"),
+    [(401, "authentication_required"), (403, "admin_required")],
+)
+async def test_restore_mode_unauthenticated_preflight_raises_before_mutation(
+    tmp_path: Path,
+    status: int,
+    code: str,
+) -> None:
+    seen: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((request.method, request.url.path))
+        return httpx.Response(status, json={"detail": {"code": code}})
+
+    state_path = tmp_path / "state.json"
+    write_recovery_state(
+        state_path,
+        RecoveryState(
+            api_base="http://testserver",
+            document_id=7,
+            llm=_llm_snapshot(),
+            llm_key={"configured": True, "source": "db", "origin_matches": True},
+            restore_key_file=None,
+        ),
+    )
+    with pytest.raises(VerifyApiError) as exc_info:
+        await _execute(
+            _options(tmp_path, mode="restore", providers=[], state_path=state_path),
+            env={},
+            transport=httpx.MockTransport(handler),
+        )
+    assert exc_info.value.status == status
+    assert exc_info.value.code == code
+    # the only mode-specific probe is the read-only settings GET; no mutation
+    assert seen == [("GET", "/api/settings")]
+
+
+def test_main_restore_preflight_auth_failure_reaches_exit_2_surface(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import scribe.provider_verify as provider_verify_module
+
+    class PreflightFailingClient:
+        def __init__(self, api_base: str, transport: Any = None) -> None:
+            self.calls: list[tuple[str, str]] = []
+
+        async def login(self, username: str, password: str) -> None:
+            self.calls.append(("POST", "/api/auth/login"))
+
+        async def get_settings(self) -> dict[str, Any]:
+            self.calls.append(("GET", "/api/settings"))
+            raise VerifyApiError(401, "authentication_required")
+
+        async def aclose(self) -> None:
+            pass
+
+    monkeypatch.setattr(
+        provider_verify_module, "VerifyApiClient", PreflightFailingClient
+    )
+    auth_env = _auth_env(tmp_path)
+    monkeypatch.setenv("SCRIBE_VERIFY_USERNAME", auth_env["SCRIBE_VERIFY_USERNAME"])
+    monkeypatch.setenv(
+        "SCRIBE_VERIFY_PASSWORD_FILE", auth_env["SCRIBE_VERIFY_PASSWORD_FILE"]
+    )
+    state_path = tmp_path / "state.json"
+    write_recovery_state(
+        state_path,
+        RecoveryState(
+            api_base="http://testserver",
+            document_id=7,
+            llm=_llm_snapshot(),
+            llm_key={"configured": True, "source": "none", "origin_matches": True},
+            restore_key_file=None,
+        ),
+    )
+    rc = provider_verify_module.main(
+        [
+            "--api-base",
+            "http://testserver",
+            "--mode",
+            "restore",
+            "--state",
+            str(state_path),
+        ]
+    )
+    assert rc == 2
+    captured = capsys.readouterr()
+    assert "api_error status=401 code=authentication_required" in captured.err
+    assert "SCRIBE_VERIFY_USERNAME" in captured.err
+    assert "SCRIBE_VERIFY_PASSWORD_FILE" in captured.err
+    assert "Traceback" not in captured.err
+    assert VERIFY_PASSWORD not in captured.err
+    assert VERIFY_PASSWORD not in captured.out
+
+
+async def test_password_file_content_is_redaction_scanned_and_absent_from_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import scribe.provider_verify as provider_verify_module
+
+    fake = FakeApi()
+    env = _profile_env(tmp_path, base_url="https://api.deepseek.com")
+    env.update(_auth_env(tmp_path))
+    report_path = tmp_path / "report.json"
+    captured_keys: list[list[str]] = []
+    original = provider_verify_module.assert_no_key_leak
+
+    def spy(report: Any, keys: list[str]) -> None:
+        captured_keys.append(list(keys))
+        original(report, keys)
+
+    monkeypatch.setattr(provider_verify_module, "assert_no_key_leak", spy)
+    report = await _execute(
+        _options(tmp_path, report_path=report_path),
+        env=env,
+        transport=httpx.MockTransport(fake.handler),
+        sleep=_noop_sleep,
+    )
+    assert report["status"] == "passed"
+    assert captured_keys
+    assert any(VERIFY_PASSWORD in keys for keys in captured_keys)
+    raw = report_path.read_text()
+    assert VERIFY_PASSWORD not in raw
+    assert SESSION_TOKEN not in raw
+
+
+def test_report_redaction_detects_planted_verify_password() -> None:
+    report = {"providers": [{"error_detail": f"leak {VERIFY_PASSWORD}"}]}
+    with pytest.raises(ReportRedactionError):
+        assert_no_key_leak(report, [VERIFY_PASSWORD])
+
+
+@pytest.mark.parametrize("missing", ["username", "password_file"])
+async def test_verify_auth_env_incomplete_fails_before_api_use(
+    tmp_path: Path, missing: str
+) -> None:
+    fake = FakeApi()
+    env = _profile_env(tmp_path, base_url="https://api.deepseek.com")
+    if missing == "username":
+        password_file = tmp_path / "verify-password"
+        password_file.write_text(VERIFY_PASSWORD + "\n")
+        password_file.chmod(0o600)
+        env["SCRIBE_VERIFY_PASSWORD_FILE"] = str(password_file)
+    else:
+        env["SCRIBE_VERIFY_USERNAME"] = VERIFY_USERNAME
+    with pytest.raises(VerifySetupError) as exc_info:
+        await _execute(
+            _options(tmp_path),
+            env=env,
+            transport=httpx.MockTransport(fake.handler),
+            sleep=_noop_sleep,
+        )
+    assert exc_info.value.code == "verify_auth_env_incomplete"
+    assert fake.calls == []
+
+
+async def test_verify_username_invalid_fails_before_api_use(
+    tmp_path: Path,
+) -> None:
+    fake = FakeApi()
+    env = _profile_env(tmp_path, base_url="https://api.deepseek.com")
+    env.update(_auth_env(tmp_path, username="INVALID USER"))
+    with pytest.raises(VerifySetupError) as exc_info:
+        await _execute(
+            _options(tmp_path),
+            env=env,
+            transport=httpx.MockTransport(fake.handler),
+            sleep=_noop_sleep,
+        )
+    assert exc_info.value.code == "verify_username_invalid"
+    assert fake.calls == []
+
+
+async def test_verify_password_file_missing_fails_before_api_use(
+    tmp_path: Path,
+) -> None:
+    fake = FakeApi()
+    env = _profile_env(tmp_path, base_url="https://api.deepseek.com")
+    env["SCRIBE_VERIFY_USERNAME"] = VERIFY_USERNAME
+    env["SCRIBE_VERIFY_PASSWORD_FILE"] = str(tmp_path / "missing-pw")
+    with pytest.raises(VerifySetupError) as exc_info:
+        await _execute(
+            _options(tmp_path),
+            env=env,
+            transport=httpx.MockTransport(fake.handler),
+            sleep=_noop_sleep,
+        )
+    assert exc_info.value.code == "verify_password_file_missing"
+    assert fake.calls == []
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX mode bits required")
+async def test_verify_password_file_insecure_permissions_fail_before_api_use(
+    tmp_path: Path,
+) -> None:
+    fake = FakeApi()
+    env = _profile_env(tmp_path, base_url="https://api.deepseek.com")
+    password_file = tmp_path / "verify-password"
+    password_file.write_text(VERIFY_PASSWORD + "\n")
+    password_file.chmod(0o644)
+    env["SCRIBE_VERIFY_USERNAME"] = VERIFY_USERNAME
+    env["SCRIBE_VERIFY_PASSWORD_FILE"] = str(password_file)
+    with pytest.raises(VerifySetupError) as exc_info:
+        await _execute(
+            _options(tmp_path),
+            env=env,
+            transport=httpx.MockTransport(fake.handler),
+            sleep=_noop_sleep,
+        )
+    assert exc_info.value.code == "verify_password_file_permissions"
+    assert fake.calls == []
+
+
+@pytest.mark.skipif(
+    os.name != "posix" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+    reason="POSIX mode bits and a non-root user required",
+)
+async def test_verify_password_file_unreadable_fails_before_api_use(
+    tmp_path: Path,
+) -> None:
+    fake = FakeApi()
+    env = _profile_env(tmp_path, base_url="https://api.deepseek.com")
+    password_file = tmp_path / "verify-password"
+    password_file.write_text(VERIFY_PASSWORD + "\n")
+    password_file.chmod(0o000)
+    env["SCRIBE_VERIFY_USERNAME"] = VERIFY_USERNAME
+    env["SCRIBE_VERIFY_PASSWORD_FILE"] = str(password_file)
+    with pytest.raises(VerifySetupError) as exc_info:
+        await _execute(
+            _options(tmp_path),
+            env=env,
+            transport=httpx.MockTransport(fake.handler),
+            sleep=_noop_sleep,
+        )
+    assert exc_info.value.code == "verify_password_file_unreadable"
+    assert fake.calls == []
+
+
+async def test_verify_password_file_invalid_content_fails_before_api_use(
+    tmp_path: Path,
+) -> None:
+    fake = FakeApi()
+    env = _profile_env(tmp_path, base_url="https://api.deepseek.com")
+    password_file = tmp_path / "verify-password"
+    password_file.write_text("short\n")
+    password_file.chmod(0o600)
+    env["SCRIBE_VERIFY_USERNAME"] = VERIFY_USERNAME
+    env["SCRIBE_VERIFY_PASSWORD_FILE"] = str(password_file)
+    with pytest.raises(VerifySetupError) as exc_info:
+        await _execute(
+            _options(tmp_path),
+            env=env,
+            transport=httpx.MockTransport(fake.handler),
+            sleep=_noop_sleep,
+        )
+    assert exc_info.value.code == "verify_password_file_invalid"
+    assert fake.calls == []
+
+
+async def test_login_401_raises_verify_api_error_without_mode_work(
+    tmp_path: Path,
+) -> None:
+    fake = FakeApi()
+    original = fake.handler
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path == "/api/auth/login":
+            return httpx.Response(
+                401, json={"detail": {"code": "invalid_credentials"}}
+            )
+        return original(request)
+
+    env = _profile_env(tmp_path, base_url="https://api.deepseek.com")
+    env.update(_auth_env(tmp_path))
+    with pytest.raises(VerifyApiError) as exc_info:
+        await _execute(
+            _options(tmp_path),
+            env=env,
+            transport=httpx.MockTransport(handler),
+            sleep=_noop_sleep,
+        )
+    assert exc_info.value.status == 401
+    assert exc_info.value.code == "invalid_credentials"
+    # no mode-specific API work happened after the failed login
+    assert fake.calls == []
+
+
+@pytest.mark.parametrize(
+    ("status", "code"),
+    [(401, "invalid_credentials"), (403, "admin_required")],
+)
+def test_main_surfaces_api_auth_errors_as_classified_exit_2(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    status: int,
+    code: str,
+) -> None:
+    import scribe.provider_verify as provider_verify_module
+
+    async def failing_execute(options: Any, **kwargs: Any) -> dict[str, Any]:
+        raise VerifyApiError(status, code)
+
+    monkeypatch.setattr(provider_verify_module, "_execute", failing_execute)
+    password_file = tmp_path / "verify-password"
+    password_file.write_text(VERIFY_PASSWORD + "\n")
+    password_file.chmod(0o600)
+    monkeypatch.setenv("SCRIBE_VERIFY_USERNAME", VERIFY_USERNAME)
+    monkeypatch.setenv("SCRIBE_VERIFY_PASSWORD_FILE", str(password_file))
+    rc = provider_verify_module.main(
+        [
+            "--api-base",
+            "http://testserver",
+            "--mode",
+            "full",
+            "--providers",
+            "gigachat",
+            "--confirm-production-mutation",
+            "--state",
+            "state.json",
+        ]
+    )
+    assert rc == 2
+    captured = capsys.readouterr()
+    assert f"status={status}" in captured.err
+    assert code in captured.err
+    assert "SCRIBE_VERIFY_USERNAME" in captured.err
+    assert "SCRIBE_VERIFY_PASSWORD_FILE" in captured.err
+    assert "Traceback" not in captured.err
+    assert VERIFY_PASSWORD not in captured.err
+    assert VERIFY_PASSWORD not in captured.out
+
+
+def test_main_surfaces_api_non_auth_errors_with_neutral_hint(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import scribe.provider_verify as provider_verify_module
+
+    async def failing_execute(options: Any, **kwargs: Any) -> dict[str, Any]:
+        raise VerifyApiError(500, "http_500")
+
+    monkeypatch.setattr(provider_verify_module, "_execute", failing_execute)
+    password_file = tmp_path / "verify-password"
+    password_file.write_text(VERIFY_PASSWORD + "\n")
+    password_file.chmod(0o600)
+    monkeypatch.setenv("SCRIBE_VERIFY_USERNAME", VERIFY_USERNAME)
+    monkeypatch.setenv("SCRIBE_VERIFY_PASSWORD_FILE", str(password_file))
+    rc = provider_verify_module.main(
+        [
+            "--api-base",
+            "http://testserver",
+            "--mode",
+            "full",
+            "--providers",
+            "gigachat",
+            "--confirm-production-mutation",
+            "--state",
+            "state.json",
+        ]
+    )
+    assert rc == 2
+    captured = capsys.readouterr()
+    assert "status=500" in captured.err
+    assert "http_500" in captured.err
+    assert "check server availability" in captured.err
+    assert "SCRIBE_VERIFY_USERNAME" not in captured.err
+    assert "SCRIBE_VERIFY_PASSWORD_FILE" not in captured.err
+    assert "Traceback" not in captured.err
+    assert VERIFY_PASSWORD not in captured.err
+    assert VERIFY_PASSWORD not in captured.out

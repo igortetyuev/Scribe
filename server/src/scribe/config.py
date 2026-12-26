@@ -1,6 +1,6 @@
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -26,6 +26,14 @@ class Settings(BaseSettings):
 
     # Comma-separated TrustedHost allowlist (loopback by default).
     allowed_hosts: str = "127.0.0.1,localhost,::1"
+
+    # Single configured admin username (canonical lowercase form); empty means
+    # no admin and settings/semantic endpoints fail closed for everyone.
+    admin_username: str = ""
+
+    # Session cookie Secure attribute: auto follows the request transport,
+    # always/never force it.
+    cookie_secure: Literal["auto", "always", "never"] = "auto"
 
     llm_api_key: str = ""
     stt_api_key: str = ""

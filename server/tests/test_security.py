@@ -2,6 +2,7 @@ import asyncio
 from typing import Any
 
 import pytest
+from conftest import AUTH_COOKIE_NAME, TEST_SESSION_TOKEN
 from httpx import ASGITransport, AsyncClient
 
 from scribe.app import create_app
@@ -194,6 +195,7 @@ async def test_chunked_body_limit_boundaries(
         "X-Scribe": "1",
         "Content-Type": "application/json",
         "Transfer-Encoding": "chunked",
+        "Cookie": f"{AUTH_COOKIE_NAME}={TEST_SESSION_TOKEN}",
     }
     status_code, body = await asyncio.wait_for(
         _call_asgi(

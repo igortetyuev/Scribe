@@ -546,6 +546,8 @@ async def test_schema_metadata_creates_all_tables(engine: AsyncEngine) -> None:
         "app_settings",
         "semantic_index_state",
         "folders",
+        "users",
+        "auth_sessions",
     }
 
 
@@ -566,4 +568,5 @@ async def test_static_web_dist_served_when_present(
         assert index.status_code == 200
         assert "scribe" in index.text
         api = await http.get("/api/settings")
-        assert api.status_code == 200
+        assert api.status_code == 401
+        assert api.json() == {"detail": {"code": "authentication_required"}}

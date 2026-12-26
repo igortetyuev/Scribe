@@ -13,6 +13,13 @@ from typing import Any
 
 import numpy as np
 import pytest
+from conftest import (
+    AUTH_COOKIE_NAME,
+    TEST_ADMIN_USERNAME,
+    TEST_SESSION_TOKEN,
+    seed_auth_user,
+    seeded_user_id,
+)
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
@@ -181,7 +188,10 @@ class WSClient:
         self._task = asyncio.create_task(self._run(path))
 
     async def _run(self, path: str) -> None:
-        raw_headers = [(b"host", b"127.0.0.1:8765")]
+        raw_headers = [
+            (b"host", b"127.0.0.1:8765"),
+            (b"cookie", f"{AUTH_COOKIE_NAME}={TEST_SESSION_TOKEN}".encode("latin1")),
+        ]
         scope: dict[str, Any] = {
             "type": "websocket",
             "asgi": {"version": "3.0", "spec_version": "2.0"},
@@ -349,18 +359,29 @@ class ControlledAutoSleep:
         self.calls[index][1].set()
 
 
+async def ensure_auth_user() -> int:
+    """Ensure the default fixed test auth user/session exists exactly once."""
+    sessionmaker = db.get_sessionmaker()
+    existing = await seeded_user_id(sessionmaker, TEST_ADMIN_USERNAME)
+    if existing is not None:
+        return existing
+    return await seed_auth_user(sessionmaker)
+
+
 async def create_document(title: str = "Auto proofread") -> int:
+    owner_id = await ensure_auth_user()
     async with db.get_sessionmaker()() as session:
-        doc = await documents_service.create_document(session, title)
+        doc = await documents_service.create_document(session, title, owner_id=owner_id)
         return int(doc.id)
 
 
 async def import_document(
     markdown: str = "Alpha\n\nBeta\n", title: str = "Auto proofread"
 ) -> int:
+    owner_id = await ensure_auth_user()
     async with db.get_sessionmaker()() as session:
         doc = await documents_service.import_document(
-            session, filename="doc.md", content=markdown, title=title
+            session, filename="doc.md", content=markdown, title=title, owner_id=owner_id
         )
         return int(doc.id)
 
