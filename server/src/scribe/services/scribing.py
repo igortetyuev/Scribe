@@ -57,6 +57,7 @@ PCM_BYTES_PER_SECOND = SAMPLE_RATE * BYTES_PER_SAMPLE
 MAX_UTTERANCE_CHARS = documents_service.MAX_UTTERANCE_CHARS
 MAX_BINARY_FRAME_BYTES = 32 * 1024
 MAX_TEXT_FRAME_BYTES = 4 * 1024
+MAX_RECORDING_SESSIONS_PER_DOC = 8
 RATE_LIMIT_FACTOR = 1.5
 RATE_LIMIT_GRACE_S = 5.0
 UPLOAD_RATE_LIMIT_FACTOR = 8.0
@@ -112,8 +113,16 @@ def _error_event(code: str, detail: str) -> Event:
     return {"type": "error", "code": code, "detail": detail}
 
 
-def _state_event(recording: bool, paused: bool) -> Event:
-    return {"type": "state", "recording": recording, "paused": paused}
+def _state_event(recording: bool, paused: bool, session_id: int) -> Event:
+    return {
+        "type": "state",
+        "recording": recording,
+        "paused": paused,
+        "session_id": session_id,
+    }
+
+
+_MISSING = object()
 
 
 def origin_allowed(origin: str | None, host_header: str | None) -> bool:
@@ -202,6 +211,7 @@ class ConnectionState:
     subscription: Subscription
     send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     forward_task: asyncio.Task[None] | None = None
+    session_id: int | None = None
     closed: bool = False
     closing: bool = False
     closed_event: asyncio.Event = field(default_factory=asyncio.Event)
@@ -236,6 +246,7 @@ class ConnectionState:
                     "utterance",
                     "version",
                     "document_state",
+                    "document_changed",
                 }:
                     continue
                 if not await self.send_event(event):
@@ -326,6 +337,7 @@ class RecordingSession:
     def __init__(
         self,
         *,
+        session_id: int,
         doc_id: int,
         owner: ConnectionState,
         config: SessionConfig,
@@ -333,6 +345,7 @@ class RecordingSession:
         input_source: str = "microphone",
         upload_expected_bytes: int | None = None,
     ) -> None:
+        self.session_id = session_id
         self.doc_id = doc_id
         self.owner = owner
         self.segmenter = config.segmenter
@@ -357,6 +370,36 @@ class RecordingSession:
         self.last_audio_at = now
         self.rate_bytes = 0
         self.rate_started_at = now
+
+
+class _DocumentSessions(dict[int, RecordingSession]):
+    """Per-document recording sessions keyed by monotonic session id.
+
+    Attribute access delegates to the document's solo active session so
+    single-session introspection/tests remain backwards compatible; all
+    service logic addresses sessions explicitly by id.
+    """
+
+    def _compat_session(self) -> RecordingSession:
+        active = [s for s in self.values() if s.active and not s.deleted]
+        if len(active) == 1:
+            return active[0]
+        if len(self) == 1:
+            return next(iter(self.values()))
+        if active:
+            return active[0]
+        if self:
+            return next(iter(self.values()))
+        raise AttributeError("no session")
+
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith("__"):
+            raise AttributeError(name)
+        try:
+            session = self._compat_session()
+        except AttributeError:
+            raise AttributeError(name) from None
+        return getattr(session, name)
 
 
 class ScribingService:
@@ -394,13 +437,14 @@ class ScribingService:
             else _asyncio_sleep
         )
         self.disconnect_drain_timeout = disconnect_drain_timeout
-        self._sessions: dict[int, RecordingSession] = {}
+        self._sessions: dict[int, _DocumentSessions] = {}
         self._connections: dict[int, set[ConnectionState]] = {}
         self._doc_locks: dict[int, asyncio.Lock] = {}
         self._tails: dict[int, asyncio.Task[None]] = {}
         self._auto_proofread_tasks: dict[int, asyncio.Task[None]] = {}
         self._replica_epoch: dict[int, int] = {}
         self._next_connection_id = 1
+        self._next_session_id = 1
         self._shutting_down = False
         self._shutdown_done = False
 
@@ -442,22 +486,97 @@ class ScribingService:
         async with self._sessions_factory()() as session:
             return await auth_service.validate_session(session, token)
 
+    def _active_sessions(self, doc_id: int) -> list[RecordingSession]:
+        sessions = self._sessions.get(doc_id)
+        if not sessions:
+            return []
+        return [
+            session
+            for session in sessions.values()
+            if session.active and not session.deleted
+        ]
+
     def _is_recording(self, doc_id: int) -> bool:
-        session = self._sessions.get(doc_id)
-        return bool(
-            session is not None
-            and session.active
-            and not session.deleted
-        )
+        return bool(self._active_sessions(doc_id))
 
     def _is_paused(self, doc_id: int) -> bool:
-        session = self._sessions.get(doc_id)
-        return bool(
-            session is not None
-            and session.active
-            and not session.deleted
-            and session.paused
+        active = self._active_sessions(doc_id)
+        return bool(active) and all(session.paused for session in active)
+
+    def _session_counts(self, doc_id: int) -> tuple[int, int]:
+        active = self._active_sessions(doc_id)
+        paused = sum(1 for session in active if session.paused)
+        return len(active), paused
+
+    def _document_state_event(self, doc_id: int) -> Event:
+        active_count, paused_count = self._session_counts(doc_id)
+        recording = active_count > 0
+        paused = recording and paused_count == active_count
+        return document_state_event(
+            recording,
+            paused,
+            active_sessions=active_count,
+            paused_sessions=paused_count,
         )
+
+    def _session_for_connection(
+        self, connection: ConnectionState
+    ) -> RecordingSession | None:
+        sessions = self._sessions.get(connection.doc_id)
+        session_id = connection.session_id
+        if sessions is None or session_id is None:
+            return None
+        session = sessions.get(session_id)
+        if (
+            session is None
+            or session.owner is not connection
+            or not session.active
+            or session.deleted
+        ):
+            return None
+        return session
+
+    async def _resolve_control_session(
+        self, connection: ConnectionState, payload: dict[str, Any]
+    ) -> RecordingSession | None:
+        raw = payload.get("session_id", _MISSING)
+        if raw is _MISSING:
+            session = self._session_for_connection(connection)
+            if session is None:
+                await connection.send_event(
+                    _error_event("not_recording", "recording_not_active")
+                )
+            return session
+        if not isinstance(raw, int) or isinstance(raw, bool):
+            await connection.send_event(
+                _error_event("bad_message", "invalid_session_id")
+            )
+            return None
+        sessions = self._sessions.get(connection.doc_id)
+        session = sessions.get(raw) if sessions is not None else None
+        if (
+            session is None
+            or session.owner is not connection
+            or connection.session_id != raw
+            or not session.active
+            or session.deleted
+        ):
+            await connection.send_event(
+                _error_event("not_recording", "invalid_session")
+            )
+            return None
+        return session
+
+    def _remove_session(self, session: RecordingSession) -> None:
+        sessions = self._sessions.get(session.doc_id)
+        if sessions is None:
+            return
+        if sessions.get(session.session_id) is session:
+            sessions.pop(session.session_id, None)
+        if not sessions:
+            self._sessions.pop(session.doc_id, None)
+        if session.owner.session_id == session.session_id:
+            session.owner.session_id = None
 
     async def register_connection(
         self, doc_id: int, socket: SocketLike
@@ -471,10 +590,16 @@ class ScribingService:
         )
         self._next_connection_id += 1
         self._connections.setdefault(doc_id, set()).add(connection)
-        recording = self._is_recording(doc_id)
-        ready: Event = {"type": "ready", "recording": recording}
+        active_count, paused_count = self._session_counts(doc_id)
+        recording = active_count > 0
+        ready: Event = {
+            "type": "ready",
+            "recording": recording,
+            "active_sessions": active_count,
+            "paused_sessions": paused_count,
+        }
         if recording:
-            ready["paused"] = self._is_paused(doc_id)
+            ready["paused"] = paused_count == active_count
         sent = await connection.send_event(ready)
         if not sent:
             await self._remove_connection(connection)
@@ -516,13 +641,13 @@ class ScribingService:
             await self._handle_start(connection, payload)
             return
         if message_type == "pause":
-            await self._handle_pause(connection)
+            await self._handle_pause(connection, payload)
             return
         if message_type == "resume":
-            await self._handle_resume(connection)
+            await self._handle_resume(connection, payload)
             return
         if message_type == "stop":
-            await self._handle_stop(connection)
+            await self._handle_stop(connection, payload)
             return
         await connection.send_event(_error_event("bad_message", "unknown_type"))
 
@@ -646,47 +771,79 @@ class ScribingService:
         async with self._doc_lock(doc_id):
             if connection.closed or connection.closing or self._shutting_down:
                 return
-            existing = self._sessions.get(doc_id)
-            if existing is not None and existing.active and not existing.deleted:
-                if existing.owner is connection:
-                    await connection.send_event(
-                        _error_event("already_recording", "recording_already_active")
-                    )
-                else:
-                    await connection.send_event(
-                        _error_event("busy", "document_already_recording")
-                    )
-                return
-            try:
-                config = await self._load_config(doc_id)
-            except DocumentNotFoundError:
+            own = self._session_for_connection(connection)
+            if own is not None:
                 await connection.send_event(
-                    _error_event("document_not_found", "document_not_found")
+                    _error_event("already_recording", "recording_already_active")
                 )
                 return
-            except ScribingError as exc:
-                logger.info(
-                    "session_start_failed doc_id=%s code=%s", doc_id, exc.code
-                )
-                await connection.send_event(_error_event(exc.code, exc.detail))
-                return
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                logger.warning(
-                    "session_start_error doc_id=%s code=%s",
-                    doc_id,
-                    type(exc).__name__,
-                )
+            if connection.session_id is not None:
+                connection.session_id = None
+            active_count, _ = self._session_counts(doc_id)
+            if active_count >= MAX_RECORDING_SESSIONS_PER_DOC:
                 await connection.send_event(
-                    _error_event("recording_unavailable", "settings_unavailable")
+                    _error_event(
+                        "recording_session_limit_reached",
+                        "recording_session_limit_reached",
+                    )
                 )
                 return
+        try:
+            config = await self._load_config(doc_id)
+        except DocumentNotFoundError:
+            await connection.send_event(
+                _error_event("document_not_found", "document_not_found")
+            )
+            return
+        except ScribingError as exc:
+            logger.info(
+                "session_start_failed doc_id=%s code=%s", doc_id, exc.code
+            )
+            await connection.send_event(_error_event(exc.code, exc.detail))
+            return
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "session_start_error doc_id=%s code=%s",
+                doc_id,
+                type(exc).__name__,
+            )
+            await connection.send_event(
+                _error_event("recording_unavailable", "settings_unavailable")
+            )
+            return
 
-            if connection.closed or connection.closing or self._shutting_down:
+        async with self._doc_lock(doc_id):
+            if (
+                connection.closed
+                or connection.closing
+                or self._shutting_down
+                or connection not in self._connections.get(doc_id, ())
+            ):
+                return
+            own = self._session_for_connection(connection)
+            if own is not None:
+                await connection.send_event(
+                    _error_event("already_recording", "recording_already_active")
+                )
+                return
+            if connection.session_id is not None:
+                connection.session_id = None
+            active_count, _ = self._session_counts(doc_id)
+            if active_count >= MAX_RECORDING_SESSIONS_PER_DOC:
+                await connection.send_event(
+                    _error_event(
+                        "recording_session_limit_reached",
+                        "recording_session_limit_reached",
+                    )
+                )
                 return
             now = self._monotonic()
+            session_id = self._next_session_id
+            self._next_session_id += 1
             session = RecordingSession(
+                session_id=session_id,
                 doc_id=doc_id,
                 owner=connection,
                 config=config,
@@ -694,82 +851,109 @@ class ScribingService:
                 input_source=input_source,
                 upload_expected_bytes=upload_expected_bytes,
             )
-            self._sessions[doc_id] = session
+            sessions = self._sessions.get(doc_id)
+            if sessions is None:
+                sessions = _DocumentSessions()
+                self._sessions[doc_id] = sessions
+            sessions[session_id] = session
+            connection.session_id = session_id
             session.backstop_task = asyncio.create_task(
                 self._backstop_loop(session),
-                name=f"scribe-backstop-{doc_id}",
+                name=f"scribe-backstop-{doc_id}-{session_id}",
             )
-            self.hub.publish(doc_id, document_state_event(True, False))
-            await connection.send_event(_state_event(True, False))
-            logger.info("recording_started doc_id=%s", doc_id)
+            self.hub.publish(doc_id, self._document_state_event(doc_id))
+            await connection.send_event(_state_event(True, False, session_id))
+            logger.info(
+                "recording_started doc_id=%s session_id=%s", doc_id, session_id
+            )
 
-    async def _handle_pause(self, connection: ConnectionState) -> None:
+    async def _handle_pause(
+        self, connection: ConnectionState, payload: dict[str, Any]
+    ) -> None:
         doc_id = connection.doc_id
         async with self._doc_lock(doc_id):
-            session = self._sessions.get(doc_id)
-            if (
-                session is None
-                or session.owner is not connection
-                or not session.active
-                or session.deleted
-            ):
-                await connection.send_event(
-                    _error_event("not_recording", "recording_not_active")
-                )
+            session = await self._resolve_control_session(connection, payload)
+            if session is None:
                 return
             async with session.op_lock:
                 if session.paused:
-                    await connection.send_event(_state_event(True, True))
+                    await connection.send_event(
+                        _state_event(True, True, session.session_id)
+                    )
                     return
                 await self._cancel_task(session.backstop_task)
                 session.backstop_task = None
                 session.paused = True
                 events = session.segmenter.pause()
                 await self._process_events(session, events)
-            self.hub.publish(doc_id, document_state_event(True, True))
-            await connection.send_event(_state_event(True, True))
-            logger.info("recording_paused doc_id=%s", doc_id)
+            self.hub.publish(doc_id, self._document_state_event(doc_id))
+            await connection.send_event(
+                _state_event(True, True, session.session_id)
+            )
+            logger.info(
+                "recording_paused doc_id=%s session_id=%s",
+                doc_id,
+                session.session_id,
+            )
 
-    async def _handle_resume(self, connection: ConnectionState) -> None:
+    async def _handle_resume(
+        self, connection: ConnectionState, payload: dict[str, Any]
+    ) -> None:
         doc_id = connection.doc_id
         async with self._doc_lock(doc_id):
-            session = self._sessions.get(doc_id)
+            session = await self._resolve_control_session(connection, payload)
+            if session is None:
+                return
+            pinned_session_id = session.session_id
+            if not session.paused:
+                await connection.send_event(
+                    _state_event(True, False, session.session_id)
+                )
+                return
+        try:
+            config = await self._load_config(doc_id)
+        except DocumentNotFoundError:
+            await connection.send_event(
+                _error_event("document_not_found", "document_not_found")
+            )
+            return
+        except ScribingError as exc:
+            await connection.send_event(_error_event(exc.code, exc.detail))
+            return
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "session_resume_error doc_id=%s code=%s",
+                doc_id,
+                type(exc).__name__,
+            )
+            await connection.send_event(
+                _error_event("recording_unavailable", "settings_unavailable")
+            )
+            return
+
+        async with self._doc_lock(doc_id):
             if (
-                session is None
-                or session.owner is not connection
-                or not session.active
-                or session.deleted
+                connection.closed
+                or connection.closing
+                or self._shutting_down
+                or connection not in self._connections.get(doc_id, ())
             ):
+                return
+            session = await self._resolve_control_session(connection, payload)
+            if session is None:
+                return
+            if session.session_id != pinned_session_id:
                 await connection.send_event(
                     _error_event("not_recording", "recording_not_active")
                 )
                 return
             if not session.paused:
-                await connection.send_event(_state_event(True, False))
-                return
-            try:
-                config = await self._load_config(doc_id)
-            except DocumentNotFoundError:
                 await connection.send_event(
-                    _error_event("document_not_found", "document_not_found")
+                    _state_event(True, False, session.session_id)
                 )
                 return
-            except ScribingError as exc:
-                await connection.send_event(_error_event(exc.code, exc.detail))
-                return
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                logger.warning(
-                    "session_resume_error doc_id=%s code=%s",
-                    doc_id,
-                    type(exc).__name__,
-                )
-                await connection.send_event(
-                    _error_event("recording_unavailable", "settings_unavailable")
-                )
-                return
-
             async with session.op_lock:
                 session.segmenter = config.segmenter
                 session.stt_client = config.stt_client
@@ -787,26 +971,27 @@ class ScribingService:
                 await self._cancel_task(session.backstop_task)
                 session.backstop_task = asyncio.create_task(
                     self._backstop_loop(session),
-                    name=f"scribe-backstop-{doc_id}",
+                    name=f"scribe-backstop-{doc_id}-{session.session_id}",
                 )
-            self.hub.publish(doc_id, document_state_event(True, False))
-            await connection.send_event(_state_event(True, False))
-            logger.info("recording_resumed doc_id=%s", doc_id)
+            self.hub.publish(doc_id, self._document_state_event(doc_id))
+            await connection.send_event(
+                _state_event(True, False, session.session_id)
+            )
+            logger.info(
+                "recording_resumed doc_id=%s session_id=%s",
+                doc_id,
+                session.session_id,
+            )
 
-    async def _handle_stop(self, connection: ConnectionState) -> None:
+    async def _handle_stop(
+        self, connection: ConnectionState, payload: dict[str, Any]
+    ) -> None:
         doc_id = connection.doc_id
         async with self._doc_lock(doc_id):
-            session = self._sessions.get(doc_id)
-            if (
-                session is None
-                or session.owner is not connection
-                or not session.active
-                or session.deleted
-            ):
-                await connection.send_event(
-                    _error_event("not_recording", "recording_not_active")
-                )
+            session = await self._resolve_control_session(connection, payload)
+            if session is None:
                 return
+            session_id = session.session_id
             async with session.op_lock:
                 await self._cancel_task(session.backstop_task)
                 session.backstop_task = None
@@ -819,11 +1004,14 @@ class ScribingService:
                     )
                 session.active = False
                 session.paused = False
-            if self._sessions.get(doc_id) is session:
-                self._sessions.pop(doc_id, None)
-            self.hub.publish(doc_id, document_state_event(False, False))
-            await connection.send_event(_state_event(False, False))
-            logger.info("recording_stopped doc_id=%s", doc_id)
+                self._remove_session(session)
+            self.hub.publish(doc_id, self._document_state_event(doc_id))
+            await connection.send_event(_state_event(False, False, session_id))
+            logger.info(
+                "recording_stopped doc_id=%s session_id=%s",
+                doc_id,
+                session_id,
+            )
 
     async def handle_binary(
         self, connection: ConnectionState, data: bytes
@@ -831,26 +1019,21 @@ class ScribingService:
         if connection.closed or connection.closing:
             return None
         doc_id = connection.doc_id
-        session = self._sessions.get(doc_id)
-        if (
-            session is None
-            or session.owner is not connection
-            or not session.active
-            or session.deleted
-            or session.paused
-        ):
+        session = self._session_for_connection(connection)
+        if session is None or session.paused:
             await connection.send_event(
                 _error_event("not_recording", "recording_not_active")
             )
             return None
         async with session.op_lock:
+            current = self._session_for_connection(connection)
             if (
                 connection.closed
                 or connection.closing
                 or session.deleted
                 or session.paused
                 or not session.active
-                or self._sessions.get(doc_id) is not session
+                or current is not session
             ):
                 await connection.send_event(
                     _error_event("not_recording", "recording_not_active")
@@ -942,7 +1125,13 @@ class ScribingService:
                             type(exc).__name__,
                         )
                 session.active_jobs[new_job.segment_id] = new_job
-                await session.owner.send_event({"type": "vad", "speech": True})
+                await session.owner.send_event(
+                    {
+                        "type": "vad",
+                        "speech": True,
+                        "session_id": session.session_id,
+                    }
+                )
             elif event.type == "audio":
                 if event.segment_id is None:
                     continue
@@ -975,7 +1164,13 @@ class ScribingService:
                     if event.segment_id is not None
                     else None
                 )
-                await session.owner.send_event({"type": "vad", "speech": False})
+                await session.owner.send_event(
+                    {
+                        "type": "vad",
+                        "speech": False,
+                        "session_id": session.session_id,
+                    }
+                )
                 if ended_job is not None:
                     task = asyncio.create_task(
                         self._transcribe_job(ended_job),
@@ -1050,13 +1245,9 @@ class ScribingService:
         async with self._doc_lock(doc_id):
             await self._remove_connection(connection)
             await connection.close(None)
-            session = self._sessions.get(doc_id)
-            if (
-                session is not None
-                and session.owner is connection
-                and session.active
-                and not session.deleted
-            ):
+            session = self._session_for_connection(connection)
+            if session is not None and session.active and not session.deleted:
+                session_id = session.session_id
                 async with session.op_lock:
                     await self._cancel_task(session.backstop_task)
                     session.backstop_task = None
@@ -1064,12 +1255,17 @@ class ScribingService:
                     last_task = await self._process_events(session, events)
                     session.active = False
                     session.paused = False
+                    self._remove_session(session)
                     drain_task = last_task or self._tails.get(doc_id)
-                if self._sessions.get(doc_id) is session:
-                    self._sessions.pop(doc_id, None)
-                self.hub.publish(doc_id, document_state_event(False, False))
-                logger.info("recording_disconnected doc_id=%s", doc_id)
+                self.hub.publish(doc_id, self._document_state_event(doc_id))
+                logger.info(
+                    "recording_disconnected doc_id=%s session_id=%s",
+                    doc_id,
+                    session_id,
+                )
             else:
+                if connection.session_id is not None:
+                    connection.session_id = None
                 drain_task = self._tails.get(doc_id)
         if (
             drain_task is not None
@@ -1103,38 +1299,47 @@ class ScribingService:
         """Close sockets 4410, stop recording, and contain in-flight work."""
         try:
             async with self._doc_lock(doc_id):
-                session = self._sessions.pop(doc_id, None)
+                sessions_map = self._sessions.pop(doc_id, None)
+                sessions = list(sessions_map.values()) if sessions_map else []
                 connections = list(self._connections.pop(doc_id, set()))
                 self._replica_epoch[doc_id] = (
                     self._replica_epoch.get(doc_id, 0) + 1
                 )
                 auto_task = self._auto_proofread_tasks.pop(doc_id, None)
-                was_recording = bool(
-                    session is not None
-                    and session.active
-                    and not session.deleted
+                was_recording = any(
+                    session.active and not session.deleted
+                    for session in sessions
                 )
-                if session is not None:
+                streams: list[SttStreamLike] = []
+                tasks: list[asyncio.Task[SegmentResult | None]] = []
+                for session in sessions:
                     session.deleted = True
                     session.active = False
                     session.paused = False
+                    if session.owner.session_id == session.session_id:
+                        session.owner.session_id = None
                     await self._cancel_task(session.backstop_task)
                     session.backstop_task = None
-                    streams: list[SttStreamLike] = []
                     for job in list(session.active_jobs.values()):
                         if job.stream is not None:
                             streams.append(job.stream)
                             job.stream = None
                         job.pcm.clear()
                     session.active_jobs.clear()
-                    tasks = list(session.job_tasks)
-                    for task in tasks:
+                    session_tasks = list(session.job_tasks)
+                    for task in session_tasks:
                         task.cancel()
-                else:
-                    streams = []
-                    tasks = []
+                    tasks.extend(session_tasks)
                 if was_recording:
-                    self.hub.publish(doc_id, document_state_event(False, False))
+                    self.hub.publish(
+                        doc_id,
+                        document_state_event(
+                            False,
+                            False,
+                            active_sessions=0,
+                            paused_sessions=0,
+                        ),
+                    )
             await self._cancel_task(auto_task)
             if streams:
                 with contextlib.suppress(TimeoutError, asyncio.CancelledError):
@@ -1160,9 +1365,10 @@ class ScribingService:
                     return_exceptions=True,
                 )
             logger.info(
-                "document_scribing_closed doc_id=%s sockets=%s",
+                "document_scribing_closed doc_id=%s sockets=%s sessions=%s",
                 doc_id,
                 len(connections),
+                len(sessions),
             )
         except asyncio.CancelledError:
             raise
@@ -1184,20 +1390,38 @@ class ScribingService:
             for items in self._connections.values()
             for connection in items
         ]
-        sessions = list(self._sessions.values())
+        sessions = [
+            session
+            for doc_sessions in self._sessions.values()
+            for session in doc_sessions.values()
+        ]
+        active_docs = sorted(
+            {
+                session.doc_id
+                for session in sessions
+                if session.active and not session.deleted
+            }
+        )
         self._connections.clear()
         self._sessions.clear()
         job_tasks: list[asyncio.Task[SegmentResult | None]] = []
         streams: list[SttStreamLike] = []
+        for doc_id in active_docs:
+            self.hub.publish(
+                doc_id,
+                document_state_event(
+                    False,
+                    False,
+                    active_sessions=0,
+                    paused_sessions=0,
+                ),
+            )
+        for connection in connections:
+            connection.session_id = None
         for session in sessions:
-            was_active = session.active and not session.deleted
             session.deleted = True
             session.active = False
             session.paused = False
-            if was_active:
-                self.hub.publish(
-                    session.doc_id, document_state_event(False, False)
-                )
             await self._cancel_task(session.backstop_task)
             session.backstop_task = None
             for job in list(session.active_jobs.values()):
@@ -1285,6 +1509,7 @@ class ScribingService:
             {
                 "type": "upload_complete",
                 "utterance_ids": list(session.upload_utterance_ids),
+                "session_id": session.session_id,
             }
         )
 
@@ -1692,13 +1917,10 @@ class ScribingService:
         )
 
     def _speech_active(self, doc_id: int) -> bool:
-        session = self._sessions.get(doc_id)
-        return bool(
-            session is not None
-            and session.active
-            and not session.deleted
-            and (session.active_jobs or session.generation is not None)
-        )
+        for session in self._active_sessions(doc_id):
+            if session.active_jobs or session.generation is not None:
+                return True
+        return False
 
     async def _run_auto_proofread(
         self, session: RecordingSession, epoch: int, deadline: float

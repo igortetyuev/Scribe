@@ -83,6 +83,12 @@ def clear_shared_state() -> Any:
     edit_leases.clear()
 
 
+def _acquire_lease(doc_id: int) -> str:
+    token, ttl = documents_service.edit_leases.acquire(doc_id)
+    assert ttl == documents_service.EDIT_LEASE_TTL_SECONDS
+    return token
+
+
 def _sessions() -> async_sessionmaker[AsyncSession]:
     return db.get_sessionmaker()
 
@@ -1469,7 +1475,7 @@ async def test_b13_active_edit_lease_defers_proofread_commit(
             session, doc_id, manager=manager, wake=False
         )
     try:
-        assert edit_leases.acquire(doc_id) == 30.0
+        _acquire_lease(doc_id)
         await manager.startup()
         await _wait_status(sm, proofread.id, "processing")
         await asyncio.sleep(0.03)
@@ -1509,14 +1515,14 @@ async def test_proofread_lease_release_allows_commit(
             session, doc_id, manager=manager, wake=False
         )
     try:
-        edit_leases.acquire(doc_id)
+        lease_token = _acquire_lease(doc_id)
         await manager.startup()
         await _wait_status(sm, proofread.id, "processing")
         await asyncio.sleep(0.03)
         assert len(proofreader.calls) == 0
         assert await _versions_for_utterance(sm, proofread.id) == []
 
-        edit_leases.release(doc_id)
+        assert edit_leases.release(doc_id, lease_token)
         await _wait_status(sm, proofread.id, "applied")
         assert len(proofreader.calls) == 1
         assert len(await _versions_for_utterance(sm, proofread.id)) == 1

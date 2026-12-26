@@ -12,6 +12,20 @@ from scribe.services.documents import EditOut, UtteranceOut
 Event = dict[str, Any]
 
 _CLOSED = object()
+_DOCUMENT_CHANGED_REASONS = frozenset(
+    {"metadata", "manual_edit", "restore", "utterance_delete"}
+)
+
+
+def document_changed_event(document_id: int, reason: str) -> Event:
+    """Serialize a fixed-shape, content-free committed mutation notification."""
+    if reason not in _DOCUMENT_CHANGED_REASONS:
+        raise ValueError("unknown document_changed reason")
+    return {
+        "type": "document_changed",
+        "document_id": document_id,
+        "reason": reason,
+    }
 
 
 def utterance_event(utterance: Utterance, edits: Sequence[Edit] = ()) -> Event:
@@ -53,12 +67,32 @@ def version_event(version: Version) -> Event:
     }
 
 
-def document_state_event(recording: bool, paused: bool) -> Event:
-    """Serialize document-level recording state without owner identity."""
+def document_state_event(
+    recording: bool,
+    paused: bool,
+    active_sessions: int | None = None,
+    paused_sessions: int | None = None,
+) -> Event:
+    """Serialize document-level recording state without owner identity.
+
+    ``active_sessions``/``paused_sessions`` are additive counts. Legacy
+    ``paused`` remains true only when every active session is paused.
+    """
+    if active_sessions is None:
+        active_sessions = 1 if recording else 0
+    if paused_sessions is None:
+        paused_sessions = active_sessions if recording and paused else 0
+    if not recording or active_sessions <= 0:
+        paused_sessions = 0
+        paused_out = False
+    else:
+        paused_out = paused_sessions >= active_sessions
     return {
         "type": "document_state",
-        "recording": recording,
-        "paused": paused if recording else False,
+        "recording": bool(recording and active_sessions > 0),
+        "paused": paused_out,
+        "active_sessions": active_sessions,
+        "paused_sessions": paused_sessions,
     }
 
 
@@ -203,6 +237,7 @@ __all__ = [
     "Event",
     "Hub",
     "Subscription",
+    "document_changed_event",
     "document_state_event",
     "hub",
     "utterance_event",

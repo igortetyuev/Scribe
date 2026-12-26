@@ -39,6 +39,9 @@ const STATUS_LABELS: Record<string, string> = {
   failed: 'ошибка',
 }
 
+const MANUAL_CONFLICT_MESSAGE =
+  'Ручная правка не применена: документ уже изменился.'
+
 const FAILED_MESSAGES: Record<string, string> = {
   llm_key_missing: 'Ключ LLM не задан.',
   llm_auth: 'Ошибка авторизации LLM.',
@@ -84,6 +87,21 @@ function formatFailureDetail(
     : trimmed
 }
 
+export function isUnappliedManualConflict(
+  utterance: Pick<
+    UtteranceOut,
+    'kind' | 'status' | 'error_code' | 'error_detail' | 'version_id'
+  >,
+): boolean {
+  return (
+    utterance.kind === 'manual' &&
+    utterance.status === 'failed' &&
+    utterance.error_code === 'conflict' &&
+    utterance.error_detail === 'manual_edit_not_applied' &&
+    utterance.version_id === null
+  )
+}
+
 export function formatUtteranceTime(iso: string | null | undefined): string {
   if (!iso) {
     return '--:--'
@@ -112,8 +130,12 @@ export function ReplicaItem({
   const kindLabel = KIND_LABELS[utterance.kind] ?? null
   const statusLabel = STATUS_LABELS[utterance.status] ?? utterance.status
   const isFailed = utterance.status === 'failed'
+  const isConflict = utterance.error_code === 'conflict'
+  const unappliedManualConflict = isUnappliedManualConflict(utterance)
   const failedMessage = utterance.error_code
-    ? (FAILED_MESSAGES[utterance.error_code] ?? 'Ошибка обработки.')
+    ? unappliedManualConflict
+      ? MANUAL_CONFLICT_MESSAGE
+      : (FAILED_MESSAGES[utterance.error_code] ?? 'Ошибка обработки.')
     : null
   const failureDetail = formatFailureDetail(
     utterance.error_code,
@@ -158,9 +180,14 @@ export function ReplicaItem({
             >
               {statusLabel}
             </span>
+            {isConflict && (
+              <span className="badge replica-item__status replica-item__status--failed">
+                ⚠ конфликт
+              </span>
+            )}
           </span>
         </button>
-        {isFailed && onRetry && (
+        {isFailed && !unappliedManualConflict && onRetry && (
           <button
             type="button"
             className="btn btn--small btn--danger replica-item__retry"

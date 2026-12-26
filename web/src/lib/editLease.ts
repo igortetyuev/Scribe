@@ -1,4 +1,5 @@
 import {
+  ApiError,
   createEditLease as createEditLeaseApi,
   deleteEditLease as deleteEditLeaseApi,
   describeApiError,
@@ -33,6 +34,14 @@ function enqueue(documentId: number, task: () => Promise<void>): Promise<void> {
   return next
 }
 
+function isEditLeaseNotActive(err: unknown): boolean {
+  return (
+    err instanceof ApiError &&
+    err.status === 409 &&
+    err.code === 'edit_lease_not_active'
+  )
+}
+
 export function openEditLease(
   documentId: number,
   options: EditLeaseOptions = {},
@@ -43,6 +52,7 @@ export function openEditLease(
       : EDIT_LEASE_HEARTBEAT_MS
   let released = false
   let active = false
+  let currentToken: string | null = null
   let timer: ReturnType<typeof setInterval> | null = null
   let heartbeatPending = false
   let heartbeatErrorShown = false
@@ -88,7 +98,20 @@ export function openEditLease(
         if (released) {
           return
         }
-        await createEditLeaseApi(documentId)
+        const token = currentToken
+        if (token === null) {
+          return
+        }
+        try {
+          const lease = await createEditLeaseApi(documentId, token)
+          currentToken = lease.lease_token
+        } catch (err) {
+          if (released || !isEditLeaseNotActive(err)) {
+            throw err
+          }
+          const lease = await createEditLeaseApi(documentId)
+          currentToken = lease.lease_token
+        }
       }).then(
         () => {
           heartbeatPending = false
@@ -116,7 +139,11 @@ export function openEditLease(
   }
 
   void enqueue(documentId, async () => {
-    await createEditLeaseApi(documentId)
+    if (released) {
+      return
+    }
+    const lease = await createEditLeaseApi(documentId)
+    currentToken = lease.lease_token
   }).then(
     () => {
       if (released) {
@@ -149,7 +176,12 @@ export function openEditLease(
       clearTimer()
       setActive(false)
       return enqueue(documentId, async () => {
-        await deleteEditLeaseApi(documentId)
+        const token = currentToken
+        if (token === null) {
+          return
+        }
+        currentToken = null
+        await deleteEditLeaseApi(documentId, token)
       }).catch(() => undefined)
     },
   }

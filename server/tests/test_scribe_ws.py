@@ -528,9 +528,19 @@ async def test_start_speech_silence_creates_pending_utterance_and_wakes_worker(
     doc_id = await create_document()
 
     client, ready = await open_ws(app, doc_id)
-    assert ready == {"type": "ready", "recording": False}
+    assert ready == {
+        "type": "ready",
+        "recording": False,
+        "active_sessions": 0,
+        "paused_sessions": 0,
+    }
     state = await start_recording(client)
-    assert state == {"type": "state", "recording": True, "paused": False}
+    assert state == {
+        "type": "state",
+        "recording": True,
+        "paused": False,
+        "session_id": 1,
+    }
 
     await send_audio_timed(
         client, tone_pcm(1.0) + silence_pcm(5.0), clock
@@ -744,7 +754,7 @@ async def test_missing_document_closes_4404(
     await client.finish()
 
 
-async def test_second_session_gets_busy_and_repeated_owner_start_is_explicit(
+async def test_second_session_starts_and_repeated_owner_start_is_explicit(
     fake_stt: FakeSttServer,
     make_service: Any,
 ) -> None:
@@ -753,7 +763,7 @@ async def test_second_session_gets_busy_and_repeated_owner_start_is_explicit(
     app = create_app()
     doc_id = await create_document()
     owner, _ = await open_ws(app, doc_id)
-    await start_recording(owner)
+    first_state = await start_recording(owner)
 
     await owner.send_json(
         {"type": "start", "encoding": "pcm_s16le", "sample_rate": 16000}
@@ -764,11 +774,11 @@ async def test_second_session_gets_busy_and_repeated_owner_start_is_explicit(
     second, ready = await open_ws(app, doc_id)
     assert ready["type"] == "ready"
     assert ready["recording"] is True
-    await second.send_json(
-        {"type": "start", "encoding": "pcm_s16le", "sample_rate": 16000}
-    )
-    busy = await second.receive_until(lambda ev: ev["type"] == "error")
-    assert busy["code"] == "busy"
+    assert ready["active_sessions"] == 1
+    assert ready["paused_sessions"] == 0
+    second_state = await start_recording(second)
+    assert second_state["recording"] is True
+    assert second_state["session_id"] != first_state["session_id"]
 
     await send_audio(owner, tone_pcm(1.0))
     await owner.send_json({"type": "pause"})
@@ -1006,6 +1016,8 @@ async def test_document_state_broadcast_does_not_grant_foreign_owner_pcm(
         "type": "document_state",
         "recording": True,
         "paused": False,
+        "active_sessions": 1,
+        "paused_sessions": 0,
     }
     assert all(event["type"] != "state" for event in seen)
 
@@ -1013,11 +1025,9 @@ async def test_document_state_broadcast_does_not_grant_foreign_owner_pcm(
     error = await subscriber.receive_until(lambda event: event["type"] == "error")
     assert error["code"] == "not_recording"
 
-    await subscriber.send_json(
-        {"type": "start", "encoding": "pcm_s16le", "sample_rate": 16000}
-    )
-    busy = await subscriber.receive_until(lambda event: event["type"] == "error")
-    assert busy["code"] == "busy"
+    second_state = await start_recording(subscriber)
+    assert second_state["recording"] is True
+    assert second_state["session_id"] != 1
 
     await subscriber.disconnect()
     await owner.disconnect()
@@ -1041,6 +1051,8 @@ async def test_document_state_broadcast_tracks_pause_resume_stop(
         "type": "document_state",
         "recording": True,
         "paused": False,
+        "active_sessions": 1,
+        "paused_sessions": 0,
     }
 
     await owner.send_json({"type": "pause"})
@@ -1054,6 +1066,8 @@ async def test_document_state_broadcast_tracks_pause_resume_stop(
         "type": "document_state",
         "recording": True,
         "paused": True,
+        "active_sessions": 1,
+        "paused_sessions": 1,
     }
 
     await owner.send_json({"type": "resume"})
@@ -1069,6 +1083,8 @@ async def test_document_state_broadcast_tracks_pause_resume_stop(
         "type": "document_state",
         "recording": True,
         "paused": False,
+        "active_sessions": 1,
+        "paused_sessions": 0,
     }
 
     await owner.send_json({"type": "stop"})
@@ -1083,6 +1099,8 @@ async def test_document_state_broadcast_tracks_pause_resume_stop(
         "type": "document_state",
         "recording": False,
         "paused": False,
+        "active_sessions": 0,
+        "paused_sessions": 0,
     }
 
     await subscriber.disconnect()
@@ -1111,6 +1129,8 @@ async def test_owner_disconnect_broadcasts_document_state_false(
         "type": "document_state",
         "recording": False,
         "paused": False,
+        "active_sessions": 0,
+        "paused_sessions": 0,
     }
 
     observer, ready = await open_ws(app, doc_id)
@@ -1138,6 +1158,8 @@ async def test_close_document_broadcasts_document_state_false(
             "type": "document_state",
             "recording": False,
             "paused": False,
+            "active_sessions": 0,
+            "paused_sessions": 0,
         }
     finally:
         watcher.close()
@@ -1354,7 +1376,12 @@ async def test_file_upload_emits_upload_complete_with_pending_utterance_ids(
         }
     )
     state = await client.receive_until(lambda ev: ev["type"] == "state")
-    assert state == {"type": "state", "recording": True, "paused": False}
+    assert state == {
+        "type": "state",
+        "recording": True,
+        "paused": False,
+        "session_id": 1,
+    }
 
     await send_audio_timed(client, pcm, clock)
     await client.send_json({"type": "stop"})
@@ -1368,6 +1395,7 @@ async def test_file_upload_emits_upload_complete_with_pending_utterance_ids(
         event["type"] == "state" and event["recording"] is False for event in seen
     )
     assert complete["utterance_ids"]
+    assert complete["session_id"] == 1
 
     rows = await wait_for_utterances(doc_id, status="pending", timeout=3.0)
     assert [row["id"] for row in rows] == complete["utterance_ids"]

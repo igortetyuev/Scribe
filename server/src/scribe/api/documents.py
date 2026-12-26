@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import logging
+from contextlib import suppress
 from typing import Annotated, NoReturn
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from scribe.api.auth import require_auth, require_document_owner
@@ -16,6 +17,7 @@ from scribe.services import documents as documents_service
 from scribe.services import scribing
 from scribe.services import worker as worker_service
 from scribe.services.documents import (
+    EDIT_LEASE_TOKEN_HEADER,
     ContentUpdateRequest,
     DocumentCreateRequest,
     DocumentDetailOut,
@@ -24,6 +26,7 @@ from scribe.services.documents import (
     DocumentOut,
     DocumentPatchRequest,
     DocumentValidationError,
+    EditLeaseError,
     HeadMovedError,
     LeaseOut,
     ManualOpRequest,
@@ -34,12 +37,55 @@ from scribe.services.documents import (
     VersionNotFoundError,
     VersionOut,
 )
+from scribe.services.events import document_changed_event, utterance_event
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/documents", tags=["documents"])
 SessionDep = Annotated[AsyncSession, Depends(get_session)]
 CurrentUser = Annotated[User, Depends(require_auth)]
+
+
+async def _record_manual_conflict(session: AsyncSession, doc_id: int) -> None:
+    """Best-effort conflict marker and broadcast; never masks the original 409."""
+    try:
+        await session.rollback()
+        utterance = await documents_service.record_manual_conflict(session, doc_id)
+    except Exception as exc:
+        with suppress(Exception):
+            await session.rollback()
+        logger.warning(
+            "manual_conflict_record_error doc_id=%s code=%s",
+            doc_id,
+            type(exc).__name__,
+        )
+        return
+    try:
+        worker_service.worker_manager.hub.publish(
+            doc_id, utterance_event(utterance, [])
+        )
+    except Exception as exc:
+        logger.warning(
+            "manual_conflict_record_error doc_id=%s utterance_id=%s code=%s",
+            doc_id,
+            utterance.id,
+            type(exc).__name__,
+        )
+
+
+def _publish_document_changed(doc_id: int, reason: str) -> None:
+    """Best-effort post-commit notification; failure never affects the response."""
+    try:
+        scribing.scribing_service.hub.publish(
+            doc_id, document_changed_event(doc_id, reason)
+        )
+    except Exception as exc:
+        logger.warning(
+            "document_changed_publish_failed doc_id=%s reason=%s code=%s",
+            doc_id,
+            reason,
+            type(exc).__name__,
+        )
 
 
 def _raise_http(exc: Exception) -> NoReturn:
@@ -65,6 +111,9 @@ def _raise_http(exc: Exception) -> NoReturn:
     if isinstance(exc, DocumentValidationError):
         logger.info("document_validation_error code=%s", exc.code)
         raise HTTPException(status_code=422, detail={"code": exc.code}) from exc
+    if isinstance(exc, EditLeaseError):
+        logger.info("edit_lease_rejected code=%s", exc.code)
+        raise HTTPException(status_code=409, detail={"code": exc.code}) from exc
     if isinstance(exc, OpError):
         logger.info("manual_op_rejected code=%s index=%s", exc.code, exc.index)
         raise HTTPException(
@@ -136,6 +185,7 @@ async def patch_document(
     user: CurrentUser,
 ) -> DocumentOut:
     await require_document_owner(session, doc_id, user)
+    committed = False
     try:
         fields = payload.model_fields_set
         doc = await documents_service.update_document(
@@ -146,9 +196,13 @@ async def patch_document(
             title_provided="title" in fields,
             folder_provided="folder_id" in fields,
         )
+        committed = True
         return documents_service.document_out(doc)
     except Exception as exc:
         _raise_http(exc)
+    finally:
+        if committed:
+            _publish_document_changed(doc_id, "metadata")
 
 
 @router.delete("/{doc_id}", status_code=204)
@@ -204,6 +258,7 @@ async def manual_op(
     user: CurrentUser,
 ) -> DocumentDetailOut:
     await require_document_owner(session, doc_id, user)
+    committed = False
     trigger_enqueued = False
     try:
         await documents_service.apply_manual_op(
@@ -212,11 +267,17 @@ async def manual_op(
             payload,
             enqueue_trigger=True,
         )
+        committed = True
         trigger_enqueued = True
         detail = await documents_service.get_document_detail_response(session, doc_id)
+    except HeadMovedError as exc:
+        await _record_manual_conflict(session, doc_id)
+        _raise_http(exc)
     except Exception as exc:
         _raise_http(exc)
     finally:
+        if committed:
+            _publish_document_changed(doc_id, "manual_edit")
         if trigger_enqueued:
             worker_service.wake_document(doc_id)
     return detail
@@ -230,6 +291,7 @@ async def put_content(
     user: CurrentUser,
 ) -> DocumentDetailOut:
     await require_document_owner(session, doc_id, user)
+    committed = False
     trigger_enqueued = False
     try:
         await documents_service.update_document_content(
@@ -239,11 +301,17 @@ async def put_content(
             payload.base_version_id,
             enqueue_trigger=True,
         )
+        committed = True
         trigger_enqueued = True
         detail = await documents_service.get_document_detail_response(session, doc_id)
+    except HeadMovedError as exc:
+        await _record_manual_conflict(session, doc_id)
+        _raise_http(exc)
     except Exception as exc:
         _raise_http(exc)
     finally:
+        if committed:
+            _publish_document_changed(doc_id, "manual_edit")
         if trigger_enqueued:
             worker_service.wake_document(doc_id)
     return detail
@@ -258,14 +326,19 @@ async def restore_document(
     payload: RestoreRequest | None = None,
 ) -> DocumentDetailOut:
     await require_document_owner(session, doc_id, user)
+    committed = False
     try:
         base_version_id = payload.base_version_id if payload is not None else None
         await documents_service.restore_document_version(
             session, doc_id, version_id, base_version_id
         )
+        committed = True
         return await documents_service.get_document_detail_response(session, doc_id)
     except Exception as exc:
         _raise_http(exc)
+    finally:
+        if committed:
+            _publish_document_changed(doc_id, "restore")
 
 
 @router.post("/{doc_id}/copy", response_model=DocumentOut)
@@ -284,19 +357,42 @@ async def copy_document(
 
 @router.post("/{doc_id}/edit-lease", response_model=LeaseOut)
 async def create_edit_lease(
-    doc_id: int, session: SessionDep, user: CurrentUser
+    doc_id: int,
+    request: Request,
+    session: SessionDep,
+    user: CurrentUser,
 ) -> LeaseOut:
     await require_document_owner(session, doc_id, user)
-    ttl = documents_service.acquire_edit_lease(doc_id)
-    return LeaseOut(document_id=doc_id, active=True, ttl_seconds=ttl)
+    token = request.headers.get(EDIT_LEASE_TOKEN_HEADER)
+    try:
+        if token is None:
+            lease_token, ttl = documents_service.acquire_edit_lease(doc_id)
+        else:
+            lease_token, ttl = documents_service.heartbeat_edit_lease(doc_id, token)
+    except Exception as exc:
+        _raise_http(exc)
+    return LeaseOut(
+        document_id=doc_id,
+        active=True,
+        ttl_seconds=ttl,
+        lease_token=lease_token,
+    )
 
 
 @router.delete("/{doc_id}/edit-lease", status_code=204)
 async def delete_edit_lease(
-    doc_id: int, session: SessionDep, user: CurrentUser
+    doc_id: int,
+    request: Request,
+    session: SessionDep,
+    user: CurrentUser,
 ) -> Response:
     await require_document_owner(session, doc_id, user)
-    documents_service.release_edit_lease(doc_id)
+    token = request.headers.get(EDIT_LEASE_TOKEN_HEADER)
+    try:
+        if token is None or not documents_service.release_edit_lease(doc_id, token):
+            raise EditLeaseError("edit_lease_not_active")
+    except Exception as exc:
+        _raise_http(exc)
     return Response(status_code=204)
 
 
@@ -377,11 +473,16 @@ async def delete_utterance(
     user: CurrentUser,
 ) -> DocumentDetailOut:
     await require_document_owner(session, doc_id, user)
+    committed = False
     try:
         await documents_service.delete_last_utterance(session, doc_id, utterance_id)
+        committed = True
         return await documents_service.get_document_detail_response(session, doc_id)
     except Exception as exc:
         _raise_http(exc)
+    finally:
+        if committed:
+            _publish_document_changed(doc_id, "utterance_delete")
 
 
 @router.post(

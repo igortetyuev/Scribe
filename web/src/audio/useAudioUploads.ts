@@ -57,6 +57,7 @@ class UploadAbortError extends Error {
 }
 
 interface PendingUploadCompletion {
+  expectedSessionId: number | null
   resolve: (utteranceIds: number[]) => void
   reject: (reason: unknown) => void
 }
@@ -69,6 +70,45 @@ function sleep(delayMs: number): Promise<void> {
 
 function clampProgress(value: number): number {
   return Math.max(0, Math.min(1, value))
+}
+
+export function canStartUpload(snapshot: ScribeSocketSnapshot): boolean {
+  return (
+    snapshot.error === null &&
+    snapshot.ready &&
+    !snapshot.desiredRecording &&
+    !snapshot.ownedRecording &&
+    !snapshot.starting &&
+    !snapshot.stopPending
+  )
+}
+
+export function canStreamUploadPcm(
+  snapshot: ScribeSocketSnapshot,
+): boolean {
+  return (
+    snapshot.desiredRecording &&
+    snapshot.ownedRecording &&
+    !snapshot.ownedPaused &&
+    !snapshot.desiredPaused &&
+    snapshot.ready &&
+    snapshot.connection === 'connected'
+  )
+}
+
+export function uploadCompletionMatchesSession(
+  event: UploadCompleteEvent,
+  expectedSessionId: number | null,
+): boolean {
+  if (event.sessionId === undefined) {
+    return true
+  }
+  return (
+    typeof expectedSessionId === 'number' &&
+    Number.isInteger(expectedSessionId) &&
+    expectedSessionId > 0 &&
+    event.sessionId === expectedSessionId
+  )
 }
 
 function describeUploadError(err: unknown): string {
@@ -196,6 +236,7 @@ export function useAudioUploads(
     generation: number,
   ): Promise<number[]> {
     return new Promise((resolve, reject) => {
+      const expectedSessionId = socket.getSnapshot().sessionId
       let settled = false
       const cleanup = (): void => {
         unsubscribe()
@@ -235,6 +276,7 @@ export function useAudioUploads(
         )
       }, UPLOAD_COMPLETION_TIMEOUT_MS)
       completionRef.current = {
+        expectedSessionId,
         resolve: finishResolve,
         reject: finishReject,
       }
@@ -256,13 +298,7 @@ export function useAudioUploads(
       if (snapshot.error) {
         throw new Error(snapshot.error)
       }
-      if (
-        !snapshot.desiredRecording ||
-        !snapshot.ownedRecording ||
-        snapshot.paused ||
-        !snapshot.ready ||
-        snapshot.connection !== 'connected'
-      ) {
+      if (!canStreamUploadPcm(snapshot)) {
         throw new Error('Соединение с сервером прервалось во время загрузки.')
       }
       const end = Math.min(sent + UPLOAD_CHUNK_BYTES, bytes.byteLength)
@@ -390,11 +426,7 @@ export function useAudioUploads(
       patchItem(item.id, { status: 'waiting', progress: 0.28 })
       await waitForSnapshot(
         socket,
-        (snapshot) =>
-          snapshot.error !== null ||
-          (snapshot.ready &&
-            !snapshot.desiredRecording &&
-            !snapshot.documentRecording),
+        (snapshot) => snapshot.error !== null || canStartUpload(snapshot),
         null,
         '',
         generation,
@@ -413,7 +445,10 @@ export function useAudioUploads(
       await waitForSnapshot(
         socket,
         (snapshot) =>
-          (snapshot.ownedRecording && !snapshot.paused) || snapshot.error !== null,
+          (snapshot.ownedRecording &&
+            !snapshot.ownedPaused &&
+            !snapshot.desiredPaused) ||
+          snapshot.error !== null,
         START_TIMEOUT_MS,
         'Сервер не начал приём аудиофайла вовремя.',
         generation,
@@ -541,6 +576,11 @@ export function useAudioUploads(
   function handleUploadComplete(event: UploadCompleteEvent): void {
     const pending = completionRef.current
     if (!pending) {
+      return
+    }
+    if (
+      !uploadCompletionMatchesSession(event, pending.expectedSessionId)
+    ) {
       return
     }
     completionRef.current = null

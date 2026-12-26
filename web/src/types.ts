@@ -81,6 +81,42 @@ export interface DocumentStateEvent {
   type: 'document_state'
   recording: boolean
   paused: boolean
+  active_sessions?: number
+  paused_sessions?: number
+}
+
+export interface ReadyEvent {
+  type: 'ready'
+  recording: boolean
+  paused?: boolean
+  active_sessions?: number
+  paused_sessions?: number
+  session_id?: number
+}
+
+export interface StateEvent {
+  type: 'state'
+  recording: boolean
+  paused: boolean
+  session_id?: number
+}
+
+export interface VadEvent {
+  type: 'vad'
+  speech: boolean
+  session_id?: number
+}
+
+export type DocumentChangedReason =
+  | 'metadata'
+  | 'manual_edit'
+  | 'restore'
+  | 'utterance_delete'
+
+export interface DocumentChangedEvent {
+  type: 'document_changed'
+  document_id: number
+  reason: DocumentChangedReason
 }
 
 export interface DocumentCreateRequest {
@@ -138,6 +174,7 @@ export interface LeaseOut {
   document_id: number
   active: boolean
   ttl_seconds: number
+  lease_token: string
 }
 
 export type StreamingMode = 'auto' | 'on' | 'off'

@@ -2108,6 +2108,8 @@ async def retry_failed_utterance(
     )
     if utterance is None:
         raise documents_service.UtteranceNotFoundError(utterance_id)
+    if documents_service.is_unapplied_manual_conflict(utterance):
+        raise UtteranceStateError("utterance_not_retryable")
     if utterance.status != "failed":
         raise UtteranceStateError("utterance_not_failed")
 

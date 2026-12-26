@@ -76,6 +76,12 @@ def clear_shared_state() -> Any:
     edit_leases.clear()
 
 
+def _acquire_lease(doc_id: int) -> str:
+    token, ttl = documents_service.edit_leases.acquire(doc_id)
+    assert ttl == documents_service.EDIT_LEASE_TTL_SECONDS
+    return token
+
+
 def _outcome(
     ops: Sequence[Operation],
     *,
@@ -373,6 +379,25 @@ async def test_duplicate_claim_is_noop(engine: Any) -> None:
         assert await try_claim_utterance(session, utterance_id) is False
         assert await claim_next_utterance(session, doc_id) is None
 
+    row = await _utterance(sm, utterance_id)
+    assert row is not None
+    assert row["status"] == "processing"
+
+
+async def test_concurrent_duplicate_claims_have_exactly_one_winner(
+    engine: Any,
+) -> None:
+    sm = _sessions()
+    doc_id, _ = await _create_document(sm)
+    utterance_id = await _enqueue(sm, doc_id, "raced claim")
+
+    async def attempt() -> bool:
+        async with sm() as session:
+            return await try_claim_utterance(session, utterance_id)
+
+    results = await asyncio.gather(*(attempt() for _ in range(4)))
+    assert results.count(True) == 1
+    assert results.count(False) == 3
     row = await _utterance(sm, utterance_id)
     assert row is not None
     assert row["status"] == "processing"
@@ -687,7 +712,7 @@ async def test_active_lease_defers_commit_until_expiry(
         lease_poll_interval=0.005,
     )
     try:
-        assert documents_service.edit_leases.acquire(doc_id) == 30.0
+        _acquire_lease(doc_id)
         await manager.startup()
         await _wait_status(sm, utterance_id, "processing")
         await asyncio.sleep(0.03)
@@ -721,7 +746,7 @@ async def test_lease_acquired_during_editor_postpones_commit_until_expiry(
         _recent: Sequence[str],
         _settings: LlmSettings,
     ) -> EditorOutcome:
-        documents_service.edit_leases.acquire(doc_id)
+        _acquire_lease(doc_id)
         lease_acquired.set()
         return _outcome([AppendOp(md="After lease")])
 
@@ -770,6 +795,7 @@ async def test_active_lease_before_commit_release_allows_progress(engine: Any) -
     doc_id, _ = await _create_document(sm)
     utterance_id = await _enqueue(sm, doc_id, "lease before commit")
     lease_acquired = asyncio.Event()
+    lease_token: str | None = None
 
     def handler(
         _blocks: Sequence[Block],
@@ -777,7 +803,8 @@ async def test_active_lease_before_commit_release_allows_progress(engine: Any) -
         _recent: Sequence[str],
         _settings: LlmSettings,
     ) -> EditorOutcome:
-        documents_service.edit_leases.acquire(doc_id)
+        nonlocal lease_token
+        lease_token = _acquire_lease(doc_id)
         lease_acquired.set()
         return _outcome([AppendOp(md="After release")])
 
@@ -804,7 +831,8 @@ async def test_active_lease_before_commit_release_allows_progress(engine: Any) -
             for event in early_events
         )
 
-        documents_service.edit_leases.release(doc_id)
+        assert lease_token is not None
+        assert documents_service.edit_leases.release(doc_id, lease_token)
         await _wait_event(
             wait_sub,
             lambda event: event["type"] == "utterance"
@@ -812,6 +840,62 @@ async def test_active_lease_before_commit_release_allows_progress(engine: Any) -
             and event["status"] == "applied",
         )
         assert len(editor.calls) == 1
+        assert len(await _versions_for_utterance(sm, utterance_id)) == 1
+    finally:
+        await manager.shutdown()
+
+
+async def test_two_leases_keep_worker_blocked_until_last_released(
+    engine: Any,
+) -> None:
+    sm = _sessions()
+    doc_id, _ = await _create_document(sm)
+    utterance_id = await _enqueue(sm, doc_id, "two leases")
+    leases_acquired = asyncio.Event()
+    lease_tokens: list[str] = []
+
+    def handler(
+        _blocks: Sequence[Block],
+        _replica: str,
+        _recent: Sequence[str],
+        _settings: LlmSettings,
+    ) -> EditorOutcome:
+        lease_tokens.append(_acquire_lease(doc_id))
+        lease_tokens.append(_acquire_lease(doc_id))
+        assert lease_tokens[0] != lease_tokens[1]
+        leases_acquired.set()
+        return _outcome([AppendOp(md="After two releases")])
+
+    editor = StubEditor(handler)
+    hub = Hub()
+    manager = WorkerManager(
+        sessionmaker=sm,
+        hub=hub,
+        editor=editor,
+        lease_poll_interval=0.005,
+    )
+    wait_sub = hub.subscribe(doc_id)
+    try:
+        await manager.startup()
+        await asyncio.wait_for(leases_acquired.wait(), timeout=3.0)
+        await asyncio.sleep(0.03)
+        assert len(lease_tokens) == 2
+        assert await _versions_for_utterance(sm, utterance_id) == []
+
+        assert documents_service.edit_leases.release(doc_id, lease_tokens[0])
+        assert documents_service.is_edit_lease_active(doc_id)
+        await asyncio.sleep(0.03)
+        assert await _versions_for_utterance(sm, utterance_id) == []
+        assert await _version_count(sm, doc_id) == 1
+
+        assert documents_service.edit_leases.release(doc_id, lease_tokens[1])
+        assert not documents_service.is_edit_lease_active(doc_id)
+        await _wait_event(
+            wait_sub,
+            lambda event: event["type"] == "utterance"
+            and event["id"] == utterance_id
+            and event["status"] == "applied",
+        )
         assert len(await _versions_for_utterance(sm, utterance_id)) == 1
     finally:
         await manager.shutdown()
@@ -855,7 +939,7 @@ async def test_lease_recheck_postpones_rebased_commit(
                     ops,
                 )
             except documents_service.HeadMovedError:
-                documents_service.edit_leases.acquire(doc_id)
+                _acquire_lease(doc_id)
                 lease_acquired.set()
                 raise
         return await real_commit(

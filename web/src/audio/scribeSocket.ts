@@ -11,6 +11,8 @@ import {
   type ConnectionState,
 } from '../store'
 import type {
+  DocumentChangedEvent,
+  DocumentChangedReason,
   DocumentDetailOut,
   DocumentStateEvent,
   UtteranceOut,
@@ -27,6 +29,12 @@ const WS_OPEN = 1
 const MAX_IMMEDIATE_DIRTY_RESYNCS = 3
 const RESYNC_ERROR_MESSAGE =
   'Не удалось обновить документ. Проверьте соединение.'
+const DOCUMENT_CHANGED_REASONS: ReadonlySet<string> = new Set([
+  'metadata',
+  'manual_edit',
+  'restore',
+  'utterance_delete',
+])
 const TERMINAL_CLOSE_MESSAGES = new Map<number, string>([
   [4401, 'Сессия истекла. Войдите заново.'],
   [4403, 'Доступ к документу запрещён сервером (недопустимый источник).'],
@@ -71,11 +79,16 @@ export interface ScribeSocketSnapshot {
   inputSource: 'microphone' | 'file'
   documentRecording: boolean
   documentPaused: boolean
+  activeSessions: number
+  pausedSessions: number
   ownedRecording: boolean
+  ownedPaused: boolean
+  sessionId: number | null
   paused: boolean
   desiredRecording: boolean
   desiredPaused: boolean
   starting: boolean
+  stopPending: boolean
   speech: boolean
   lostBytes: number
   lostSeconds: number
@@ -86,6 +99,7 @@ export interface ScribeSocketSnapshot {
 export interface UploadCompleteEvent {
   type: 'upload_complete'
   utteranceIds: number[]
+  sessionId?: number
 }
 
 export interface ScribeSocketOptions {
@@ -135,6 +149,95 @@ export function parseServerMessage(data: unknown): ServerEvent | null {
     return record as ServerEvent
   } catch {
     return null
+  }
+}
+
+interface AggregateDocumentState {
+  recording: boolean
+  paused: boolean
+  activeSessions: number
+  pausedSessions: number
+}
+
+function parseOptionalSessionId(
+  event: ServerEvent,
+): { ok: true; value: number | null } | { ok: false } {
+  const raw = event.session_id
+  if (raw === undefined) {
+    return { ok: true, value: null }
+  }
+  if (typeof raw !== 'number' || !Number.isInteger(raw) || raw <= 0) {
+    return { ok: false }
+  }
+  return { ok: true, value: raw }
+}
+
+function parseOptionalCount(
+  raw: unknown,
+): { ok: true; value: number | undefined } | { ok: false } {
+  if (raw === undefined) {
+    return { ok: true, value: undefined }
+  }
+  if (
+    typeof raw !== 'number' ||
+    !Number.isInteger(raw) ||
+    raw < 0
+  ) {
+    return { ok: false }
+  }
+  return { ok: true, value: raw === 0 ? 0 : raw }
+}
+
+function parseAggregateDocumentState(
+  event: ServerEvent,
+  requirePaused: boolean,
+): AggregateDocumentState | null {
+  const recording = event.recording
+  const paused = event.paused
+  if (typeof recording !== 'boolean') {
+    return null
+  }
+  if (
+    paused === undefined
+      ? requirePaused
+      : typeof paused !== 'boolean'
+  ) {
+    return null
+  }
+  const pausedInput = paused === true
+  const activeParsed = parseOptionalCount(event.active_sessions)
+  const pausedParsed = parseOptionalCount(event.paused_sessions)
+  if (!activeParsed.ok || !pausedParsed.ok) {
+    return null
+  }
+  const activeSessions =
+    activeParsed.value === undefined
+      ? recording
+        ? 1
+        : 0
+      : activeParsed.value
+  const pausedSessions =
+    pausedParsed.value === undefined
+      ? recording && pausedInput
+        ? activeSessions
+        : 0
+      : pausedParsed.value
+  if (!recording || activeSessions <= 0) {
+    return {
+      recording: false,
+      paused: false,
+      activeSessions,
+      pausedSessions: 0,
+    }
+  }
+  if (pausedSessions > activeSessions) {
+    return null
+  }
+  return {
+    recording: true,
+    paused: pausedSessions >= activeSessions,
+    activeSessions,
+    pausedSessions,
   }
 }
 
@@ -240,6 +343,25 @@ interface VersionNotification {
   utteranceId: number | null
 }
 
+function parseDocumentChangedEvent(
+  event: ServerEvent,
+): DocumentChangedEvent | null {
+  const { document_id: documentId, reason } = event
+  if (
+    typeof documentId !== 'number' ||
+    !Number.isFinite(documentId) ||
+    typeof reason !== 'string' ||
+    !DOCUMENT_CHANGED_REASONS.has(reason)
+  ) {
+    return null
+  }
+  return {
+    type: 'document_changed',
+    document_id: documentId,
+    reason: reason as DocumentChangedReason,
+  }
+}
+
 function parseVersionNotification(
   event: ServerEvent,
 ): VersionNotification | null {
@@ -268,6 +390,10 @@ export function describeSocketError(code: string): string {
       return 'Документ уже записывается в другом окне. Подождите или остановите запись там.'
     case 'already_recording':
       return 'Запись уже запущена. Остановите её перед новым запуском.'
+    case 'recording_session_limit_reached':
+      return 'Достигнут лимит одновременных записей документа. Подождите или остановите другую запись.'
+    case 'invalid_session':
+      return 'Сессия записи недействительна. Запустите запись заново.'
     case 'invalid_start':
       return 'Сервер отклонил параметры записи.'
     case 'recording_unavailable':
@@ -644,8 +770,12 @@ export class ScribeSocket {
   private ready = false
   private documentRecording = false
   private documentPaused = false
+  private activeSessions = 0
+  private pausedSessions = 0
   private serverRecording = false
   private serverPaused = false
+  private sessionId: number | null = null
+  private pendingUploadSessionId: number | null = null
   private desiredRecording = false
   private desiredPaused = false
   private starting = false
@@ -737,11 +867,17 @@ export class ScribeSocket {
   }
 
   async start(): Promise<void> {
-    if (this.disposed || this.desiredRecording) {
+    if (
+      this.disposed ||
+      this.desiredRecording ||
+      this.serverRecording ||
+      this.stopPending
+    ) {
       return
     }
     this.startSource = 'microphone'
     this.startExpectedBytes = null
+    this.sessionId = null
     this.desiredRecording = true
     this.desiredPaused = false
     this.lostBytes = 0
@@ -797,9 +933,15 @@ export class ScribeSocket {
   }
 
   startExternal(expectedBytes?: number): boolean {
-    if (this.disposed || this.desiredRecording) {
+    if (
+      this.disposed ||
+      this.desiredRecording ||
+      this.serverRecording ||
+      this.stopPending
+    ) {
       return false
     }
+    this.sessionId = null
     this.startSource = 'file'
     this.startExpectedBytes =
       typeof expectedBytes === 'number' &&
@@ -869,7 +1011,6 @@ export class ScribeSocket {
     if (this.disposed) {
       return
     }
-    const owned = this.serverRecording
     this.desiredRecording = false
     this.desiredPaused = false
     this.speech = false
@@ -881,16 +1022,13 @@ export class ScribeSocket {
     this.clearPending(false)
     this.serverRecording = false
     this.serverPaused = false
-    if (owned) {
-      this.documentRecording = false
-      this.documentPaused = false
-    }
     this.startPending = false
     this.pausePending = false
     this.resumePending = false
     if (this.ready && this.isOpen() && !this.stopPending) {
       this.requestStop()
     }
+    this.sessionId = null
     this.notify()
   }
 
@@ -960,8 +1098,12 @@ export class ScribeSocket {
     this.ready = false
     this.documentRecording = false
     this.documentPaused = false
+    this.activeSessions = 0
+    this.pausedSessions = 0
     this.serverRecording = false
     this.serverPaused = false
+    this.sessionId = null
+    this.pendingUploadSessionId = null
     this.desiredRecording = false
     this.desiredPaused = false
     this.starting = false
@@ -996,11 +1138,16 @@ export class ScribeSocket {
       inputSource: this.startSource,
       documentRecording: this.documentRecording,
       documentPaused: this.documentRecording ? this.documentPaused : false,
+      activeSessions: this.activeSessions,
+      pausedSessions: this.pausedSessions,
       ownedRecording: this.serverRecording,
+      ownedPaused: this.serverPaused,
+      sessionId: this.sessionId,
       paused: this.documentRecording ? this.documentPaused : false,
       desiredRecording: this.desiredRecording,
       desiredPaused: this.desiredPaused,
       starting: this.starting,
+      stopPending: this.stopPending,
       speech: this.speech,
       lostBytes: this.lostBytes,
       lostSeconds: this.lostBytes / PCM_BYTES_PER_SECOND,
@@ -1095,8 +1242,12 @@ export class ScribeSocket {
     this.ready = false
     this.documentRecording = false
     this.documentPaused = false
+    this.activeSessions = 0
+    this.pausedSessions = 0
     this.serverRecording = false
     this.serverPaused = false
+    this.sessionId = null
+    this.pendingUploadSessionId = null
     this.speech = false
     this.startPending = false
     this.pausePending = false
@@ -1137,8 +1288,12 @@ export class ScribeSocket {
     this.ready = false
     this.documentRecording = false
     this.documentPaused = false
+    this.activeSessions = 0
+    this.pausedSessions = 0
     this.serverRecording = false
     this.serverPaused = false
+    this.sessionId = null
+    this.pendingUploadSessionId = null
     this.speech = false
     this.startPending = false
     this.pausePending = false
@@ -1275,25 +1430,33 @@ export class ScribeSocket {
     this.startPending = this.sendControl(message)
   }
 
+  private controlMessage(type: string): Record<string, unknown> {
+    const message: Record<string, unknown> = { type }
+    if (this.sessionId !== null) {
+      message.session_id = this.sessionId
+    }
+    return message
+  }
+
   private requestPause(): void {
     if (this.pausePending) {
       return
     }
-    this.pausePending = this.sendControl({ type: 'pause' })
+    this.pausePending = this.sendControl(this.controlMessage('pause'))
   }
 
   private requestResume(): void {
     if (this.resumePending) {
       return
     }
-    this.resumePending = this.sendControl({ type: 'resume' })
+    this.resumePending = this.sendControl(this.controlMessage('resume'))
   }
 
   private requestStop(): void {
     if (this.stopPending) {
       return
     }
-    this.stopPending = this.sendControl({ type: 'stop' })
+    this.stopPending = this.sendControl(this.controlMessage('stop'))
   }
 
   private handleMessage(ws: WebSocketLike, data: unknown): void {
@@ -1313,6 +1476,9 @@ export class ScribeSocket {
         break
       case 'document_state':
         this.handleDocumentState(event)
+        break
+      case 'document_changed':
+        this.handleDocumentChanged(event)
         break
       case 'vad':
         this.handleVad(event)
@@ -1335,14 +1501,22 @@ export class ScribeSocket {
   }
 
   private handleReady(event: ServerEvent): void {
+    const aggregate = parseAggregateDocumentState(event, false)
+    const parsedSession = parseOptionalSessionId(event)
+    if (!aggregate || !parsedSession.ok) {
+      return
+    }
     this.ready = true
     this.connection = 'connected'
     this.reconnectAttempt = 0
     this.serverRecording = false
     this.serverPaused = false
-    this.documentRecording = event.recording === true
-    this.documentPaused =
-      this.documentRecording && event.paused === true
+    this.sessionId = null
+    this.pendingUploadSessionId = null
+    this.documentRecording = aggregate.recording
+    this.documentPaused = aggregate.paused
+    this.activeSessions = aggregate.activeSessions
+    this.pausedSessions = aggregate.pausedSessions
     this.startPending = false
     this.pausePending = false
     this.resumePending = false
@@ -1362,12 +1536,21 @@ export class ScribeSocket {
     if (typeof recording !== 'boolean' || typeof paused !== 'boolean') {
       return
     }
+    const parsedSession = parseOptionalSessionId(event)
+    if (!parsedSession.ok) {
+      return
+    }
+    const incomingSessionId = parsedSession.value
     if (recording) {
       const wasRecording = this.serverRecording
       this.serverRecording = true
       this.serverPaused = paused
-      this.documentRecording = true
-      this.documentPaused = paused
+      if (incomingSessionId !== null) {
+        this.sessionId = incomingSessionId
+      }
+      if (this.startSource === 'file' && this.sessionId !== null) {
+        this.pendingUploadSessionId = this.sessionId
+      }
       this.startPending = false
       this.pausePending = false
       this.resumePending = false
@@ -1390,8 +1573,7 @@ export class ScribeSocket {
     const wasRecording = this.serverRecording
     this.serverRecording = false
     this.serverPaused = false
-    this.documentRecording = false
-    this.documentPaused = false
+    this.sessionId = null
     this.startPending = false
     this.pausePending = false
     this.resumePending = false
@@ -1404,30 +1586,57 @@ export class ScribeSocket {
   }
 
   private handleDocumentState(event: ServerEvent): void {
-    const recording = event.recording
-    const paused = event.paused
-    if (typeof recording !== 'boolean' || typeof paused !== 'boolean') {
+    const aggregate = parseAggregateDocumentState(event, true)
+    const parsedSession = parseOptionalSessionId(event)
+    if (!aggregate || !parsedSession.ok) {
       return
     }
     const state: DocumentStateEvent = {
       type: 'document_state',
-      recording,
-      paused: recording && paused,
+      recording: aggregate.recording,
+      paused: aggregate.paused,
+      active_sessions: aggregate.activeSessions,
+      paused_sessions: aggregate.pausedSessions,
     }
     if (
       this.documentRecording === state.recording &&
-      this.documentPaused === state.paused
+      this.documentPaused === state.paused &&
+      this.activeSessions === aggregate.activeSessions &&
+      this.pausedSessions === aggregate.pausedSessions
     ) {
       return
     }
     this.documentRecording = state.recording
     this.documentPaused = state.paused
+    this.activeSessions = aggregate.activeSessions
+    this.pausedSessions = aggregate.pausedSessions
     this.notify()
+  }
+
+  private handleDocumentChanged(event: ServerEvent): void {
+    const changed = parseDocumentChangedEvent(event)
+    if (!changed || changed.document_id !== this.documentId) {
+      return
+    }
+    this.documentGeneration += 1
+    void this.triggerResync()
   }
 
   private handleVad(event: ServerEvent): void {
     if (typeof event.speech !== 'boolean') {
       return
+    }
+    const parsedSession = parseOptionalSessionId(event)
+    if (!parsedSession.ok) {
+      return
+    }
+    if (parsedSession.value !== null) {
+      if (
+        this.sessionId === null ||
+        parsedSession.value !== this.sessionId
+      ) {
+        return
+      }
     }
     if (this.speech === event.speech) {
       return
@@ -1438,11 +1647,38 @@ export class ScribeSocket {
 
   private handleServerError(event: ServerEvent): void {
     const code = typeof event.code === 'string' ? event.code : 'unknown'
-    if (code === 'not_recording') {
+    const parsedErrorSession = parseOptionalSessionId(event)
+    if (!parsedErrorSession.ok) {
+      return
+    }
+    if (
+      parsedErrorSession.value !== null &&
+      this.sessionId !== null &&
+      parsedErrorSession.value !== this.sessionId
+    ) {
+      return
+    }
+    if (code === 'not_recording' || code === 'invalid_session') {
+      this.sessionId = null
+      this.serverRecording = false
+      this.serverPaused = false
       this.pausePending = false
       this.resumePending = false
       this.stopPending = false
-      return
+      if (code === 'not_recording') {
+        this.notify()
+        return
+      }
+      this.desiredRecording = false
+      this.desiredPaused = false
+      this.starting = false
+      this.speech = false
+      this.startPending = false
+      this.clearPending(false)
+      this.captureToken += 1
+      const capture = this.capture
+      this.capture = null
+      safeStopCapture(capture)
     }
     this.errorCode = code
     this.error = describeSocketError(code)
@@ -1452,6 +1688,7 @@ export class ScribeSocket {
       'invalid_start',
       'recording_unavailable',
       'document_not_found',
+      'recording_session_limit_reached',
     ])
     const fatalUploadCodes = new Set(['upload_too_large', 'invalid_audio'])
     if (
@@ -1479,8 +1716,18 @@ export class ScribeSocket {
   }
 
   private handleUploadComplete(event: ServerEvent): void {
-    if (!this.onUploadComplete) {
+    const parsedSession = parseOptionalSessionId(event)
+    if (!parsedSession.ok) {
       return
+    }
+    const sessionId = parsedSession.value
+    if (sessionId !== null) {
+      if (
+        this.pendingUploadSessionId === null ||
+        sessionId !== this.pendingUploadSessionId
+      ) {
+        return
+      }
     }
     const rawIds = event.utterance_ids
     const utteranceIds = Array.isArray(rawIds)
@@ -1489,10 +1736,18 @@ export class ScribeSocket {
             typeof value === 'number' && Number.isFinite(value),
         )
       : []
-    this.onUploadComplete({
+    this.pendingUploadSessionId = null
+    if (!this.onUploadComplete) {
+      return
+    }
+    const completion: UploadCompleteEvent = {
       type: 'upload_complete',
       utteranceIds,
-    })
+    }
+    if (sessionId !== null) {
+      completion.sessionId = sessionId
+    }
+    this.onUploadComplete(completion)
   }
 
   private handleUtterance(event: ServerEvent): void {

@@ -56,6 +56,11 @@ interface RenameTarget {
   id: number
 }
 
+interface OpenMenu {
+  key: string
+  anchor: HTMLButtonElement
+}
+
 function formatTimestamp(value: string): string {
   const date = new Date(value)
   if (Number.isNaN(date.getTime())) {
@@ -116,7 +121,7 @@ export function DocList({ open, onClose }: DocListProps) {
   const [busy, setBusy] = useState(false)
   const [actionError, setActionError] = useState<string | null>(null)
   const [confirmingDelete, setConfirmingDelete] = useState<RenameTarget | null>(null)
-  const [menuKey, setMenuKey] = useState<string | null>(null)
+  const [openMenu, setOpenMenu] = useState<OpenMenu | null>(null)
   const [renaming, setRenaming] = useState<RenameTarget | null>(null)
   const [renameDraft, setRenameDraft] = useState('')
   const [renameError, setRenameError] = useState<string | null>(null)
@@ -147,7 +152,7 @@ export function DocList({ open, onClose }: DocListProps) {
     }
     setActionError(null)
     setConfirmingDelete(null)
-    setMenuKey(null)
+    setOpenMenu(null)
     setRenaming(null)
     setRenameError(null)
     setRenamingBusy(false)
@@ -169,7 +174,7 @@ export function DocList({ open, onClose }: DocListProps) {
         event.key === 'Escape' &&
         !busy &&
         confirmingDelete === null &&
-        menuKey === null &&
+        openMenu === null &&
         renaming === null
       ) {
         onClose()
@@ -177,7 +182,7 @@ export function DocList({ open, onClose }: DocListProps) {
     }
     window.addEventListener('keydown', handleKeyDown)
     return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [open, busy, confirmingDelete, menuKey, renaming, onClose])
+  }, [open, busy, confirmingDelete, openMenu, renaming, onClose])
 
   if (!open) {
     return null
@@ -252,7 +257,7 @@ export function DocList({ open, onClose }: DocListProps) {
   }
 
   function beginRename(target: RenameTarget, currentLabel: string): void {
-    setMenuKey(null)
+    setOpenMenu(null)
     setRenaming(target)
     setRenameDraft(currentLabel)
     setRenameError(null)
@@ -639,7 +644,7 @@ export function DocList({ open, onClose }: DocListProps) {
           <ul className="doc-list">
             {visibleItems.map((item) => {
               const key = itemKey(item)
-              const isMenuOpen = menuKey === key
+              const isMenuOpen = openMenu?.key === key
               const isRenaming =
                 renaming !== null &&
                 renaming.kind === item.kind &&
@@ -729,15 +734,22 @@ export function DocList({ open, onClose }: DocListProps) {
                         aria-label={`Меню папки «${folder.name}»`}
                         aria-haspopup="menu"
                         aria-expanded={isMenuOpen}
-                        onClick={() => setMenuKey(isMenuOpen ? null : key)}
+                        onClick={(event) =>
+                          setOpenMenu(
+                            isMenuOpen
+                              ? null
+                              : { key, anchor: event.currentTarget },
+                          )
+                        }
                         disabled={busy}
                       >
                         <Icon name="dots" />
                       </button>
                       {isMenuOpen && (
                         <DocListMenu
+                          anchor={openMenu.anchor}
                           items={menuItemsFor(item)}
-                          onClose={() => setMenuKey(null)}
+                          onClose={() => setOpenMenu(null)}
                         />
                       )}
                     </div>
@@ -843,15 +855,22 @@ export function DocList({ open, onClose }: DocListProps) {
                       aria-label={`Меню документа «${label}»`}
                       aria-haspopup="menu"
                       aria-expanded={isMenuOpen}
-                      onClick={() => setMenuKey(isMenuOpen ? null : key)}
+                      onClick={(event) =>
+                        setOpenMenu(
+                          isMenuOpen
+                            ? null
+                            : { key, anchor: event.currentTarget },
+                        )
+                      }
                       disabled={busy}
                     >
                       <Icon name="dots" />
                     </button>
                     {isMenuOpen && (
                       <DocListMenu
+                        anchor={openMenu.anchor}
                         items={menuItemsFor(item)}
-                        onClose={() => setMenuKey(null)}
+                        onClose={() => setOpenMenu(null)}
                       />
                     )}
                   </div>

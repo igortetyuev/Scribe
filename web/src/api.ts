@@ -40,8 +40,11 @@ export class ApiError extends Error {
 export interface ApiRequestOptions {
   method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'
   body?: unknown
+  headers?: Record<string, string>
   signal?: AbortSignal
 }
+
+export const EDIT_LEASE_TOKEN_HEADER = 'X-Scribe-Edit-Lease-Token'
 
 export function withBasePath(
   path: string,
@@ -84,6 +87,9 @@ const ERROR_MESSAGES: Record<string, string> = {
   invalid_folder_name: 'Название папки содержит недопустимые символы.',
   invalid_folder: 'Указана несуществующая папка.',
   empty_patch: 'Нет изменений для сохранения.',
+  edit_lease_not_active: 'Блокировка редактирования больше не активна.',
+  too_many_edit_leases:
+    'Слишком много активных блокировок редактирования. Закройте лишние вкладки.',
   invalid_api_key: 'Некорректный ключ API.',
   secret_key_not_configured:
     'Сервер не настроен для хранения ключей (не задан SCRIBE_SECRET_KEY).',
@@ -185,6 +191,11 @@ async function requestRaw(
   const method = options.method ?? 'GET'
   const headers = new Headers()
   headers.set('X-Scribe', '1')
+  if (options.headers) {
+    for (const [name, value] of Object.entries(options.headers)) {
+      headers.set(name, value)
+    }
+  }
   if (method === 'POST' || method === 'PUT' || method === 'PATCH') {
     headers.set('Content-Type', 'application/json')
   }
@@ -450,17 +461,29 @@ export async function reprocessDocument(
 
 export async function createEditLease(
   documentId: number,
+  leaseToken?: string,
   signal?: AbortSignal,
 ): Promise<LeaseOut> {
+  const headers =
+    leaseToken === undefined
+      ? undefined
+      : { [EDIT_LEASE_TOKEN_HEADER]: leaseToken }
   return apiFetch<LeaseOut>(`/api/documents/${documentId}/edit-lease`, {
     method: 'POST',
+    headers,
     signal,
   })
 }
 
-export async function deleteEditLease(documentId: number): Promise<void> {
+export async function deleteEditLease(
+  documentId: number,
+  leaseToken: string,
+  signal?: AbortSignal,
+): Promise<void> {
   await apiFetch<void>(`/api/documents/${documentId}/edit-lease`, {
     method: 'DELETE',
+    headers: { [EDIT_LEASE_TOKEN_HEADER]: leaseToken },
+    signal,
   })
 }
 

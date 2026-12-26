@@ -5,10 +5,13 @@ import {
   changePassword,
   checkSemantic,
   copyDocument,
+  createEditLease,
   createFolder,
   createTextUtterance,
+  deleteEditLease,
   deleteFolder,
   deleteUtterance,
+  EDIT_LEASE_TOKEN_HEADER,
   describeApiError,
   fetchCurrentUser,
   listFolders,
@@ -476,6 +479,109 @@ describe('auth API request shapes', () => {
     ).rejects.toBeInstanceOf(ApiError)
     expect(calls).toEqual(['handler'])
   })
+})
+
+describe('edit lease API request shapes', () => {
+  const lease = {
+    document_id: 42,
+    active: true,
+    ttl_seconds: 30,
+    lease_token: 'Exact-Case_Token-123',
+  }
+
+  it('acquires tokenlessly via POST without the lease token header', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify(lease), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+
+    const result = await createEditLease(42)
+
+    expect(result).toEqual(lease)
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit]
+    expect(url).toBe(withBasePath('/api/documents/42/edit-lease'))
+    expect(init.method).toBe('POST')
+    expect(init.body).toBeUndefined()
+    const headers = new Headers(init.headers)
+    expect(headers.get('X-Scribe')).toBe('1')
+    expect(headers.get('Content-Type')).toBe('application/json')
+    expect(headers.get(EDIT_LEASE_TOKEN_HEADER)).toBeNull()
+  })
+
+  it('sends the exact heartbeat token via X-Scribe-Edit-Lease-Token', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify(lease), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    const signal = new AbortController().signal
+
+    await createEditLease(42, lease.lease_token, signal)
+
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit]
+    expect(url).toBe(withBasePath('/api/documents/42/edit-lease'))
+    expect(init.method).toBe('POST')
+    expect(init.body).toBeUndefined()
+    expect(init.signal).toBe(signal)
+    const headers = new Headers(init.headers)
+    expect(EDIT_LEASE_TOKEN_HEADER).toBe('X-Scribe-Edit-Lease-Token')
+    expect(headers.get('X-Scribe-Edit-Lease-Token')).toBe(lease.lease_token)
+    expect(headers.get('X-Scribe-Edit-Lease-Token')).toBe(
+      'Exact-Case_Token-123',
+    )
+  })
+
+  it('sends the empty heartbeat token header instead of acquiring', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify(lease), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+
+    await createEditLease(42, '')
+
+    const [, init] = fetchMock.mock.calls[0] as [string, RequestInit]
+    const headers = new Headers(init.headers)
+    expect(headers.has('X-Scribe-Edit-Lease-Token')).toBe(true)
+    expect(headers.get('X-Scribe-Edit-Lease-Token')).toBe('')
+  })
+
+  it('releases with the exact token header via DELETE', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response(null, { status: 204 }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(deleteEditLease(42, lease.lease_token)).resolves.toBeUndefined()
+
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit]
+    expect(url).toBe(withBasePath('/api/documents/42/edit-lease'))
+    expect(init.method).toBe('DELETE')
+    expect(init.body).toBeUndefined()
+    const headers = new Headers(init.headers)
+    expect(headers.get('X-Scribe')).toBe('1')
+    expect(headers.get('Content-Type')).toBeNull()
+    expect(headers.get('X-Scribe-Edit-Lease-Token')).toBe(lease.lease_token)
+  })
+})
+
+describe('edit lease error mapping', () => {
+  it.each(['edit_lease_not_active', 'too_many_edit_leases'])(
+    'maps %s to a localized message without leaking raw body or code',
+    (code) => {
+      const rawBody = 'internal backend detail that must not leak'
+      const err = new ApiError(409, rawBody, code)
+      const displayed = describeApiError(err)
+      expect(displayed).not.toBe(code)
+      expect(displayed).not.toContain(rawBody)
+      expect(displayed).toMatch(/[а-яА-Я]/)
+    },
+  )
 })
 
 describe('checkSemantic', () => {

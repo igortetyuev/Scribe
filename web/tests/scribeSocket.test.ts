@@ -474,6 +474,218 @@ describe('scribeSocket reducer and protocol manager', () => {
     harness.manager.dispose()
   })
 
+  it('resyncs the full document on a valid current-document document_changed event', async () => {
+    setCurrentDocument(makeDetail(1, [makeVersion(5, 5)]))
+    const resyncRequests: Array<Deferred<DocumentDetailOut>> = []
+    let fetchVersionCalls = 0
+    const harness = createHarness({
+      fetchVersion: async () => {
+        fetchVersionCalls += 1
+        throw new Error('unexpected fetchVersion')
+      },
+      resyncDocument: () => {
+        const deferred = createDeferred<DocumentDetailOut>()
+        resyncRequests.push(deferred)
+        return deferred.promise
+      },
+    })
+    const socket = harness.connectReady()
+    await flushMicrotasks()
+    expect(resyncRequests).toHaveLength(1)
+    resyncRequests[0]!.resolve(makeDetail(1, [makeVersion(5, 5)]))
+    await flushMicrotasks()
+
+    socket.json({
+      type: 'document_changed',
+      document_id: 1,
+      reason: 'manual_edit',
+    })
+    await flushMicrotasks()
+    expect(resyncRequests).toHaveLength(2)
+    expect(fetchVersionCalls).toBe(0)
+
+    resyncRequests[1]!.resolve(
+      makeDetail(1, [makeVersion(5, 5), makeVersion(6, 6)]),
+    )
+    await flushMicrotasks()
+    expect(currentDocument.get()?.versions.map((item) => item.seq)).toEqual([
+      5, 6,
+    ])
+    expect(fetchVersionCalls).toBe(0)
+    harness.manager.dispose()
+  })
+
+  it('ignores malformed and wrong-document document_changed events', async () => {
+    setCurrentDocument(makeDetail(1, [makeVersion(5, 5)]))
+    let resyncCalls = 0
+    const harness = createHarness({
+      resyncDocument: async () => {
+        resyncCalls += 1
+      },
+    })
+    const socket = harness.connectReady()
+    await flushMicrotasks()
+    expect(resyncCalls).toBe(1)
+
+    expect(() => {
+      socket.message('not json')
+      socket.message('null')
+      socket.message('[]')
+      socket.message('123')
+      socket.message('"document_changed"')
+      socket.message(
+        '{"type":"document_changed","document_id":1e999,"reason":"manual_edit"}',
+      )
+      socket.json({ type: 'document_changed', reason: 'manual_edit' })
+      socket.json({
+        type: 'document_changed',
+        document_id: null,
+        reason: 'manual_edit',
+      })
+      socket.json({
+        type: 'document_changed',
+        document_id: '1',
+        reason: 'manual_edit',
+      })
+      socket.json({
+        type: 'document_changed',
+        document_id: 2,
+        reason: 'manual_edit',
+      })
+      socket.json({
+        type: 'document_changed',
+        document_id: 1.5,
+        reason: 'manual_edit',
+      })
+      socket.json({ type: 'document_changed', document_id: 1 })
+      socket.json({
+        type: 'document_changed',
+        document_id: 1,
+        reason: 'unknown_reason',
+      })
+      socket.json({
+        type: 'document_changed',
+        document_id: 1,
+        reason: 42,
+      })
+    }).not.toThrow()
+    await flushMicrotasks()
+    expect(resyncCalls).toBe(1)
+    harness.manager.dispose()
+  })
+
+  it('coalesces rapid duplicate document_changed events into bounded resyncs', async () => {
+    setCurrentDocument(makeDetail(1, [makeVersion(5, 5)]))
+    const resyncRequests: Array<Deferred<DocumentDetailOut>> = []
+    const harness = createHarness({
+      resyncDocument: () => {
+        const deferred = createDeferred<DocumentDetailOut>()
+        resyncRequests.push(deferred)
+        return deferred.promise
+      },
+    })
+    const socket = harness.connectReady()
+    await flushMicrotasks()
+    expect(resyncRequests).toHaveLength(1)
+    resyncRequests[0]!.resolve(makeDetail(1, [makeVersion(5, 5)]))
+    await flushMicrotasks()
+
+    for (let index = 0; index < 20; index += 1) {
+      socket.json({
+        type: 'document_changed',
+        document_id: 1,
+        reason: 'manual_edit',
+      })
+    }
+    await flushMicrotasks()
+    expect(resyncRequests).toHaveLength(2)
+
+    resyncRequests[1]!.resolve(makeDetail(1, [makeVersion(5, 5)]))
+    await flushMicrotasks()
+    expect(resyncRequests).toHaveLength(3)
+
+    resyncRequests[2]!.resolve(
+      makeDetail(1, [makeVersion(5, 5), makeVersion(6, 6)]),
+    )
+    await flushMicrotasks()
+    expect(currentDocument.get()?.versions.map((item) => item.seq)).toEqual([
+      5, 6,
+    ])
+    expect(harness.clock.pending()).toHaveLength(0)
+    harness.manager.dispose()
+  })
+
+  it('invalidates an in-flight resync when document_changed arrives and reconciles fresh state', async () => {
+    const initialUtterance = makeUtterance({
+      id: 1,
+      seq: 1,
+      status: 'pending',
+      text: 'initial',
+    })
+    setCurrentDocument(
+      makeDetail(1, [makeVersion(5, 5)], [initialUtterance]),
+    )
+    const resyncRequests: Array<Deferred<DocumentDetailOut>> = []
+    const harness = createHarness({
+      resyncDocument: () => {
+        const deferred = createDeferred<DocumentDetailOut>()
+        resyncRequests.push(deferred)
+        return deferred.promise
+      },
+    })
+    const socket = harness.connectReady()
+    await flushMicrotasks()
+    expect(resyncRequests).toHaveLength(1)
+
+    socket.json({
+      type: 'document_changed',
+      document_id: 1,
+      reason: 'manual_edit',
+    })
+    resyncRequests[0]!.resolve(
+      makeDetail(
+        1,
+        [makeVersion(5, 5)],
+        [
+          makeUtterance({
+            id: 1,
+            seq: 1,
+            status: 'applied',
+            text: 'stale',
+          }),
+        ],
+      ),
+    )
+    await flushMicrotasks()
+    expect(resyncRequests).toHaveLength(2)
+    expect(storeUtterances.get()[0]?.text).toBe('initial')
+    expect(currentDocument.get()?.versions.map((item) => item.seq)).toEqual([
+      5,
+    ])
+
+    resyncRequests[1]!.resolve(
+      makeDetail(
+        1,
+        [makeVersion(5, 5), makeVersion(6, 6)],
+        [
+          makeUtterance({
+            id: 1,
+            seq: 1,
+            status: 'applied',
+            text: 'fresh',
+          }),
+        ],
+      ),
+    )
+    await flushMicrotasks()
+    expect(currentDocument.get()?.versions.map((item) => item.seq)).toEqual([
+      5, 6,
+    ])
+    expect(storeUtterances.get()[0]?.text).toBe('fresh')
+    expect(harness.clock.pending()).toHaveLength(0)
+    harness.manager.dispose()
+  })
+
   it('invalidates an in-flight resync before a manual mutation starts', async () => {
     const pendingUtterance = makeUtterance({
       id: 1,
@@ -1063,14 +1275,28 @@ describe('scribeSocket reducer and protocol manager', () => {
     expect(socket.sentBinary()).toHaveLength(0)
     expect(harness.manager.getSnapshot().lostBytes).toBe(6400)
 
-    // Only the owner-only state confirmation grants PCM authorization.
+    // Only the owner-only state confirmation grants PCM authorization, and it
+    // must not rewrite aggregate document state.
     socket.json({ type: 'state', recording: true, paused: false })
     snapshot = harness.manager.getSnapshot()
     expect(snapshot.ownedRecording).toBe(true)
+    expect(snapshot.ownedPaused).toBe(false)
     expect(snapshot.documentRecording).toBe(true)
-    expect(snapshot.documentPaused).toBe(false)
+    expect(snapshot.documentPaused).toBe(true)
     harness.capture.emitBytes(3200)
     expect(socket.sentBinary()).toHaveLength(1)
+
+    socket.json({
+      type: 'document_state',
+      recording: true,
+      paused: false,
+      active_sessions: 1,
+      paused_sessions: 0,
+    })
+    snapshot = harness.manager.getSnapshot()
+    expect(snapshot.documentPaused).toBe(false)
+    expect(snapshot.paused).toBe(false)
+    expect(snapshot.ownedRecording).toBe(true)
     harness.manager.dispose()
   })
 
@@ -1430,6 +1656,439 @@ describe('scribeSocket reducer and protocol manager', () => {
     )
     harness.manager.dispose()
   })
+
+  it('derives legacy aggregate counts and accepts legacy owner state without a session id', async () => {
+    const harness = createHarness()
+    const socket = harness.connectReady()
+    let snapshot = harness.manager.getSnapshot()
+    expect(snapshot.activeSessions).toBe(0)
+    expect(snapshot.pausedSessions).toBe(0)
+
+    socket.json({ type: 'document_state', recording: true, paused: false })
+    snapshot = harness.manager.getSnapshot()
+    expect(snapshot.documentRecording).toBe(true)
+    expect(snapshot.documentPaused).toBe(false)
+    expect(snapshot.activeSessions).toBe(1)
+    expect(snapshot.pausedSessions).toBe(0)
+
+    socket.json({ type: 'document_state', recording: true, paused: true })
+    snapshot = harness.manager.getSnapshot()
+    expect(snapshot.documentPaused).toBe(true)
+    expect(snapshot.activeSessions).toBe(1)
+    expect(snapshot.pausedSessions).toBe(1)
+
+    await harness.manager.start()
+    socket.json({ type: 'state', recording: true, paused: false })
+    snapshot = harness.manager.getSnapshot()
+    expect(snapshot.ownedRecording).toBe(true)
+    expect(snapshot.sessionId).toBeNull()
+    harness.manager.pause()
+    expect(socket.sentJson().at(-1)).toEqual({ type: 'pause' })
+    harness.manager.dispose()
+  })
+
+  it('applies additive counts and distinguishes mixed pause from global pause', async () => {
+    const harness = createHarness()
+    harness.manager.connect()
+    const socket = harness.getSocket()
+    socket.open()
+    socket.json({
+      type: 'ready',
+      recording: true,
+      paused: false,
+      active_sessions: 2,
+      paused_sessions: 0,
+    })
+    let snapshot = harness.manager.getSnapshot()
+    expect(snapshot.recording).toBe(true)
+    expect(snapshot.documentPaused).toBe(false)
+    expect(snapshot.activeSessions).toBe(2)
+    expect(snapshot.pausedSessions).toBe(0)
+
+    socket.json({
+      type: 'document_state',
+      recording: true,
+      paused: false,
+      active_sessions: 2,
+      paused_sessions: 1,
+    })
+    snapshot = harness.manager.getSnapshot()
+    expect(snapshot.recording).toBe(true)
+    expect(snapshot.documentPaused).toBe(false)
+    expect(snapshot.paused).toBe(false)
+    expect(snapshot.activeSessions).toBe(2)
+    expect(snapshot.pausedSessions).toBe(1)
+    expect(recordingStateLabel(snapshot)).toBe('Идёт запись (другое окно)')
+    expect(recordingStateLabel(snapshot)).not.toContain('Пауза')
+
+    // Duplicate aggregate events are harmless.
+    socket.json({
+      type: 'document_state',
+      recording: true,
+      paused: false,
+      active_sessions: 2,
+      paused_sessions: 1,
+    })
+    expect(harness.manager.getSnapshot().activeSessions).toBe(2)
+    expect(harness.manager.getSnapshot().pausedSessions).toBe(1)
+
+    socket.json({
+      type: 'document_state',
+      recording: true,
+      paused: true,
+      active_sessions: 2,
+      paused_sessions: 2,
+    })
+    snapshot = harness.manager.getSnapshot()
+    expect(snapshot.documentPaused).toBe(true)
+    expect(snapshot.paused).toBe(true)
+    expect(snapshot.pausedSessions).toBe(2)
+    expect(recordingStateLabel(snapshot)).toBe('Пауза (другое окно)')
+    harness.manager.dispose()
+  })
+
+  it('keeps owner state separate from aggregate state across owner stop', async () => {
+    const harness = createHarness()
+    const socket = harness.connectReady()
+    await harness.manager.start()
+    socket.json({
+      type: 'state',
+      recording: true,
+      paused: false,
+      session_id: 11,
+    })
+    socket.json({
+      type: 'document_state',
+      recording: true,
+      paused: false,
+      active_sessions: 2,
+      paused_sessions: 0,
+    })
+    let snapshot = harness.manager.getSnapshot()
+    expect(snapshot.ownedRecording).toBe(true)
+    expect(snapshot.sessionId).toBe(11)
+    expect(snapshot.recording).toBe(true)
+    expect(snapshot.activeSessions).toBe(2)
+
+    harness.manager.stop()
+    snapshot = harness.manager.getSnapshot()
+    expect(snapshot.ownedRecording).toBe(false)
+    expect(snapshot.sessionId).toBeNull()
+    expect(snapshot.desiredRecording).toBe(false)
+    // Local stop must not clear aggregate document recording while another
+    // browser may still be recording.
+    expect(snapshot.recording).toBe(true)
+    expect(snapshot.documentRecording).toBe(true)
+    expect(snapshot.activeSessions).toBe(2)
+
+    socket.json({
+      type: 'state',
+      recording: false,
+      paused: false,
+      session_id: 11,
+    })
+    snapshot = harness.manager.getSnapshot()
+    expect(snapshot.ownedRecording).toBe(false)
+    expect(snapshot.recording).toBe(true)
+    expect(snapshot.activeSessions).toBe(2)
+
+    socket.json({
+      type: 'document_state',
+      recording: true,
+      paused: false,
+      active_sessions: 1,
+      paused_sessions: 0,
+    })
+    snapshot = harness.manager.getSnapshot()
+    expect(snapshot.recording).toBe(true)
+    expect(snapshot.activeSessions).toBe(1)
+    harness.manager.dispose()
+  })
+
+  it('rejects malformed optional aggregate counts and session fields without corrupting state', async () => {
+    const harness = createHarness()
+    const socket = harness.connectReady()
+    await harness.manager.start()
+    socket.json({
+      type: 'state',
+      recording: true,
+      paused: false,
+      session_id: 7,
+    })
+    socket.json({
+      type: 'document_state',
+      recording: true,
+      paused: false,
+      active_sessions: 2,
+      paused_sessions: 1,
+    })
+
+    const badValues: unknown[] = [
+      -1,
+      1.5,
+      '2',
+      true,
+      {},
+      null,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+    ]
+    expect(() => {
+      for (const bad of badValues) {
+        socket.json({
+          type: 'document_state',
+          recording: true,
+          paused: true,
+          active_sessions: bad,
+          paused_sessions: 0,
+        })
+        socket.json({
+          type: 'document_state',
+          recording: true,
+          paused: true,
+          active_sessions: 2,
+          paused_sessions: bad,
+        })
+        socket.json({
+          type: 'document_state',
+          recording: true,
+          paused: false,
+          active_sessions: 2,
+          paused_sessions: 1,
+          session_id: bad,
+        })
+        socket.json({
+          type: 'state',
+          recording: true,
+          paused: true,
+          session_id: bad,
+        })
+        socket.json({
+          type: 'state',
+          recording: false,
+          paused: false,
+          session_id: bad,
+        })
+        socket.json({ type: 'vad', speech: true, session_id: bad })
+      }
+      socket.json({
+        type: 'document_state',
+        recording: true,
+        paused: false,
+        active_sessions: 1,
+        paused_sessions: 2,
+      })
+    }).not.toThrow()
+
+    let snapshot = harness.manager.getSnapshot()
+    expect(snapshot.documentRecording).toBe(true)
+    expect(snapshot.documentPaused).toBe(false)
+    expect(snapshot.activeSessions).toBe(2)
+    expect(snapshot.pausedSessions).toBe(1)
+    expect(snapshot.ownedRecording).toBe(true)
+    expect(snapshot.ownedPaused).toBe(false)
+    expect(snapshot.sessionId).toBe(7)
+    expect(snapshot.speech).toBe(false)
+
+    socket.json({
+      type: 'document_state',
+      recording: true,
+      paused: false,
+      active_sessions: 0,
+      paused_sessions: 0,
+    })
+    snapshot = harness.manager.getSnapshot()
+    expect(snapshot.recording).toBe(false)
+    expect(snapshot.activeSessions).toBe(0)
+    expect(snapshot.pausedSessions).toBe(0)
+    harness.manager.dispose()
+  })
+
+  it('rejects malformed ready counts and accepts a later valid ready', async () => {
+    const harness = createHarness()
+    harness.manager.connect()
+    const socket = harness.getSocket()
+    socket.open()
+    socket.json({
+      type: 'ready',
+      recording: true,
+      active_sessions: '2',
+      paused_sessions: 0,
+    })
+    expect(harness.manager.getSnapshot().ready).toBe(false)
+    expect(harness.manager.getSnapshot().recording).toBe(false)
+
+    socket.json({
+      type: 'ready',
+      recording: true,
+      active_sessions: 1,
+      paused_sessions: 0,
+    })
+    expect(harness.manager.getSnapshot().ready).toBe(true)
+    expect(harness.manager.getSnapshot().activeSessions).toBe(1)
+    harness.manager.dispose()
+  })
+
+  it('includes the known session id in pause, resume, and stop control frames', async () => {
+    const harness = createHarness()
+    const socket = harness.connectReady()
+    await harness.manager.start()
+    socket.json({
+      type: 'state',
+      recording: true,
+      paused: false,
+      session_id: 42,
+    })
+    expect(harness.manager.getSnapshot().sessionId).toBe(42)
+
+    harness.manager.pause()
+    expect(socket.sentJson().at(-1)).toEqual({
+      type: 'pause',
+      session_id: 42,
+    })
+    socket.json({
+      type: 'state',
+      recording: true,
+      paused: true,
+      session_id: 42,
+    })
+    expect(harness.manager.getSnapshot().ownedPaused).toBe(true)
+
+    harness.manager.resume()
+    expect(socket.sentJson().at(-1)).toEqual({
+      type: 'resume',
+      session_id: 42,
+    })
+    socket.json({
+      type: 'state',
+      recording: true,
+      paused: false,
+      session_id: 42,
+    })
+
+    harness.manager.stop()
+    expect(socket.sentJson().at(-1)).toEqual({
+      type: 'stop',
+      session_id: 42,
+    })
+    expect(harness.manager.getSnapshot().sessionId).toBeNull()
+    harness.manager.stop()
+    expect(socket.sentJson().filter((m) => m.type === 'stop')).toHaveLength(1)
+    harness.manager.dispose()
+  })
+
+  it('discards stale session id on reconnect, terminal close, and own-session errors', async () => {
+    const reconnect = createHarness()
+    const firstSocket = reconnect.connectReady()
+    await reconnect.manager.start()
+    firstSocket.json({
+      type: 'state',
+      recording: true,
+      paused: false,
+      session_id: 7,
+    })
+    expect(reconnect.manager.getSnapshot().sessionId).toBe(7)
+    firstSocket.serverClose()
+    expect(reconnect.manager.getSnapshot().sessionId).toBeNull()
+    expect(reconnect.manager.getSnapshot().documentRecording).toBe(false)
+    expect(reconnect.manager.getSnapshot().activeSessions).toBe(0)
+    reconnect.clock.runNext()
+    const secondSocket = reconnect.getSocket()
+    secondSocket.open()
+    secondSocket.json({ type: 'ready', recording: false })
+    expect(reconnect.manager.getSnapshot().sessionId).toBeNull()
+    secondSocket.json({
+      type: 'state',
+      recording: true,
+      paused: false,
+      session_id: 9,
+    })
+    reconnect.manager.pause()
+    expect(secondSocket.sentJson().at(-1)).toEqual({
+      type: 'pause',
+      session_id: 9,
+    })
+    reconnect.manager.dispose()
+
+    const terminal = createHarness()
+    const terminalSocket = terminal.connectReady()
+    await terminal.manager.start()
+    terminalSocket.json({
+      type: 'state',
+      recording: true,
+      paused: false,
+      session_id: 5,
+    })
+    terminalSocket.serverClose(4401)
+    expect(terminal.manager.getSnapshot().sessionId).toBeNull()
+    expect(terminal.manager.getSnapshot().ownedRecording).toBe(false)
+    terminal.manager.dispose()
+
+    const notRecording = createHarness()
+    const notRecordingSocket = notRecording.connectReady()
+    await notRecording.manager.start()
+    notRecordingSocket.json({
+      type: 'state',
+      recording: true,
+      paused: false,
+      session_id: 3,
+    })
+    notRecordingSocket.json({ type: 'error', code: 'not_recording' })
+    expect(notRecording.manager.getSnapshot().sessionId).toBeNull()
+    expect(notRecording.manager.getSnapshot().ownedRecording).toBe(false)
+    notRecording.manager.dispose()
+
+    const invalid = createHarness()
+    const invalidSocket = invalid.connectReady()
+    await invalid.manager.start()
+    invalidSocket.json({
+      type: 'state',
+      recording: true,
+      paused: false,
+      session_id: 4,
+    })
+    invalidSocket.json({ type: 'error', code: 'invalid_session' })
+    const invalidSnapshot = invalid.manager.getSnapshot()
+    expect(invalidSnapshot.sessionId).toBeNull()
+    expect(invalidSnapshot.ownedRecording).toBe(false)
+    expect(invalidSnapshot.desiredRecording).toBe(false)
+    expect(invalidSnapshot.error).toContain('недействительна')
+    invalid.manager.dispose()
+  })
+
+  it('blocks a repeated same-connection start while the owned session is active', async () => {
+    const harness = createHarness()
+    const socket = harness.connectReady()
+    await harness.manager.start()
+    socket.json({
+      type: 'state',
+      recording: true,
+      paused: false,
+      session_id: 12,
+    })
+
+    await harness.manager.start()
+    expect(harness.manager.startExternal(3200)).toBe(false)
+    expect(socket.sentJson().filter((m) => m.type === 'start')).toHaveLength(1)
+    expect(harness.manager.getSnapshot().sessionId).toBe(12)
+    harness.manager.dispose()
+  })
+
+  it('maps recording_session_limit_reached to a Russian error and releases the start', () => {
+    const harness = createHarness()
+    const socket = harness.connectReady()
+    expect(harness.manager.startExternal(3200)).toBe(true)
+    socket.json({
+      type: 'error',
+      code: 'recording_session_limit_reached',
+      detail: 'recording_session_limit_reached',
+    })
+    const snapshot = harness.manager.getSnapshot()
+    expect(snapshot.desiredRecording).toBe(false)
+    expect(snapshot.error).toContain('лимит')
+    expect(snapshot.errorCode).toBe('recording_session_limit_reached')
+    harness.manager.dispose()
+  })
 })
 
 describe('audio file upload socket support', () => {
@@ -1498,6 +2157,79 @@ describe('audio file upload socket support', () => {
     const snapshot = harness.manager.getSnapshot()
     expect(snapshot.desiredRecording).toBe(false)
     expect(snapshot.error).toContain('слишком длинный')
+    harness.manager.dispose()
+  })
+
+  it('ignores wrong-session and malformed upload_complete events and correlates matching ids', () => {
+    const completions: UploadCompleteEvent[] = []
+    const harness = createHarness({
+      onUploadComplete: (event) => {
+        completions.push(event)
+      },
+    })
+    const socket = harness.connectReady()
+    expect(harness.manager.startExternal(3200)).toBe(true)
+    socket.json({
+      type: 'state',
+      recording: true,
+      paused: false,
+      session_id: 50,
+    })
+    harness.manager.stop()
+    expect(socket.sentJson().at(-1)).toEqual({
+      type: 'stop',
+      session_id: 50,
+    })
+
+    socket.json({
+      type: 'upload_complete',
+      utterance_ids: [1],
+      session_id: 51,
+    })
+    for (const bad of [-1, 0, 1.5, '50', true, {}, null]) {
+      socket.json({
+        type: 'upload_complete',
+        utterance_ids: [2],
+        session_id: bad,
+      })
+    }
+    expect(completions).toEqual([])
+
+    socket.json({
+      type: 'upload_complete',
+      utterance_ids: [7, 9],
+      session_id: 50,
+    })
+    expect(completions).toEqual([
+      {
+        type: 'upload_complete',
+        utteranceIds: [7, 9],
+        sessionId: 50,
+      },
+    ])
+    harness.manager.dispose()
+  })
+
+  it('accepts a missing upload_complete session id as legacy fallback', () => {
+    const completions: UploadCompleteEvent[] = []
+    const harness = createHarness({
+      onUploadComplete: (event) => {
+        completions.push(event)
+      },
+    })
+    const socket = harness.connectReady()
+    expect(harness.manager.startExternal(3200)).toBe(true)
+    socket.json({
+      type: 'state',
+      recording: true,
+      paused: false,
+      session_id: 60,
+    })
+    harness.manager.stop()
+    socket.json({ type: 'upload_complete', utterance_ids: [3, 4] })
+    expect(completions).toEqual([
+      { type: 'upload_complete', utteranceIds: [3, 4] },
+    ])
     harness.manager.dispose()
   })
 

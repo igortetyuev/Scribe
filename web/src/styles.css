@@ -646,10 +646,8 @@ textarea:focus-visible {
 }
 
 .doc-list-menu {
-  position: absolute;
-  top: calc(100% - 6px);
-  right: 8px;
-  z-index: 5;
+  position: fixed;
+  z-index: 70;
   min-width: 170px;
   padding: 4px;
   border: 1px solid var(--border-strong);

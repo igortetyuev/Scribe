@@ -29,6 +29,7 @@ from test_scribe_ws import (
     silence_pcm,
     start_recording,
     tone_pcm,
+    wait_for_utterances,
 )
 
 from scribe import db
@@ -45,7 +46,11 @@ from scribe.llm.proofread import (
 )
 from scribe.services import scribing
 from scribe.services import worker as worker_service
-from scribe.services.documents import edit_leases
+from scribe.services.documents import (
+    acquire_edit_lease,
+    edit_leases,
+    release_edit_lease,
+)
 from scribe.services.scribing import ScribingService
 from scribe.services.settings import set_llm_key
 from scribe.services.worker import WorkerManager
@@ -259,7 +264,12 @@ async def test_pipeline_speech_to_committed_version_export_and_history(
 
     doc_id = await create_document_rest(app, "pipeline-release-e2e")
     client, ready = await open_ws(app, doc_id)
-    assert ready == {"type": "ready", "recording": False}
+    assert ready == {
+        "type": "ready",
+        "recording": False,
+        "active_sessions": 0,
+        "paused_sessions": 0,
+    }
     state = await start_recording(client)
     assert state["recording"] is True
 
@@ -851,3 +861,264 @@ async def test_pipeline_text_input_uses_speech_processing_pipeline(
     assert "Второе решение зафиксировано" in exported.text
 
     await client.disconnect()
+
+
+async def test_cross_stage_two_recording_ws_clients_receive_manual_conflict(
+    pipeline: dict[str, Any],
+) -> None:
+    """REST conflict publication reaches both active recording websocket clients."""
+    app = pipeline["app"]
+    doc_id = await create_document_rest(app, "pipeline-conflict-fanout")
+    first, _ = await open_ws(app, doc_id)
+    second, _ = await open_ws(app, doc_id)
+    try:
+        first_state = await start_recording(first)
+        second_state = await start_recording(second)
+        assert first_state["session_id"] != second_state["session_id"]
+
+        initial = (await rest_get(app, f"/api/documents/{doc_id}")).json()
+        base_version_id = int(initial["head_version_id"])
+        transport = ASGITransport(app=app)
+        async with AsyncClient(
+            transport=transport, base_url="http://127.0.0.1"
+        ) as http:
+            winner = await http.put(
+                f"/api/documents/{doc_id}/content",
+                json={
+                    "markdown": "Победившая правка\n",
+                    "base_version_id": base_version_id,
+                },
+                headers=AUTH_JSON_HEADERS,
+            )
+            assert winner.status_code == 200, winner.text
+            loser = await http.put(
+                f"/api/documents/{doc_id}/content",
+                json={
+                    "markdown": "Проигравшая правка\n",
+                    "base_version_id": base_version_id,
+                },
+                headers=AUTH_JSON_HEADERS,
+            )
+            assert loser.status_code == 409, loser.text
+            assert loser.json()["detail"]["code"] == "head_moved"
+
+        def is_conflict(event: dict[str, Any]) -> bool:
+            return (
+                event["type"] == "utterance"
+                and event.get("kind") == "manual"
+                and event.get("status") == "failed"
+                and event.get("error_code") == "conflict"
+                and event.get("error_detail") == "manual_edit_not_applied"
+            )
+
+        first_seen: list[dict[str, Any]] = []
+        second_seen: list[dict[str, Any]] = []
+        first_conflict = await first.receive_until(
+            is_conflict, timeout=3.0, seen=first_seen
+        )
+        second_conflict = await second.receive_until(
+            is_conflict, timeout=3.0, seen=second_seen
+        )
+        assert first_conflict == second_conflict
+        assert first_conflict["version_id"] is None
+        assert first_conflict["edits"] == []
+        assert "Проигравшая правка" not in str(first_conflict)
+        for seen in (first_seen, second_seen):
+            expected_change = {
+                "type": "document_changed",
+                "document_id": doc_id,
+                "reason": "manual_edit",
+            }
+            assert sum(1 for event in seen if event == expected_change) == 1
+            assert sum(1 for event in seen if is_conflict(event)) == 1
+
+        observer, ready = await open_ws(app, doc_id)
+        try:
+            assert ready["recording"] is True
+            assert ready["active_sessions"] == 2
+            assert ready["paused_sessions"] == 0
+        finally:
+            await observer.disconnect()
+    finally:
+        await first.disconnect()
+        await second.disconnect()
+
+
+async def test_cross_stage_interleaved_sessions_wait_for_lease_then_commit_in_seq_order(
+    pipeline: dict[str, Any],
+) -> None:
+    """Concurrent session utterances are lease-delayed, then applied in utterance seq order."""
+    app = pipeline["app"]
+    fake_stt: FakeSttServer = pipeline["fake_stt"]
+    clock: FakeClock = pipeline["clock"]
+    editor: PipelineEditor = pipeline["editor"]
+    fake_stt.stream_transcripts = [
+        "первое решение из первой вкладки",
+        "второе решение из второй вкладки",
+    ]
+
+    doc_id = await create_document_rest(app, "pipeline-lease-ordering")
+    first, _ = await open_ws(app, doc_id)
+    second, _ = await open_ws(app, doc_id)
+    token: str | None = None
+    try:
+        await start_recording(first)
+        await start_recording(second)
+
+        # Interleave speech input while both sessions are active. Waiting for
+        # each VAD onset makes the fake-stream assignment deterministic.
+        await send_audio_timed(first, tone_pcm(1.0), clock)
+        await first.receive_until(
+            lambda ev: ev["type"] == "vad" and ev["speech"] is True
+        )
+        await send_audio_timed(second, tone_pcm(1.0), clock)
+        await second.receive_until(
+            lambda ev: ev["type"] == "vad" and ev["speech"] is True
+        )
+
+        token, _ttl = acquire_edit_lease(doc_id)
+        await first.send_json({"type": "pause"})
+        await first.receive_until(
+            lambda ev: ev["type"] == "state" and ev["paused"] is True
+        )
+        await second.send_json({"type": "pause"})
+        await second.receive_until(
+            lambda ev: ev["type"] == "state" and ev["paused"] is True
+        )
+
+        processing_rows = await wait_for_utterances(
+            doc_id, status="processing", count=1, timeout=3.0
+        )
+        pending_rows = await wait_for_utterances(
+            doc_id, status="pending", count=1, timeout=3.0
+        )
+        assert [row["text"] for row in processing_rows + pending_rows] == [
+            "первое решение из первой вкладки",
+            "второе решение из второй вкладки",
+        ]
+        assert editor.calls == []
+
+        assert release_edit_lease(doc_id, token)
+        token = None
+        seen: list[dict[str, Any]] = []
+        await first.receive_until(
+            lambda ev: ev["type"] == "utterance"
+            and ev.get("kind") == "speech"
+            and ev.get("status") == "applied"
+            and ev.get("text") == "второе решение из второй вкладки",
+            timeout=5.0,
+            seen=seen,
+        )
+
+        applied_speech = [
+            event
+            for event in seen
+            if event["type"] == "utterance"
+            and event.get("kind") == "speech"
+            and event.get("status") == "applied"
+        ]
+        assert [event["text"] for event in applied_speech] == [
+            "первое решение из первой вкладки",
+            "второе решение из второй вкладки",
+        ]
+        version_events = [event for event in seen if event["type"] == "version"]
+        assert [event["seq"] for event in version_events] == [1, 2]
+        assert [call["replica"] for call in editor.calls] == [
+            "первое решение из первой вкладки",
+            "второе решение из второй вкладки",
+        ]
+
+        detail = (await rest_get(app, f"/api/documents/{doc_id}")).json()
+        assert len(detail["versions"]) == 3
+        assert detail["versions"][1]["seq"] == 1
+        assert detail["versions"][2]["seq"] == 2
+        assert detail["versions"][2]["parent_id"] == detail["versions"][1]["id"]
+        exported = await rest_get(app, f"/api/documents/{doc_id}/export")
+        first_pos = exported.text.index("Первое решение зафиксировано")
+        second_pos = exported.text.index("Второе решение зафиксировано")
+        assert first_pos < second_pos
+    finally:
+        if token is not None:
+            release_edit_lease(doc_id, token)
+        await first.disconnect()
+        await second.disconnect()
+
+
+async def test_cross_stage_disconnect_finalizes_only_own_session_utterance(
+    pipeline: dict[str, Any],
+) -> None:
+    """One owner's disconnect drains its speech while the other session keeps recording."""
+    app = pipeline["app"]
+    fake_stt: FakeSttServer = pipeline["fake_stt"]
+    clock: FakeClock = pipeline["clock"]
+    editor: PipelineEditor = pipeline["editor"]
+    fake_stt.stream_transcripts = [
+        "первое решение перед отключением",
+        "второе решение после отключения",
+    ]
+
+    doc_id = await create_document_rest(app, "pipeline-disconnect-isolation")
+    first, _ = await open_ws(app, doc_id)
+    second, _ = await open_ws(app, doc_id)
+    observer: WSClient | None = None
+    try:
+        await start_recording(first)
+        await start_recording(second)
+        await send_audio_timed(first, tone_pcm(1.0), clock)
+        await first.receive_until(
+            lambda ev: ev["type"] == "vad" and ev["speech"] is True
+        )
+        await send_audio_timed(second, tone_pcm(1.0), clock)
+        await second.receive_until(
+            lambda ev: ev["type"] == "vad" and ev["speech"] is True
+        )
+
+        await first.disconnect()
+        observer, ready = await open_ws(app, doc_id)
+        assert ready["recording"] is True
+        assert ready["active_sessions"] == 1
+        assert ready["paused_sessions"] == 0
+
+        first_seen: list[dict[str, Any]] = []
+        first_applied = await second.receive_until(
+            lambda ev: ev["type"] == "utterance"
+            and ev.get("kind") == "speech"
+            and ev.get("status") == "applied"
+            and ev.get("text") == "первое решение перед отключением",
+            timeout=5.0,
+            seen=first_seen,
+        )
+        assert first_applied["version_id"] is not None
+
+        # The surviving session is still recording and can finish independently.
+        await second.send_json({"type": "pause"})
+        await second.receive_until(
+            lambda ev: ev["type"] == "state" and ev["paused"] is True
+        )
+        second_applied = await second.receive_until(
+            lambda ev: ev["type"] == "utterance"
+            and ev.get("kind") == "speech"
+            and ev.get("status") == "applied"
+            and ev.get("text") == "второе решение после отключения",
+            timeout=5.0,
+        )
+        assert second_applied["version_id"] is not None
+        assert [call["replica"] for call in editor.calls] == [
+            "первое решение перед отключением",
+            "второе решение после отключения",
+        ]
+
+        detail = (await rest_get(app, f"/api/documents/{doc_id}")).json()
+        speech_rows = [
+            row for row in detail["utterances"] if row["kind"] == "speech"
+        ]
+        assert [row["text"] for row in speech_rows] == [
+            "первое решение перед отключением",
+            "второе решение после отключения",
+        ]
+        assert all(row["status"] == "applied" for row in speech_rows)
+    finally:
+        if observer is not None:
+            await observer.disconnect()
+        await first.disconnect()
+        await second.disconnect()

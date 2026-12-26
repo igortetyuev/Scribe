@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import logging
+import secrets
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -47,10 +48,16 @@ from scribe.text import contains_surrogate
 logger = logging.getLogger(__name__)
 
 EDIT_LEASE_TTL_SECONDS = 30.0
+EDIT_LEASE_TOKEN_HEADER = "X-Scribe-Edit-Lease-Token"
+MAX_ACTIVE_EDIT_LEASES_PER_DOCUMENT = 32
+MAX_EDIT_LEASE_TOKEN_LENGTH = 128
 MAX_TITLE_LENGTH = 200
 COPY_TITLE_SUFFIX = " (копия)"
 MAX_UTTERANCE_CHARS = 20_000
 MANUAL_TRIGGER_TEXT = "Учёт ручной правки"
+MANUAL_CONFLICT_TEXT = "Ручное редактирование не применено: конфликт версий"
+MANUAL_CONFLICT_ERROR_CODE = "conflict"
+MANUAL_CONFLICT_ERROR_DETAIL = "manual_edit_not_applied"
 
 
 class DocumentNotFoundError(LookupError):
@@ -79,6 +86,14 @@ class UtteranceDeletionError(Exception):
 
 class DocumentValidationError(ValueError):
     """Validation failure carrying a safe, client-facing error code."""
+
+    def __init__(self, code: str) -> None:
+        self.code = code
+        super().__init__(code)
+
+
+class EditLeaseError(Exception):
+    """Edit lease rejection carrying a stable, client-facing error code."""
 
     def __init__(self, code: str) -> None:
         self.code = code
@@ -322,6 +337,7 @@ class LeaseOut(BaseModel):
     document_id: int
     active: bool
     ttl_seconds: float
+    lease_token: str
 
 
 def document_out(doc: Document) -> DocumentOut:
@@ -343,6 +359,17 @@ def version_out(version: Version) -> VersionOut:
 def _edit_out(edit: Edit) -> EditOut:
     op = edit.op if isinstance(edit.op, dict) else {}
     return EditOut(ord=edit.ord, op=op)
+
+
+def is_unapplied_manual_conflict(utterance: Utterance) -> bool:
+    """True only for a terminal manual CAS conflict marker."""
+    return (
+        utterance.kind == "manual"
+        and utterance.status == "failed"
+        and utterance.error_code == MANUAL_CONFLICT_ERROR_CODE
+        and utterance.error_detail == MANUAL_CONFLICT_ERROR_DETAIL
+        and utterance.version_id is None
+    )
 
 
 def _utterance_out(utterance: Utterance, edits: list[Edit]) -> UtteranceOut:
@@ -621,7 +648,7 @@ async def delete_document(session: AsyncSession, doc_id: int) -> None:
     await session.commit()
     if dirtied:
         semantic_notify.document_changed(doc_id)
-    release_edit_lease(doc_id)
+    clear_edit_leases(doc_id)
     logger.info("document_deleted id=%s", doc_id)
 
 
@@ -694,6 +721,37 @@ async def _create_manual_trigger(
     trigger.source_utterance_id = source_utterance.id
     await session.flush()
     return trigger
+
+
+async def record_manual_conflict(session: AsyncSession, doc_id: int) -> Utterance:
+    """Commit one fixed-shape terminal conflict marker independently."""
+    await session.rollback()
+    try:
+        seq = await allocate_utterance_seq(session, doc_id)
+        now = utcnow()
+        utterance = Utterance(
+            document_id=doc_id,
+            seq=seq,
+            kind="manual",
+            status="failed",
+            text=MANUAL_CONFLICT_TEXT,
+            started_at=now,
+            ended_at=now,
+            error_code=MANUAL_CONFLICT_ERROR_CODE,
+            error_detail=MANUAL_CONFLICT_ERROR_DETAIL,
+            version_id=None,
+        )
+        session.add(utterance)
+        await session.commit()
+    except Exception:
+        await session.rollback()
+        raise
+    logger.info(
+        "manual_conflict_recorded doc_id=%s utterance_id=%s",
+        doc_id,
+        utterance.id,
+    )
+    return utterance
 
 
 def _parse_import(filename: str, content: str) -> list[Block]:
@@ -1258,8 +1316,16 @@ async def get_document_detail_response(
     return document_detail_out(await load_document_detail(session, doc_id))
 
 
+def _valid_edit_lease_token(token: str) -> bool:
+    return (
+        isinstance(token, str)
+        and bool(token)
+        and len(token) <= MAX_EDIT_LEASE_TOKEN_LENGTH
+    )
+
+
 class EditLease:
-    """In-memory per-document edit lease with an injectable monotonic clock."""
+    """In-memory per-document token leases with an injectable monotonic clock."""
 
     def __init__(
         self,
@@ -1268,49 +1334,94 @@ class EditLease:
     ) -> None:
         self.ttl_seconds = ttl_seconds
         self.clock = clock
-        self._expires_at: dict[int, float] = {}
+        self._leases: dict[int, dict[str, float]] = {}
 
-    def acquire(self, doc_id: int) -> float:
-        self._expires_at[doc_id] = self.clock() + self.ttl_seconds
-        return self.ttl_seconds
+    def _purge_expired(self, doc_id: int, now: float) -> dict[str, float] | None:
+        leases = self._leases.get(doc_id)
+        if leases is None:
+            return None
+        expired = [
+            token for token, expires_at in leases.items() if now >= expires_at
+        ]
+        for token in expired:
+            leases.pop(token, None)
+        if not leases:
+            self._leases.pop(doc_id, None)
+            return None
+        return leases
 
-    def heartbeat(self, doc_id: int) -> float:
-        return self.acquire(doc_id)
+    def acquire(self, doc_id: int) -> tuple[str, float]:
+        now = self.clock()
+        leases = self._purge_expired(doc_id, now)
+        if leases is None:
+            leases = {}
+            self._leases[doc_id] = leases
+        if len(leases) >= MAX_ACTIVE_EDIT_LEASES_PER_DOCUMENT:
+            raise EditLeaseError("too_many_edit_leases")
+        token = secrets.token_urlsafe(32)
+        while token in leases:
+            token = secrets.token_urlsafe(32)
+        leases[token] = now + self.ttl_seconds
+        return token, self.ttl_seconds
+
+    def heartbeat(self, doc_id: int, token: str) -> tuple[str, float]:
+        if not _valid_edit_lease_token(token):
+            raise EditLeaseError("edit_lease_not_active")
+        now = self.clock()
+        leases = self._purge_expired(doc_id, now)
+        if leases is None or token not in leases:
+            raise EditLeaseError("edit_lease_not_active")
+        leases[token] = now + self.ttl_seconds
+        return token, self.ttl_seconds
 
     def is_active(self, doc_id: int) -> bool:
-        expires_at = self._expires_at.get(doc_id)
-        if expires_at is None:
+        return self._purge_expired(doc_id, self.clock()) is not None
+
+    def remaining_seconds(self, doc_id: int, token: str | None = None) -> float:
+        now = self.clock()
+        leases = self._purge_expired(doc_id, now)
+        if leases is None:
+            return 0.0
+        if token is not None:
+            if not _valid_edit_lease_token(token) or token not in leases:
+                return 0.0
+            return max(0.0, leases[token] - now)
+        return max(0.0, max(leases.values()) - now)
+
+    def release(self, doc_id: int, token: str) -> bool:
+        if not _valid_edit_lease_token(token):
             return False
-        if self.clock() >= expires_at:
-            self._expires_at.pop(doc_id, None)
+        leases = self._purge_expired(doc_id, self.clock())
+        if leases is None or leases.pop(token, None) is None:
             return False
+        if not leases:
+            self._leases.pop(doc_id, None)
         return True
 
-    def remaining_seconds(self, doc_id: int) -> float:
-        if not self.is_active(doc_id):
-            return 0.0
-        return max(0.0, self._expires_at[doc_id] - self.clock())
-
-    def release(self, doc_id: int) -> bool:
-        return self._expires_at.pop(doc_id, None) is not None
+    def clear_document(self, doc_id: int) -> None:
+        self._leases.pop(doc_id, None)
 
     def clear(self) -> None:
-        self._expires_at.clear()
+        self._leases.clear()
 
 
 edit_leases = EditLease()
 
 
-def acquire_edit_lease(doc_id: int) -> float:
+def acquire_edit_lease(doc_id: int) -> tuple[str, float]:
     return edit_leases.acquire(doc_id)
 
 
-def heartbeat_edit_lease(doc_id: int) -> float:
-    return edit_leases.heartbeat(doc_id)
+def heartbeat_edit_lease(doc_id: int, token: str) -> tuple[str, float]:
+    return edit_leases.heartbeat(doc_id, token)
 
 
-def release_edit_lease(doc_id: int) -> bool:
-    return edit_leases.release(doc_id)
+def release_edit_lease(doc_id: int, token: str) -> bool:
+    return edit_leases.release(doc_id, token)
+
+
+def clear_edit_leases(doc_id: int) -> None:
+    edit_leases.clear_document(doc_id)
 
 
 def is_edit_lease_active(doc_id: int) -> bool:
@@ -1318,8 +1429,14 @@ def is_edit_lease_active(doc_id: int) -> bool:
 
 
 __all__ = [
+    "EDIT_LEASE_TOKEN_HEADER",
     "EDIT_LEASE_TTL_SECONDS",
+    "MANUAL_CONFLICT_ERROR_CODE",
+    "MANUAL_CONFLICT_ERROR_DETAIL",
+    "MANUAL_CONFLICT_TEXT",
     "MANUAL_TRIGGER_TEXT",
+    "MAX_ACTIVE_EDIT_LEASES_PER_DOCUMENT",
+    "MAX_EDIT_LEASE_TOKEN_LENGTH",
     "ContentUpdateRequest",
     "DocumentCreateRequest",
     "DocumentDetailData",
@@ -1330,6 +1447,7 @@ __all__ = [
     "DocumentPatchRequest",
     "DocumentValidationError",
     "EditLease",
+    "EditLeaseError",
     "EditOut",
     "HeadMovedError",
     "LeaseOut",
@@ -1345,6 +1463,7 @@ __all__ = [
     "acquire_edit_lease",
     "allocate_utterance_seq",
     "apply_manual_op",
+    "clear_edit_leases",
     "commit_version",
     "copy_document",
     "copy_title",
@@ -1362,9 +1481,11 @@ __all__ = [
     "heartbeat_edit_lease",
     "import_document",
     "is_edit_lease_active",
+    "is_unapplied_manual_conflict",
     "list_documents",
     "load_document_detail",
     "parse_blocks",
+    "record_manual_conflict",
     "release_edit_lease",
     "restore_document_version",
     "serialize_blocks",

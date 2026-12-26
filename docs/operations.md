@@ -11,7 +11,7 @@ This runbook covers repeatable deployment of Scribe on a LAN server behind an ex
 - Caddy aborts `/scribe` requests from outside loopback plus `SCRIBE_TRUSTED_SUBNETS` (`<trusted-cidr>`), enforces security headers/CSP/body cap, and serves the internal-CA root certificate at `/scribe/root.crt` after deployment when the standard Caddy local CA file is present.
 - `/etc/scribe/.env` holds runtime configuration and secrets with mode `0600`, owned by `scribe:scribe`, inside `/etc/scribe` mode `0700`.
 - PostgreSQL role `scribe` owns databases `scribe` (production data) and `scribe_test` (scratch/integration tests only). The production backend uses `scribe`.
-- systemd unit `/etc/systemd/system/scribe.service` runs the backend with `EnvironmentFile=/etc/scribe/.env`. PostgreSQL's session advisory lock prevents a second backend instance from running.
+- systemd unit `/etc/systemd/system/scribe.service` runs the backend with `EnvironmentFile=/etc/scribe/.env`. Scribe is designed for **exactly one backend instance**: the WebSocket hub, the per-document recording-session registry, and the edit-lease registry are process-local in-memory state and are not distributed. Horizontal scaling/multi-instance deployment is unsupported. PostgreSQL's session advisory lock prevents a second backend writer from running (and startup fails with `advisory_lock_unavailable`), but it does not make realtime state shared.
 
 **SSH tunnels are only for workstation development/tests against loopback PostgreSQL (for example the opt-in scratch tests). Production access is HTTPS at `/scribe` on the existing HTTPS site.**
 
@@ -211,6 +211,40 @@ Per-document WebSocket connections enforce the same auth/ownership boundary:
 
 Active sessions are revalidated periodically (default about 5 seconds), so revocation of an already-connected socket is bounded by that interval.
 
+### Realtime sync, edit leases, and concurrent browser sessions
+
+Scribe supports several independent browser tabs/connections of the **same authenticated owner** working on the same document concurrently. Sharing/collaboration across different users is not implemented.
+
+**Current-document realtime sync and resync:**
+
+- After any committed document mutation (metadata `PATCH`, manual edit or `PUT` content, version restore, utterance delete), the server publishes a content-free `document_changed` event `{type, document_id, reason}` with `reason` in `{metadata, manual_edit, restore, utterance_delete}` to all WebSocket connections of that document. Granular utterance/version events continue to flow as before.
+- Delivery is best-effort in-memory fanout with bounded per-subscriber queues; events can be dropped under pressure. There is no durable WebSocket delivery or replay. Recovery is WebSocket reconnect plus a full document resync. Clients also trigger an authoritative resync on every `document_changed` (coalesced, generation-invalidated, with bounded immediate retries then backoff).
+- Document-list and folder-tree updates remain refresh-based; there is no realtime list sync.
+- Recording state does not survive a backend restart: active recordings are interrupted and clients must start recording again.
+- Locally preserved dirty block/raw drafts survive authoritative resyncs only while the edited block still exists in the resynced document. If a remote update deletes or restructures the exact block being edited, the block editor closes and the unsaved local draft is discarded without warning. This is a consciously accepted limitation: a save of that draft would be semantically unappliable anyway because its base block no longer exists, and no merge or recovery UI is currently provided.
+
+**Manual conflict markers:**
+
+- When a manual edit (`manual-op` or `PUT` content) loses the head compare-and-swap race, the API still returns 409 `head_moved`. Recording the audit marker is an independent post-rollback best-effort transaction: normally exactly one terminal failed manual utterance is recorded per failed stale save, but the marker can be lost if that transaction fails or the process crashes before it commits. The 409 remains authoritative and no partial document content is written.
+- The exact terminal marker predicate is `kind='manual'`, `status='failed'`, `error_code='conflict'`, `error_detail='manual_edit_not_applied'`, `version_id` NULL, with fixed Russian text «Ручное редактирование не применено: конфликт версий». It is an audit row only: there is no merge/conflict-resolution UI, no retry, and no automatic reapplication. Retry rejection applies only to that exact predicate. When the marker is the newest history step, the owner can explicitly delete it like any other last step; it is terminal only in that it cannot be retried or merged.
+- The UI shows the «⚠ конфликт» badge for any `error_code='conflict'` row, including retryable worker/`manual_trigger` conflict rows. The fixed note «Ручная правка не применена: документ уже изменился.» and the hidden retry button apply only to exact terminal markers; retryable conflict rows keep the retry button. Explicitly overwriting using the current head creates a separate successful manual row.
+
+**Tokenized edit leases:**
+
+- Each browser/editing context acquires an independent opaque lease token via `POST /api/documents/{id}/edit-lease` with no token. The token is server-generated (`secrets.token_urlsafe(32)`), matched exactly and case-sensitively, and bounded to 128 characters.
+- Heartbeats `POST` the same token in the `X-Scribe-Edit-Lease-Token` header; release is `DELETE` with that header. As long as **any** unexpired lease token exists for a document, worker commits/processing (editor propagation, manual triggers, proofreading) are blocked; one tab cannot heartbeat or release another tab's hold.
+- Lease TTL is 30 seconds; the client heartbeats every 10 seconds. Maximum 32 active leases per document (the 33rd returns 409 `too_many_edit_leases`). Unknown, expired, or malformed tokens on heartbeat/release return 409 `edit_lease_not_active`; tokenless `DELETE` returns 409.
+- Leases are volatile process-local memory: a backend restart drops them. An already-active lease controller reacquires once on its next heartbeat after `edit_lease_not_active`; an initial acquisition failure (including `too_many_edit_leases`) never starts the heartbeat timer, so the user must edit again or reload once leases are released or expire. Deleting a document clears all its tokens. Token values are never logged.
+
+**Simultaneous recording sessions:**
+
+- Multiple independent authenticated same-owner browser connections may record microphone audio or upload audio into the same document simultaneously; all resulting utterances enter the same shared durable per-document processing queue as before.
+- One WebSocket connection controls at most one active recording session; same-connection simultaneous microphone and file input is unsupported.
+- Cap: 8 active recording sessions per document; the 9th is rejected with `recording_session_limit_reached`.
+- The server assigns monotonically increasing integer session ids. Session ids are correlation ids only and never authorization. Pause/resume/stop control frames may carry `session_id`; without it they target the connection's own active session.
+- Protocol semantics: owner-scoped `state` events carry `session_id`; broadcast `document_state` carries additive `active_sessions`/`paused_sessions` counts; legacy boolean `recording` means at least one active session document-wide, and legacy `paused` is true only when **all** active sessions are paused. `ready` carries the same counts; `upload_complete` and `vad` carry `session_id`.
+- Foreign document state never authorizes local audio capture. A disconnect finalizes only that connection's own session. Strict global causal ordering across concurrent independent sessions is not guaranteed; document-wide ordered finalization may serialize cross-session completion (accepted v1 tradeoff).
+
 ### Bootstrap runbook: first admin and ownership adoption
 
 Covers both fresh installs and upgrades. Every first auth bootstrap requires a created admin user; ownership adoption is conditional on pre-existing NULL-owned documents/folders (upgrades from pre-auth deployments):
@@ -300,6 +334,8 @@ When claimed, the worker reconstructs the source edit as parent-version `before`
 - A successful propagation commits a separate version and edit rows attributed to the trigger utterance; its understanding is prefixed with «Ручная правка учтена в контексте документа». A `noop` trigger creates no version.
 - If the propagation LLM call errors, returns unusable operations, or those operations do not apply, only the trigger row fails (`llm_*`, `doc_too_large`, `manual_trigger_failed`, `conflict`, or `editor_error`); the already committed user edit remains in the document. Failed trigger rows can be retried with the normal utterance retry endpoint/UI.
 - Trigger processing uses the same head-CAS retry loop as replayed manual edits, so a concurrent edit does not get overwritten silently; after repeated head movement the trigger fails with `conflict` rather than discarding the newer edit.
+
+When a direct manual edit (`manual-op` or `PUT` content) loses the head compare-and-swap race, the API returns 409 `head_moved`. The audit marker is recorded in an independent post-rollback best-effort transaction: normally exactly one terminal failed manual utterance is created per failed stale save, but the marker can be lost if that transaction fails or the process crashes before it commits. The 409 remains authoritative and no partial document content is written. The exact terminal marker predicate is `kind='manual'`, `status='failed'`, `error_code='conflict'`, `error_detail='manual_edit_not_applied'`, `version_id` NULL, with text «Ручное редактирование не применено: конфликт версий». This marker is an audit row only: there is no merge UI, no retry, and no automatic reapplication; retry rejection applies only to that exact predicate, while failed `manual_trigger` conflict rows remain retryable as described above. When the marker is the newest history step, the owner can explicitly delete it like any other last step; it is terminal only in that it cannot be retried or merged. The UI shows the «⚠ конфликт» badge for any `error_code='conflict'` row, but the fixed note «Ручная правка не применена: документ уже изменился.» and hidden retry button apply only to exact terminal markers; retryable conflict rows keep the retry button. Explicit overwrite against the current head creates a separate successful row.
 
 ## Proofreading
 
@@ -605,6 +641,14 @@ curl --cacert root.crt https://<server-host>/scribe/api/healthz
 
 The script rebuilds the web assets, syncs code, updates dependencies, runs Alembic migrations, validates and reloads Caddy (restoring previous Caddy config on failure), restarts Scribe, and performs the local health check. Remote-only `server/.venv`, `server/.env`, caches, and `web/dist/root.crt` are preserved. If `SCRIBE_LLM_KEY_FILE` is set, the key is reinstalled from stdin after a successful deploy.
 
+### Realtime rollout and rollback compatibility
+
+Realtime sync, edit leases, conflict markers, and simultaneous recording sessions are **code-only** changes: no schema migration is required.
+
+- **Rollout:** a rolling restart reconnects/resyncs WebSockets and causes clients to reacquire edit leases; active recordings are interrupted and must be restarted.
+- **Rollback compatibility:** older frontend/backend combinations may display conflict markers or multi-session aggregate state generically. Retrying conflict markers or performing anonymous (tokenless) lease release on rolled-back code is unsupported.
+- **Out of scope:** multi-user sharing/collaboration, merge/conflict-resolution UI, multi-instance/horizontal scaling, durable WebSocket delivery, document-list/folder realtime sync, same-connection simultaneous microphone+file input, and cross-restart recording continuity.
+
 ## Backup, data-preserving recovery, and rollback
 
 Back up PostgreSQL and `/etc/scribe/.env` (the env contains secrets; protect or encrypt the copy, never commit it). The database backup preserves encrypted LLM key material, but restoring and decrypting it also requires the matching `SCRIBE_SECRET_KEY` from the env backup.
@@ -678,6 +722,9 @@ ssh <server-alias> 'sudo -n rm -rf /etc/scribe /srv/scribe'
 - **Recording refuses to start with `recording_unavailable`:**
   - `settings_unavailable` means DB/settings load failed (see health above).
   - `stt_configuration_invalid` or STT probe/batch errors (`stt_failed` / `stt_auth`) mean the STT base URL/model/key is wrong or `<stt-host>` is unreachable from the server. Verify `SCRIBE_STT_BASE_URL`, `SCRIBE_STT_MODEL`, `SCRIBE_STT_API_KEY`, and network access to `http://<stt-host>:8300`.
+- **Recording rejected with `recording_session_limit_reached`:** the document already has 8 active recording sessions. Recording sessions have no TTL and clear only on explicit stop, when the owning WebSocket disconnects/browser closes, when the document is deleted, or on backend restart; stop one on another tab/connection or close/disconnect it before starting a new one.
+- **Manual save returns 409 `head_moved` / UI shows «⚠ конфликт»:** another connection or worker moved the document head. A direct manual save does not consult edit leases; it either commits or returns its own error/409 `head_moved`. Marker recording is a best-effort post-rollback transaction, so the 409 is authoritative even if the marker row is absent; normally the exact terminal marker (`kind='manual'`, `status='failed'`, `error_code='conflict'`, `error_detail='manual_edit_not_applied'`, `version_id` NULL) is an audit row with no retry. Retryable conflict rows (worker/`manual_trigger`) may also show the «⚠ конфликт» badge but keep the retry button. Reload the document, verify current content, and overwrite explicitly if desired (creates a separate successful row). Edit leases only delay background worker processing/commits (editor propagation, manual triggers, proofreading); if background propagation appears stalled, check that the tab holding the edit lease is alive (leases expire after 30 seconds without heartbeat).
+- **Lease errors 409 `edit_lease_not_active` / `too_many_edit_leases`:** heartbeat/release used an unknown, expired, or malformed token (or a tokenless release), or the document already has 32 active leases. Only an already-active lease controller reacquires once on its next heartbeat after `edit_lease_not_active`; an initial acquisition failure (including `too_many_edit_leases`) does not start the heartbeat timer, so reload/edit again after leases are released or expire.
 - **No microphone access / browser warns about certificate:** Use `https://<server-host>/scribe` with an address listed in `SCRIBE_SITE_ADDRESSES`, install `root.crt` as a trusted root CA, restart the browser, and grant microphone permission. Verify `curl --cacert root.crt https://<server-host>/scribe/api/healthz`; do not use plain HTTP.
 - **Backend returns 400 `invalid_host`:** The browser/API Host header is not in `SCRIBE_ALLOWED_HOSTS`. Access using a configured site address, or add the hostname to `/etc/scribe/.env` (and `deploy/.env` + redeploy for Caddy) and restart the service.
 - **Backend returns 403 `csrf_required` or 415 `unsupported_media_type`:** Non-GET API requests must send `X-Scribe: 1`; body-writing requests must use `Content-Type: application/json`. The bundled UI does this automatically; direct API clients must follow it.

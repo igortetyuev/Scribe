@@ -44,7 +44,12 @@ export function recordingStateLabel(snapshot: ScribeSocketSnapshot): string {
       return 'Загрузка аудиофайла'
     }
     if (snapshot.ownedRecording) {
-      return snapshot.paused ? 'Пауза' : 'Идёт запись'
+      if (snapshot.ownedPaused || snapshot.desiredPaused) {
+        return 'Пауза'
+      }
+      return snapshot.activeSessions > 1
+        ? 'Идёт запись (и в других окнах)'
+        : 'Идёт запись'
     }
     if (snapshot.starting) {
       return 'Включение микрофона…'
@@ -84,7 +89,13 @@ export function RecordControls({
       ? 'Остановить загрузку аудиофайла'
       : 'Остановить запись и освободить микрофон'
   const startDisabled =
-    blockedReason !== null || snapshot.starting || connecting
+    blockedReason !== null ||
+    snapshot.starting ||
+    snapshot.ownedRecording ||
+    connecting
+  const badgePaused = snapshot.ownedRecording
+    ? snapshot.ownedPaused || snapshot.desiredPaused
+    : snapshot.documentPaused
 
   return (
     <div className="record-controls" aria-label="Управление записью">
@@ -96,10 +107,10 @@ export function RecordControls({
         </span>
         <span
           className={`badge record-controls__state${
-            snapshot.recording && !snapshot.paused
+            snapshot.recording && !badgePaused
               ? ' record-controls__state--recording'
               : ''
-          }${snapshot.recording && snapshot.paused ? ' record-controls__state--paused' : ''}`}
+          }${snapshot.recording && badgePaused ? ' record-controls__state--paused' : ''}`}
         >
           {recordingStateLabel(snapshot)}
         </span>

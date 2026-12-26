@@ -157,16 +157,9 @@ function BlockEditor({
       onClose()
       return
     }
-    if (currentHeadId === null) {
+    const baseVersionId = initialHeadIdRef.current
+    if (baseVersionId === null) {
       setError('Текущая версия документа недоступна.')
-      return
-    }
-    if (
-      initialHeadIdRef.current !== null &&
-      initialHeadIdRef.current !== currentHeadId
-    ) {
-      setError(null)
-      setConflict(true)
       return
     }
     setSaving(true)
@@ -177,7 +170,7 @@ function BlockEditor({
           op: 'replace',
           id: block.id,
           md: draft,
-          base_version_id: currentHeadId,
+          base_version_id: baseVersionId,
         }),
       )
       setSaving(false)
@@ -635,21 +628,14 @@ function DocumentView({
       setRawConflict(null)
       return
     }
-    if (currentHeadId === null) {
+    if (rawHeadBaseVersionId === null) {
       setRawSaveError('Текущая версия документа недоступна.')
-      return
-    }
-    if (
-      rawHeadBaseVersionId !== null &&
-      rawHeadBaseVersionId !== currentHeadId
-    ) {
-      setRawConflict({ markdown })
       return
     }
     setRawSaving(true)
     setRawSaveError(null)
     try {
-      await performRawSave(markdown, currentHeadId)
+      await performRawSave(markdown, rawHeadBaseVersionId)
     } catch (err) {
       if (isHeadMovedError(err)) {
         setRawConflict({ markdown })

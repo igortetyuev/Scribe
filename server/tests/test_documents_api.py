@@ -25,6 +25,11 @@ from scribe.services.documents import (
 )
 
 JSON_HEADERS = {"X-Scribe": "1", "Content-Type": "application/json"}
+LEASE_TOKEN_HEADER = "X-Scribe-Edit-Lease-Token"
+
+
+def _lease_headers(token: str) -> dict[str, str]:
+    return {**JSON_HEADERS, LEASE_TOKEN_HEADER: token}
 
 
 @pytest.fixture(autouse=True)
@@ -564,7 +569,7 @@ async def test_stale_base_conflicts_and_successful_match(client: AsyncClient) ->
     detail = await client.get(f"/api/documents/{doc_id}")
     assert detail.json()["head_version_id"] == v1
     assert len(detail.json()["versions"]) == 2
-    assert len(detail.json()["utterances"]) == 3
+    assert len(detail.json()["utterances"]) == 4
 
 
 async def test_restore_creates_new_head_and_historical_export(
@@ -849,34 +854,76 @@ async def test_edit_lease_create_heartbeat_delete_expiry(
         f"/api/documents/{doc_id}/edit-lease", headers=JSON_HEADERS
     )
     assert acquired.status_code == 200
-    assert acquired.json() == {
+    acquired_json = acquired.json()
+    token = acquired_json["lease_token"]
+    assert acquired_json == {
         "document_id": doc_id,
         "active": True,
         "ttl_seconds": 30.0,
+        "lease_token": token,
     }
+    assert isinstance(token, str)
+    assert 0 < len(token) <= 128
     assert documents_service.is_edit_lease_active(doc_id)
     assert documents_service.edit_leases.remaining_seconds(doc_id) == 30.0
+    assert documents_service.edit_leases.remaining_seconds(doc_id, token) == 30.0
 
     now[0] = 1029.999
     assert documents_service.is_edit_lease_active(doc_id)
     now[0] = 1030.0
     assert not documents_service.is_edit_lease_active(doc_id)
 
-    heartbeat = await client.post(
+    expired_heartbeat = await client.post(
+        f"/api/documents/{doc_id}/edit-lease",
+        headers=_lease_headers(token),
+    )
+    assert expired_heartbeat.status_code == 409
+    assert expired_heartbeat.json()["detail"]["code"] == "edit_lease_not_active"
+
+    reacquired = await client.post(
         f"/api/documents/{doc_id}/edit-lease", headers=JSON_HEADERS
     )
-    assert heartbeat.status_code == 200
+    assert reacquired.status_code == 200
+    fresh_token = reacquired.json()["lease_token"]
+    assert fresh_token != token
     assert documents_service.is_edit_lease_active(doc_id)
-    assert documents_service.edit_leases.remaining_seconds(doc_id) == 30.0
+    assert documents_service.edit_leases.remaining_seconds(doc_id, fresh_token) == 30.0
+
+    now[0] = 1040.0
+    heartbeat = await client.post(
+        f"/api/documents/{doc_id}/edit-lease",
+        headers=_lease_headers(fresh_token),
+    )
+    assert heartbeat.status_code == 200
+    assert heartbeat.json()["lease_token"] == fresh_token
+    assert heartbeat.json()["ttl_seconds"] == 30.0
+    assert documents_service.edit_leases.remaining_seconds(doc_id, fresh_token) == 30.0
 
     released = await client.delete(
-        f"/api/documents/{doc_id}/edit-lease", headers=JSON_HEADERS
+        f"/api/documents/{doc_id}/edit-lease",
+        headers=_lease_headers(fresh_token),
     )
     assert released.status_code == 204
     assert not documents_service.is_edit_lease_active(doc_id)
 
+    repeated = await client.delete(
+        f"/api/documents/{doc_id}/edit-lease",
+        headers=_lease_headers(fresh_token),
+    )
+    assert repeated.status_code == 409
+    assert repeated.json()["detail"]["code"] == "edit_lease_not_active"
+
     missing = await client.post("/api/documents/999999/edit-lease", headers=JSON_HEADERS)
     assert missing.status_code == 404
+    missing_with_token = await client.post(
+        "/api/documents/999999/edit-lease",
+        headers=_lease_headers(fresh_token),
+    )
+    assert missing_with_token.status_code == 404
+    missing_delete = await client.delete(
+        "/api/documents/999999/edit-lease", headers=JSON_HEADERS
+    )
+    assert missing_delete.status_code == 404
 
     await client.post(f"/api/documents/{doc_id}/edit-lease", headers=JSON_HEADERS)
     assert documents_service.is_edit_lease_active(doc_id)
@@ -890,6 +937,289 @@ async def test_edit_lease_create_heartbeat_delete_expiry(
     )
     assert stale.status_code == 409
 
+
+async def test_edit_lease_tokens_are_independent_and_release_isolated(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    created = await _create_document(client, "Independent leases")
+    doc_id = created["id"]
+    now = [1000.0]
+    monkeypatch.setattr(edit_leases, "clock", lambda: now[0])
+
+    first = await client.post(
+        f"/api/documents/{doc_id}/edit-lease", headers=JSON_HEADERS
+    )
+    assert first.status_code == 200
+    token_one = first.json()["lease_token"]
+
+    now[0] = 1005.0
+    second = await client.post(
+        f"/api/documents/{doc_id}/edit-lease", headers=JSON_HEADERS
+    )
+    assert second.status_code == 200
+    token_two = second.json()["lease_token"]
+    assert token_one != token_two
+
+    now[0] = 1010.0
+    heartbeat = await client.post(
+        f"/api/documents/{doc_id}/edit-lease",
+        headers=_lease_headers(token_one),
+    )
+    assert heartbeat.status_code == 200
+    assert heartbeat.json()["lease_token"] == token_one
+    assert documents_service.edit_leases.remaining_seconds(doc_id, token_one) == 30.0
+    assert documents_service.edit_leases.remaining_seconds(doc_id, token_two) == 25.0
+
+    now[0] = 1035.0
+    assert documents_service.edit_leases.remaining_seconds(doc_id, token_two) == 0.0
+    stale_heartbeat = await client.post(
+        f"/api/documents/{doc_id}/edit-lease",
+        headers=_lease_headers(token_two),
+    )
+    assert stale_heartbeat.status_code == 409
+    assert stale_heartbeat.json()["detail"]["code"] == "edit_lease_not_active"
+    assert documents_service.is_edit_lease_active(doc_id)
+    assert documents_service.edit_leases.remaining_seconds(doc_id, token_one) == 5.0
+
+    released_one = await client.delete(
+        f"/api/documents/{doc_id}/edit-lease",
+        headers=_lease_headers(token_one),
+    )
+    assert released_one.status_code == 204
+    assert not documents_service.is_edit_lease_active(doc_id)
+
+    third = await client.post(
+        f"/api/documents/{doc_id}/edit-lease", headers=JSON_HEADERS
+    )
+    fourth = await client.post(
+        f"/api/documents/{doc_id}/edit-lease", headers=JSON_HEADERS
+    )
+    token_three = third.json()["lease_token"]
+    token_four = fourth.json()["lease_token"]
+    released_three = await client.delete(
+        f"/api/documents/{doc_id}/edit-lease",
+        headers=_lease_headers(token_three),
+    )
+    assert released_three.status_code == 204
+    assert documents_service.is_edit_lease_active(doc_id)
+    assert documents_service.edit_leases.remaining_seconds(doc_id, token_four) == 30.0
+    assert documents_service.edit_leases.remaining_seconds(doc_id, token_three) == 0.0
+
+    released_four = await client.delete(
+        f"/api/documents/{doc_id}/edit-lease",
+        headers=_lease_headers(token_four),
+    )
+    assert released_four.status_code == 204
+    assert not documents_service.is_edit_lease_active(doc_id)
+
+
+async def test_edit_lease_rejects_invalid_tokens_without_mutation(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    created = await _create_document(client, "Invalid tokens")
+    doc_id = created["id"]
+    now = [1000.0]
+    monkeypatch.setattr(edit_leases, "clock", lambda: now[0])
+    acquired = await client.post(
+        f"/api/documents/{doc_id}/edit-lease", headers=JSON_HEADERS
+    )
+    token = acquired.json()["lease_token"]
+
+    case_variant = token.swapcase()
+    if case_variant == token:
+        case_variant = f"{token}x"
+    invalid_tokens = [
+        "",
+        "unknown-token",
+        "not a token!",
+        f" {token} ",
+        token[:-1],
+        case_variant,
+        "a" * 129,
+        "a" * 128,
+    ]
+    for invalid in invalid_tokens:
+        heartbeat = await client.post(
+            f"/api/documents/{doc_id}/edit-lease",
+            headers=_lease_headers(invalid),
+        )
+        assert heartbeat.status_code == 409
+        assert heartbeat.json()["detail"]["code"] == "edit_lease_not_active"
+        if invalid:
+            assert invalid not in heartbeat.text
+        release = await client.delete(
+            f"/api/documents/{doc_id}/edit-lease",
+            headers=_lease_headers(invalid),
+        )
+        assert release.status_code == 409
+        assert release.json()["detail"]["code"] == "edit_lease_not_active"
+        if invalid:
+            assert invalid not in release.text
+
+    assert documents_service.is_edit_lease_active(doc_id)
+    assert documents_service.edit_leases.remaining_seconds(doc_id, token) == 30.0
+
+    legacy_release = await client.delete(
+        f"/api/documents/{doc_id}/edit-lease", headers=JSON_HEADERS
+    )
+    assert legacy_release.status_code == 409
+    assert legacy_release.json()["detail"]["code"] == "edit_lease_not_active"
+    assert documents_service.is_edit_lease_active(doc_id)
+    assert documents_service.edit_leases.remaining_seconds(doc_id, token) == 30.0
+
+
+async def test_edit_lease_cap_boundary_and_expired_purge(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    created = await _create_document(client, "Lease cap")
+    doc_id = created["id"]
+    other = await _create_document(client, "Other lease cap")
+    other_doc_id = other["id"]
+    now = [1000.0]
+    monkeypatch.setattr(edit_leases, "clock", lambda: now[0])
+
+    tokens: set[str] = set()
+    for _ in range(
+        documents_service.MAX_ACTIVE_EDIT_LEASES_PER_DOCUMENT
+    ):
+        response = await client.post(
+            f"/api/documents/{doc_id}/edit-lease", headers=JSON_HEADERS
+        )
+        assert response.status_code == 200
+        tokens.add(response.json()["lease_token"])
+    assert len(tokens) == 32
+    assert documents_service.MAX_ACTIVE_EDIT_LEASES_PER_DOCUMENT == 32
+
+    overflow = await client.post(
+        f"/api/documents/{doc_id}/edit-lease", headers=JSON_HEADERS
+    )
+    assert overflow.status_code == 409
+    assert overflow.json() == {"detail": {"code": "too_many_edit_leases"}}
+    assert documents_service.is_edit_lease_active(doc_id)
+
+    other_acquire = await client.post(
+        f"/api/documents/{other_doc_id}/edit-lease", headers=JSON_HEADERS
+    )
+    assert other_acquire.status_code == 200
+
+    now[0] = 1030.0
+    after_expiry = await client.post(
+        f"/api/documents/{doc_id}/edit-lease", headers=JSON_HEADERS
+    )
+    assert after_expiry.status_code == 200
+    fresh_token = after_expiry.json()["lease_token"]
+    assert fresh_token not in tokens
+    old_token = next(iter(tokens))
+    stale = await client.post(
+        f"/api/documents/{doc_id}/edit-lease",
+        headers=_lease_headers(old_token),
+    )
+    assert stale.status_code == 409
+    assert stale.json()["detail"]["code"] == "edit_lease_not_active"
+
+
+async def test_document_deletion_clears_all_edit_lease_tokens(
+    client: AsyncClient,
+) -> None:
+    created = await _create_document(client, "Delete leases")
+    doc_id = created["id"]
+    other = await _create_document(client, "Keep lease")
+    other_doc_id = other["id"]
+    first = await client.post(
+        f"/api/documents/{doc_id}/edit-lease", headers=JSON_HEADERS
+    )
+    second = await client.post(
+        f"/api/documents/{doc_id}/edit-lease", headers=JSON_HEADERS
+    )
+    token = first.json()["lease_token"]
+    assert second.status_code == 200
+    other_lease = await client.post(
+        f"/api/documents/{other_doc_id}/edit-lease", headers=JSON_HEADERS
+    )
+    assert other_lease.status_code == 200
+    assert documents_service.is_edit_lease_active(doc_id)
+
+    deleted = await client.delete(f"/api/documents/{doc_id}", headers=JSON_HEADERS)
+    assert deleted.status_code == 204
+    assert not documents_service.is_edit_lease_active(doc_id)
+    assert documents_service.edit_leases.remaining_seconds(doc_id) == 0.0
+    assert documents_service.is_edit_lease_active(other_doc_id)
+
+    heartbeat = await client.post(
+        f"/api/documents/{doc_id}/edit-lease",
+        headers=_lease_headers(token),
+    )
+    assert heartbeat.status_code == 404
+
+
+async def test_edit_lease_restart_and_redaction(
+    client: AsyncClient,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    created = await _create_document(client, "Restart leases")
+    doc_id = created["id"]
+    now = [1000.0]
+    monkeypatch.setattr(edit_leases, "clock", lambda: now[0])
+    caplog.set_level("DEBUG")
+    acquired = await client.post(
+        f"/api/documents/{doc_id}/edit-lease", headers=JSON_HEADERS
+    )
+    token = acquired.json()["lease_token"]
+
+    second = await client.post(
+        f"/api/documents/{doc_id}/edit-lease", headers=JSON_HEADERS
+    )
+    second_token = second.json()["lease_token"]
+    assert second_token != token
+    assert documents_service.is_edit_lease_active(doc_id)
+    assert documents_service.edit_leases.remaining_seconds(doc_id, token) == 30.0
+
+    rejected = await client.post(
+        f"/api/documents/{doc_id}/edit-lease",
+        headers=_lease_headers(f"{token}-foreign"),
+    )
+    assert rejected.status_code == 409
+    assert rejected.json()["detail"]["code"] == "edit_lease_not_active"
+    assert token not in rejected.text
+
+    edit_leases.clear()
+    assert not documents_service.is_edit_lease_active(doc_id)
+    old_heartbeat = await client.post(
+        f"/api/documents/{doc_id}/edit-lease",
+        headers=_lease_headers(token),
+    )
+    assert old_heartbeat.status_code == 409
+    assert old_heartbeat.json()["detail"]["code"] == "edit_lease_not_active"
+    reacquired = await client.post(
+        f"/api/documents/{doc_id}/edit-lease", headers=JSON_HEADERS
+    )
+    assert reacquired.status_code == 200
+    new_token = reacquired.json()["lease_token"]
+    assert new_token != token
+
+    legacy_heartbeat = await client.post(
+        f"/api/documents/{doc_id}/edit-lease", headers=JSON_HEADERS
+    )
+    assert legacy_heartbeat.status_code == 200
+    legacy_token = legacy_heartbeat.json()["lease_token"]
+    assert legacy_token != new_token
+    assert documents_service.edit_leases.remaining_seconds(doc_id, new_token) == 30.0
+
+    legacy_delete = await client.delete(
+        f"/api/documents/{doc_id}/edit-lease", headers=JSON_HEADERS
+    )
+    assert legacy_delete.status_code == 409
+    released = await client.delete(
+        f"/api/documents/{doc_id}/edit-lease",
+        headers=_lease_headers(new_token),
+    )
+    assert released.status_code == 204
+    assert documents_service.is_edit_lease_active(doc_id)
+
+    for value in (token, second_token, new_token):
+        assert value not in caplog.text
+        assert value not in rejected.text
 
 async def test_service_commit_version_stale_rolls_back(
     client: AsyncClient,
