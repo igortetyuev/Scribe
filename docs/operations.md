@@ -122,7 +122,7 @@ The script is idempotent and performs preflight checks (SSH/sudo, PostgreSQL, Ca
 
 The deployment is not operationally usable until authentication bootstrap is completed: deploy and provision never create users or passwords, and no user is provisioned automatically. Until an admin user exists, login is impossible and settings/semantic endpoints fail closed.
 
-1. Choose a canonical lowercase admin username (for example `igor`).
+1. Choose a canonical lowercase admin username (for example `admin`).
 2. As root on the server, edit `/etc/scribe/.env` preserving `scribe:scribe` ownership and mode `0600`, and set `SCRIBE_ADMIN_USERNAME=<canonical-admin-username>`.
 3. Create the same user as the `scribe` user with the service environment loaded. Replace `/srv/scribe/app` with your `SCRIBE_DEST` when it differs:
 
@@ -251,17 +251,17 @@ Covers both fresh installs and upgrades. Every first auth bootstrap requires a c
 
 1. Take a `pg_dump` backup (see "Backup, data-preserving recovery, and rollback").
 2. Deploy the code and run `alembic upgrade head` — schema-only, no data decisions.
-3. Set `SCRIBE_ADMIN_USERNAME=igor` in `/etc/scribe/.env` (mode `0600`, owner `scribe:scribe`).
-4. Create the admin user with secure interactive or `--password-stdin` input: fresh install without legacy rows — `scribe user add igor`; upgrade with pre-existing NULL-owned documents/folders — `scribe user add igor --adopt-unowned`, which atomically adopts legacy NULL-owned rows and marks their semantic state dirty.
+3. Set `SCRIBE_ADMIN_USERNAME=admin` in `/etc/scribe/.env` (mode `0600`, owner `scribe:scribe`).
+4. Create the admin user with secure interactive or `--password-stdin` input: fresh install without legacy rows — `scribe user add admin`; upgrade with pre-existing NULL-owned documents/folders — `scribe user add admin --adopt-unowned`, which atomically adopts legacy NULL-owned rows and marks their semantic state dirty.
 5. Restart `scribe.service`.
 6. Live verification checklist:
    - anonymous `GET /scribe/api/documents` -> 401 `authentication_required`;
    - login sets `scribe_session` with `HttpOnly`, `SameSite=Lax`, `Path=/` (and `Secure` per `SCRIBE_COOKIE_SECURE`);
    - non-admin settings access -> 403 `admin_required`;
    - WebSocket on an owned document accepts while foreign/missing-cookie cases close as documented (4404/4401);
-   - pre-existing documents are visible only to `igor`;
+   - pre-existing documents are visible only to `admin`;
    - semantic owner payload is present after reconciliation without printing chunk text.
-7. If the user already exists or adoption was forgotten, `scribe user adopt-unowned igor` is the idempotent recovery.
+7. If the user already exists or adoption was forgotten, `scribe user adopt-unowned admin` is the idempotent recovery.
 
 ## Document sharing
 

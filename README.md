@@ -1,99 +1,83 @@
 # Scribe
 
-Scribe — это самодостаточное рабочее пространство для преобразования голоса в документы, предназначенное для доверенной локальной сети (LAN). Оно записывает речь в браузере, транскрибирует её через сервис распознавания речи (STT), совместимый с OpenAI, и использует LLM для применения каждой реплики к структурированному документу в формате Markdown. Интерфейс показывает живые реплики («реплики») рядом с изменяющимся документом, с возможностью ручного редактирования, историей версий, вычиткой и экспортом в Markdown.
+**English** | [Русский](README.ru.md)
 
-Веб-интерфейс в настоящее время на русском языке; язык STT по умолчанию также русский (`ru`), но параметры бэкенда позволяют настраивать язык/модель/конечную точку.
+Scribe is a self-hosted web app that turns speech into a structured Markdown document. You speak in the browser, Scribe transcribes your speech through an OpenAI-compatible STT service, and an LLM applies each utterance to the document: it extends sections, refines wording, and keeps the structure and numbering consistent. A live feed of utterances sits next to the document. You can edit the document by hand, restore earlier versions, proofread it, and export it to `.md`.
+
+The UI is currently available in Russian only. Speech recognition defaults to Russian; STT and LLM endpoints and models are configurable.
 
 > [!WARNING]
-> **У Scribe есть аутентификация, владение документами/папками по пользователям и совместный доступ к документам (приглашения с правами `view`/`edit`), но нет административного веб-интерфейса.** Глобальные настройки времени выполнения/провайдеров/семантики видимы и изменяемы только для настроенного администратора (`SCRIBE_ADMIN_USERNAME`). Сервис по-прежнему разработан для развёртывания на loopback/одном экземпляре/доверенной LAN: не выставляйте его в недоверенные сети или интернет без отдельного обзора усиления безопасности. Подробности — в [docs/operations.md](docs/operations.md).
+> Scribe is designed to run on a single machine or inside a trusted local network. It has password login, per-user documents, and document sharing, but it has not been security-audited for internet exposure. Do not expose it to untrusted networks without your own hardening. See [docs/operations.md](docs/operations.md) for details.
 
-## Возможности
+## Features
 
-- Захват микрофона в браузере как 16 кГц моно PCM16, потоковая передача по WebSocket для каждого документа.
-- Сегментация голосовой активности с обнаружением пауз, потоковая STT и резервный пакетный режим.
-- Редактирование документа LLM через ограниченные структурированные операции, а не свободные переписывания.
-- Живой список реплик, рендеринг документа, ручное редактирование блоков/Markdown, упорядоченная история правок, восстановление версий и экспорт в `.md`.
-- Организация файлов: серверные вложенные папки с перетаскиванием документов и папок в папки (нативный HTML5 drag&drop), меню элементов «...» (для документов — у владельца Поделиться/Копировать/Переименовать/Удалить, у принятого `edit`-получателя Копировать/Переименовать, у `view`-получателя только Копировать; для папок — Переименовать/Удалить), встроенное переименование, навигация по хлебным крошкам и сортировка по имени/дате создания/дате обновления с сохранением направления. Копирование документа создаёт независимую копию с заголовком «… (копия)»; папку можно удалить только если она пуста (рекурсивного удаления нет). Подробности — в [docs/operations.md](docs/operations.md).
-- Совместный доступ к документам: владелец приглашает пользователя по точному каноничному имени с правами `view` или `edit` (`edit` включает `view`); получатель принимает/отклоняет приглашение, может покинуть документ или заблокировать отправителя (заблокированные отправители видимы и могут быть разблокированы). Принятые документы лежат в системной папке «Общие» (`kind='shared'`, создаётся ровно один раз на пользователя, нельзя переименовать/удалить/переместить; приватные элементы не могут войти в это поддерево, общие — выйти из него). Получатель может копировать расшаренный документ — копия становится его приватным документом в корне (`folder_id=None`), без шаринга. Центр общего доступа обновляется по запросу (открытию/мутациям), без realtime-пуша; realtime-синхронизация самого документа работает и для получателей через существующие WebSocket-подключения. Ре-шаринг получателя и передача владения не реализованы. При включённом семантическом слое контент редактора индексируется в owner-keyed семантической коллекции владельца, а не получателя. Подробности — в [docs/operations.md](docs/operations.md).
-- Ручные правки применяются сразу, а затем асинхронно служат триггером LLM: редактор учитывает их как уточнение контекста и распространяет прямые следствия (названия, термины, логические связи, нумерацию), не отменяя правку пользователя при ошибке LLM.
-- Консервативная вычитка всего документа, ручная или автоматическая после настраиваемой паузы без речи. Вычитка сохраняет исходные транскрипты и может быть отменена восстановлением предыдущей версии.
-- Семантический слой (Qdrant) отключён по умолчанию и настраивается во время работы в UI/API: ограниченный справочный контекст для редактирования голосовых реплик и асинхронная устойчивая индексация документов (BGE-M3/1024, именованные векторы). Массового автобэкфилла существующих документов при миграции нет; переменные окружения задают только значения по умолчанию/резервные значения. Подробности — в [docs/operations.md](docs/operations.md).
-- Настройки времени выполнения (UI/API) для STT, LLM, VAD, параметров вычитки и семантического слоя.
-- Ключ API LLM может храниться в базе данных в зашифрованном виде с использованием серверного ключа Fernet.
-- PostgreSQL в продакшене; SQLite доступен для локальной разработки и тестов.
-- Аудио обрабатывается транзиторно в памяти и не сохраняется и не логгируется приложением.
-- Одновременная работа нескольких вкладок/браузеров одного пользователя с одним документом: после каждого успешного изменения документа (метаданные, ручная правка, восстановление версии, удаление реплики, изменение прав доступа к шару) сервер рассылает по WebSocket подключениям этого документа событие `document_changed`, а клиент выполняет полную пересинхронизацию документа; список документов и дерево папок по-прежнему обновляются по запросу, без realtime-синхронизации. Доставка событий — best-effort через очередь в памяти процесса (события могут теряться при нагрузке); восстановление после разрыва — переподключение WebSocket и полная пересинхронизация. Совместная работа разных пользователей реализована через принятые шары: те же события `document_changed` доставляются всем WebSocket-подключениям документа, включая принятым получателям (права `view`/`edit` ограничивают запись). Коммиты изменения прав доступа к шару (назначение прав, отзыв владельцем, выход получателя) публикуют эту же инвалидацию `document_changed` с причиной `sharing_access` для открытых клиентских подключений документа.
-- Одновременная запись или загрузка аудио из нескольких независимых подключений владельца и принятых получателей с правами `edit` в один документ (подключения `view`-получателей записывать/загружать не могут): все реплики попадают в общую устойчивую очередь обработки документа. Одно WebSocket-подключение управляет не более чем одной активной сессией записи (одновременный захват микрофона и загрузка файла в одном подключении не поддерживаются); лимит — 8 активных сессий записи на документ, 9-я отклоняется с `recording_session_limit_reached`. Состояние записи не переживает перезапуск бэкенда — запись нужно начать заново.
-- Токенизированные аренды редактирования (edit leases): каждая вкладка/контекст редактирования получает независимый непрозрачный токен (TTL 30 с, heartbeat каждые 10 с), до 32 активных аренд на документ. Любая действующая аренда блокирует коммиты фоновых воркеров (редактор и вычитка); токены живут только в памяти процесса, не логируются и требуют повторного получения после перезапуска бэкенда. Подробности протокола — в [docs/operations.md](docs/operations.md).
-- Ручные правки при конфликте версий: сервер по-прежнему возвращает 409 `head_moved`; запись терминального маркера-аудита выполняется отдельной best-effort транзакцией после отклонения/отката CAS, поэтому обычно для неуспешной устаревшей правки создаётся ровно один маркер, но при сбое его записи или падении процесса маркер может потеряться. Авторитетным остаётся 409 `head_moved`, частичное содержимое документа не записывается. Точный терминальный маркер: `kind='manual'`, `status='failed'`, `error_code='conflict'`, `error_detail='manual_edit_not_applied'`, `version_id` NULL и текст «Ручное редактирование не применено: конфликт версий». Бейдж «⚠ конфликт» в «Репликах» показывается для любой строки с `error_code='conflict'` (включая повторяемые конфликты воркера/`manual_trigger`), но примечание «Ручная правка не применена: документ уже изменился.» и скрытие кнопки повтора относятся только к точному терминальному маркеру — у повторяемых conflict-строк кнопка повтора остаётся. UI слияния/разрешения конфликтов и автоматического повтора нет, а явная перезапись поверх текущей головы создаёт отдельную успешную запись.
+- **Voice to document.** Record from the microphone or upload an audio file, with pause detection and streaming recognition. The LLM changes the document through a limited set of validated block operations instead of rewriting it wholesale.
+- **Manual editing.** Edits to individual blocks or to the whole Markdown apply immediately. The LLM then treats them as clarified context and reconciles the rest of the text (names, terms, numbering) without reverting the user's edit.
+- **Version history.** Every change is stored as a version, and any version can be restored. Utterances can be reprocessed, and documents can be exported to Markdown.
+- **Proofreading.** Conservative whole-document proofreading, either manual or automatic after a pause in speech. Original transcripts are preserved, and the result can be rolled back.
+- **Folders.** Nested folders, drag and drop, renaming, copying, and sorting.
+- **Sharing.** The owner invites users with view or edit access. Changes sync in real time across tabs and users, and several participants can record into the same document at once.
+- **Semantic context (optional).** Documents can be indexed in Qdrant, and relevant fragments are added to the LLM context. Disabled by default.
+- **Settings in the UI.** STT, LLM, voice activity detection, proofreading, and semantic-layer parameters can be changed without a restart (admin only).
+- **Privacy.** Audio is processed in memory only and never stored. Transcripts, document text, and keys are never logged. The LLM API key is stored encrypted in the database.
 
-## Архитектура
+## How it works
 
 ```text
-Браузер (React/Vite)
-  микрофон PCM16 + REST/WebSocket
+Browser (React + Vite)
+  microphone (PCM16, 16 kHz) + REST/WebSocket
         │
         ▼
-FastAPI бэкенд ──► OpenAI-совместимый STT-эндпоинт
+Backend (FastAPI) ──► OpenAI-compatible STT
   │   │
-  │   └──► OpenAI-совместимый LLM chat-эндпоинт
+  │   └──► OpenAI-compatible LLM (chat completions)
   ▼
-PostgreSQL или SQLite
+PostgreSQL or SQLite           (optional: Qdrant + embeddings)
 ```
 
-- **`web/`** — фронтенд на React + TypeScript + Vite. Он захватывает аудио с микрофона, потоково передаёт его на бэкенд, отображает документ/реплики и предоставляет UI для редактирования и настроек.
-- **`server/`** — бэкенд на FastAPI + SQLAlchemy async + Alembic. Предоставляет REST API по путям `/api/documents` и `/api/settings`, WebSocket на `/api/documents/{id}/ws`, и проверку работоспособности на `/api/healthz`.
-- **`deploy/`** — скрипты для развёртывания с systemd + PostgreSQL + Caddy для сервера в доверенной LAN.
-- **`docs/operations.md`** — подробное руководство по эксплуатации в продакшене.
+| Directory | Contents |
+| --- | --- |
+| [`web/`](web) | Frontend: React, TypeScript, Vite |
+| [`server/`](server) | Backend: FastAPI, async SQLAlchemy, Alembic, the `scribe` CLI |
+| [`deploy/`](deploy) | Deployment scripts: systemd, PostgreSQL, Caddy |
+| [`docs/operations.md`](docs/operations.md) | Operations guide |
 
-Бэкенд организует очередь задач для каждого документа. Пайплайн STT преобразует завершённые сегменты речи в реплики; редактор LLM преобразует их в валидированные блочные операции; коммиты документа используют compare-and-swap для текущей головы и сохраняют историю версий/правок.
+The backend keeps a processing queue per document: STT turns finished speech segments into utterances, the LLM turns utterances into document operations, and every change is committed as a new version with a conflict check.
 
-Поддерживается строго один экземпляр бэкенда: реестры WebSocket-хаба, сессий записи и аренд редактирования (edit leases) хранятся в памяти процесса и не распределяются между экземплярами; горизонтальное масштабирование и развёртывание нескольких экземпляров не поддерживаются, а консультативная блокировка PostgreSQL предотвращает запуск второго экземпляра и одновременную запись в продакшене. Совместный доступ реализован через принятые шары с правами `view`/`edit`; синхронизация в реальном времени действует между всеми WebSocket-подключениями документа (владельцем и принятыми получателями), центр общего доступа обновляется по запросу. WebSocket-события доставляются best-effort (без гарантии сохранения при перезапуске или перегрузке); восстановление — переподключение и полная пересинхронизация.
+## Requirements
 
-## Требования
+- Python 3.12+ and [uv](https://docs.astral.sh/uv/)
+- Node.js (current LTS) and [pnpm](https://pnpm.io/)
+- An OpenAI-compatible STT service (defaults to `http://127.0.0.1:8300`, model `gigaam-v4`)
+- An OpenAI-compatible LLM endpoint and API key (defaults to DeepSeek)
+- PostgreSQL for production. SQLite is enough for a local run.
 
-Для локальной разработки:
+## Quick start
 
-- Python `>=3.12` и [`uv`](https://docs.astral.sh/uv/)
-- Актуальный LTS-релиз Node.js и `pnpm`
-- OpenAI-совместимый STT-эндпоинт для реальной транскрипции (по умолчанию ожидается `http://127.0.0.1:8300`)
-- OpenAI-совместимый LLM chat-эндпоинт и API-ключ для реального редактирования/вычитки документов
-
-SQLite достаточно для первого локального запуска. PostgreSQL рекомендуется для развёртывания и требуется по предоставленному пути для продакшена.
-
-## Быстрый старт локально
-
-### 1. Бэкенд
+### 1. Backend
 
 ```bash
 cd server
 uv sync
 cp .env.example .env
 
-# Сгенерируйте SCRIBE_SECRET_KEY и вставьте его в .env:
+# Generate an encryption key and put it into .env as SCRIBE_SECRET_KEY
 uv run python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
-# Выберите каноничное имя администратора (строчные латинские буквы) и
-# установите его в .env, например: SCRIBE_ADMIN_USERNAME=igor
+
+# Set the admin username in .env (lowercase Latin letters),
+# e.g. SCRIBE_ADMIN_USERNAME=admin, and check the STT/LLM URLs
 $EDITOR .env
 
 uv run alembic upgrade head
-uv run scribe user add igor
-uv run scribe
+uv run scribe user add admin   # prompts for the password
+uv run scribe                  # http://127.0.0.1:8765
 ```
 
-`igor` — пример; имя должно совпадать с `SCRIBE_ADMIN_USERNAME` в `.env`. Пароль вводится интерактивно (двукратно); безопасная альтернатива — `--password-stdin` (пароль только через stdin, никогда не аргументом). Без созданного пользователя вход невозможен; если `SCRIBE_ADMIN_USERNAME` пуст или не совпадает с существующим пользователем, настройки и семантические эндпоинты остаются закрыты (fail closed) даже после входа. Если в локальной базе уже есть документы, созданные до аутентификации, передайте их пользователю через `uv run scribe user adopt-unowned igor` или флаг `--adopt-unowned` при создании пользователя.
+The username must match `SCRIBE_ADMIN_USERNAME`. Nobody can log in until a user exists. If no admin is configured, settings are closed to everyone. To pass the password from a script, use `--password-stdin`.
 
-Бэкенд по умолчанию слушает `127.0.0.1:8765`. Пример конфигурации использует SQLite (`scribe.db`) для локальной разработки. Для PostgreSQL, установите, например:
+### 2. Frontend
 
-```dotenv
-SCRIBE_DATABASE_URL=postgresql+asyncpg://scribe:<password>@127.0.0.1:5432/scribe
-```
-
-Как минимум, проверьте `SCRIBE_STT_BASE_URL`, `SCRIBE_STT_MODEL`, `SCRIBE_LLM_BASE_URL` и `SCRIBE_LLM_MODEL` для ваших сервисов. Большинство параметров времени выполнения также можно изменить позже в UI настроек.
-
-### 2. Фронтенд
-
-В другом терминале:
+In another terminal:
 
 ```bash
 cd web
@@ -101,61 +85,69 @@ pnpm install
 pnpm dev
 ```
 
-Откройте `http://127.0.0.1:5173`. Loopback является безопасным контекстом браузера, поэтому доступ к микрофону работает без LAN-сертификата во время разработки. Vite проксирует `/api` и WebSocket на `http://127.0.0.1:8765` по умолчанию; переопределите с помощью `VITE_API_TARGET` при необходимости.
+Open <http://127.0.0.1:5173> and log in. Vite proxies `/api` and WebSocket traffic to `http://127.0.0.1:8765` (override with `VITE_API_TARGET`). Browsers allow microphone access on `localhost` without HTTPS.
 
-### 3. Настройка ключей и сервисов
+### 3. LLM key
 
-Ключ LLM можно ввести в UI настроек (доступно после входа под настроенным администратором `SCRIBE_ADMIN_USERNAME`) или установить через CLI. CLI читает только стандартный ввод, поэтому ключ не попадает в аргументы командной строки или историю оболочки:
+Enter the key in the settings UI (as the admin) or via the CLI. The CLI reads the key from stdin only, so it never ends up in your shell history:
 
 ```bash
 cd server
 uv run scribe set-llm-key < /path/to/llm-key-file
 ```
 
-Ключ шифруется с помощью `SCRIBE_SECRET_KEY` перед сохранением в базе данных. Если ключ привязан к одному origin LLM-эндпоинта, а базовый URL позже изменится, установите его снова для нового origin. Переменные окружения `SCRIBE_LLM_API_KEY` и `SCRIBE_STT_API_KEY` существуют как резервные, но зашифрованное значение в базе данных предпочтительнее для ключа LLM.
+The key is encrypted with `SCRIBE_SECRET_KEY` and bound to the LLM endpoint URL: if the URL changes, set the key again. The `SCRIBE_LLM_API_KEY` and `SCRIBE_STT_API_KEY` environment variables are supported as a fallback.
 
-## Конфигурация
+## Configuration
 
-Все переменные окружения бэкенда используют префикс `SCRIBE_`. Скопируйте `server/.env.example` в `server/.env` для локальной разработки; файлы `.env` игнорируются git.
+The backend is configured through `SCRIBE_`-prefixed environment variables (`server/.env`, template: [`server/.env.example`](server/.env.example)). The main ones:
 
-| Переменная | По умолчанию | Назначение |
+| Variable | Default | Purpose |
 | --- | --- | --- |
-| `SCRIBE_DATABASE_URL` | `sqlite+aiosqlite:///./scribe.db` | URL базы данных SQLAlchemy async |
-| `SCRIBE_HOST` / `SCRIBE_PORT` | `127.0.0.1` / `8765` | Адрес привязки бэкенда |
-| `SCRIBE_SECRET_KEY` | пусто | Ключ Fernet для шифрования сохранённого ключа LLM |
-| `SCRIBE_ALLOWED_HOSTS` | только loopback | Разрешённый список `Host`, через запятую |
-| `SCRIBE_ADMIN_USERNAME` | пусто | Единственный настроенный администратор; пусто — настройки/семантика закрыты для всех |
-| `SCRIBE_COOKIE_SECURE` | `auto` | Атрибут `Secure` сессионной cookie: `auto`/`always`/`never` |
-| `SCRIBE_STT_BASE_URL` | `http://127.0.0.1:8300` | OpenAI-совместимый STT-эндпоинт |
-| `SCRIBE_STT_MODEL` | `gigaam-v4` | Название модели STT |
-| `SCRIBE_STT_API_KEY` | пусто | Необязательный резервный ключ STT |
-| `SCRIBE_LLM_BASE_URL` | `https://api.deepseek.com` | OpenAI-совместимый LLM-эндпоинт |
-| `SCRIBE_LLM_MODEL` | `deepseek-v4-pro` | Название модели LLM |
-| `SCRIBE_LLM_API_KEY` | пусто | Необязательный резервный ключ LLM |
-| `SCRIBE_WEB_DIST` | `web/dist` | Необязательное расположение собранного фронтенда |
+| `SCRIBE_DATABASE_URL` | `sqlite+aiosqlite:///./scribe.db` | Database (async SQLAlchemy URL) |
+| `SCRIBE_HOST` / `SCRIBE_PORT` | `127.0.0.1` / `8765` | Backend bind address |
+| `SCRIBE_SECRET_KEY` | — | Fernet key used to encrypt the stored LLM key |
+| `SCRIBE_ALLOWED_HOSTS` | loopback | Allowed `Host` header values, comma-separated |
+| `SCRIBE_ADMIN_USERNAME` | — | Admin user; without it, settings are unavailable to everyone |
+| `SCRIBE_COOKIE_SECURE` | `auto` | `Secure` flag on the session cookie: `auto` / `always` / `never` |
+| `SCRIBE_STT_BASE_URL` | `http://127.0.0.1:8300` | STT endpoint |
+| `SCRIBE_STT_MODEL` | `gigaam-v4` | STT model |
+| `SCRIBE_LLM_BASE_URL` | `https://api.deepseek.com` | LLM endpoint |
+| `SCRIBE_LLM_MODEL` | `deepseek-v4-pro` | LLM model |
+| `SCRIBE_WEB_DIST` | `web/dist` | Path to the built frontend |
 
-Никогда не коммитьте реальные файлы `.env`, имена хостов, подсети, пароли, токены, дампы БД или CA-ключи. Значения, специфичные для развёртывания, должны находиться в игнорируемом git `deploy/.env`; секреты времени выполнения продакшена — в `/etc/scribe/.env` на сервере.
+PostgreSQL example:
 
-## Проверка
+```dotenv
+SCRIBE_DATABASE_URL=postgresql+asyncpg://scribe:<password>@127.0.0.1:5432/scribe
+```
 
-Бэкенд:
+Most runtime parameters (models, timeouts, voice activity detection, proofreading, semantic layer) can be changed later by the admin in the UI; environment variables only set the defaults. Semantic-layer variables (`SCRIBE_SEMANTIC_*`) are described in `.env.example` and [docs/operations.md](docs/operations.md).
+
+### CLI
+
+| Command | Purpose |
+| --- | --- |
+| `scribe` | Start the server |
+| `scribe user add\|list\|edit\|delete` | Manage users (passwords are entered interactively or via stdin only) |
+| `scribe user adopt-unowned <user>` | Assign documents created before authentication existed to a user |
+| `scribe set-llm-key` | Store the LLM key read from stdin |
+| `scribe semantic-check` / `scribe reindex-semantic` | Check and reindex the semantic layer |
+
+Help: `uv run scribe --help`.
+
+## Development and tests
+
+Backend (tests need no PostgreSQL, STT, LLM, or network access):
 
 ```bash
 cd server
-uv sync
 uv run ruff check .
 uv run mypy src
 uv run pytest -q
 ```
 
-Набор тестов бэкенда по умолчанию использует SQLite/фейковые in-memory и не требует PostgreSQL, STT, LLM или сетевого доступа. Интеграционные тесты с PostgreSQL являются опциональными и разрушительными только для тестовой БД с точным именем `scribe_test`:
-
-```bash
-cd server
-SCRIBE_TEST_PG_URL='postgresql+asyncpg://scribe:<password>@127.0.0.1:5432/scribe_test' uv run pytest -m pg -q
-```
-
-Фронтенд:
+Frontend:
 
 ```bash
 cd web
@@ -164,48 +156,43 @@ pnpm test
 pnpm build
 ```
 
-Также существует опциональный живой браузерный smoke-тест в `web/tests/e2e-live.cjs`; он не является частью `pnpm test` и требует развёрнутого HTTPS-инстанса плюс реального настроенного пути STT/LLM.
+Additional checks outside the standard suite:
 
-Отдельная герметичная проверка описана в `web/tests/e2e-local.cjs`; она также не является частью `pnpm test` и запускается командой:
+- **PostgreSQL integration tests.** The test database must be named exactly `scribe_test`; its contents will be wiped:
+  ```bash
+  SCRIBE_TEST_PG_URL='postgresql+asyncpg://scribe:<password>@127.0.0.1:5432/scribe_test' uv run pytest -m pg -q
+  ```
+- **End-to-end browser tests:** `node tests/e2e-local.cjs` and `node tests/e2e-sharing-local.cjs` (run from `web/`). They start a server on a temporary SQLite database with fake STT/LLM services and drive several Google Chrome contexts through playwright-core; no external services are needed. They cover real-time sync, concurrent recording, edit conflicts, and sharing.
+- **Smoke test for a deployed instance:** `web/tests/e2e-live.cjs`. It requires a running HTTPS instance with real STT and LLM services.
 
-```bash
-cd web
-node tests/e2e-local.cjs
-```
+## Deployment
 
-Тест сам поднимает настоящий сервер Scribe (отдельная временная SQLite-БД, эфемерные порты на localhost) вместе с фейковыми серверами STT и OpenAI-совместимого LLM, управляет двумя реальными контекстами Google Chrome (плюс второй вкладкой) через playwright-core с подменённым микрофоном (`tests/fixtures/ru-speech-loop.wav`) и проверяет синхронизацию ручных правок в реальном времени между двумя браузерами, индикатор конфликта при устаревшем сохранении без повтора, сохранение несохранённого черновика при удалённых коммитах (включая несколько вкладок), одновременные сессии записи из обоих браузеров с независимой паузой и видимостью реплик в обоих браузерах, а также задержку и снятие аренды редактирования (edit-lease) воркером. Проверка не требует внешних сервисов или учётных данных: она использует уникальные данные для каждого запуска и очищает только созданное ею; код возврата — `0` при успехе, `1` при ошибке и `2` при неверной конфигурации/пропуске.
+[`deploy/`](deploy) contains `provision.sh` and `deploy.sh` for deploying to a Linux server:
 
-Отдельная браузерная проверка совместного доступа описана в `web/tests/e2e-sharing-local.cjs`; она также не является частью `pnpm test` и запускается командой:
+- a dedicated unprivileged `scribe` user and a systemd service;
+- PostgreSQL;
+- secrets in `/etc/scribe/.env` with mode `0600`;
+- Caddy as an HTTPS reverse proxy on `/scribe`, restricted to configured subnets;
+- migrations, health checks, and rollback of the Caddy configuration on failure.
 
-```bash
-cd web
-node tests/e2e-sharing-local.cjs
-```
+Copy `deploy/.env.example` to `deploy/.env` (not tracked by git) and fill it in. **Read [docs/operations.md](docs/operations.md) before running the scripts:** they need passwordless sudo on the target host and modify `/etc/caddy/Caddyfile` (after taking a backup). This is a reference setup for one specific configuration, not a general-purpose installer.
 
-Тест поднимает настоящий сервер Scribe на scratch SQLite с фейковыми STT/LLM-серверами и тремя реальными контекстами Google Chrome (владелец, `view`, `edit`) и проверяет приглашения/принятие, матрицу прав, строгие правила «Общих», копирование и отзыв доступа. Проверка не требует внешних сервисов или учётных данных; код возврата — `0` при успехе. Подробности и evidence — в [docs/operations.md](docs/operations.md).
+## Limitations
 
-## Развёртывание в продакшене
+- Only a single backend instance is supported: recording state, WebSocket connections, and edit locks live in process memory. With PostgreSQL, a second instance refuses to start.
+- After a backend restart, an active recording has to be started again.
+- Real-time events are delivered best-effort; after a disconnect, the client reconnects and reloads the document.
+- The document list and the sharing center refresh on open and on user actions, not in real time.
+- There is no admin web UI: users are managed through the CLI.
+- There is no conflict-merge UI: a stale manual edit is rejected and the user sees a warning.
 
-`deploy/provision.sh` и `deploy/deploy.sh` реализуют опинированное развёртывание на Linux с:
+## Security
 
-- выделенным непривилегированным системным пользователем `scribe`;
-- подготовкой роли/БД PostgreSQL;
-- `/etc/scribe/.env` с правами `0600` для секретов времени выполнения;
-- управлением через systemd;
-- обратным прокси Caddy с HTTPS на `/scribe`;
-- ограничениями Caddy `remote_ip` на настроенные доверенные подсети;
-- миграциями Alembic, откатом неудачных изменений Caddy, проверками работоспособности и опциональной установкой ключа LLM только через stdin.
+- Keep the backend bound to `127.0.0.1` and expose it only through a proxy you control.
+- Use HTTPS in production: browsers do not grant microphone access without it. If the certificate is issued by an internal CA, install its root certificate on client devices.
+- Never commit `.env` files, `SCRIBE_SECRET_KEY`, database dumps, or API keys.
+- Audio and text are sent to the STT and LLM providers you choose and are processed under their terms. For full privacy, use local models.
 
-Скопируйте `deploy/.env.example` в игнорируемый git `deploy/.env` и заполните там специфичные для сервера плейсхолдеры, а не в отслеживаемых файлах. Прочтите [docs/operations.md](docs/operations.md) перед запуском скриптов: они требуют беспарольного sudo на целевом хосте и изменяют `/etc/caddy/Caddyfile` после создания резервных копий. Скрипты — это эталонный путь для продакшена, а не универсальный установщик для любой конфигурации Linux/Caddy.
+## License
 
-## Примечания по безопасности
-
-- Держите бэкенд доступным только на loopback в продакшене и выставляйте его только через контролируемую вами сетевую границу (предоставленный путь использует ограничения подсетей Caddy в сочетании с аутентификацией приложения и владением документами; это не замена усилению безопасности для недоверенных сетей).
-- Используйте HTTPS в продакшене; браузеры требуют защищённого контекста для захвата микрофона.
-- Установите внутренний корневой CA во все клиентские браузеры, которые будут использовать развёрнутый инстанс.
-- Держите `/etc/scribe/.env`, `SCRIBE_SECRET_KEY`, дампы БД и API-ключи вне репозитория и логов.
-- Приложение намеренно избегает логгирования транскриптов, содержимого документов, API-ключей и зашифрованного секретного материала, но провайдеры LLM/STT всё равно обрабатывают аудио/текст, который вы им отправляете, в соответствии со своими условиями.
-
-## Лицензия
-
-Лицензия MIT. См. [LICENSE](LICENSE).
+[MIT](LICENSE)
