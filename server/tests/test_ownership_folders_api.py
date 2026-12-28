@@ -130,8 +130,11 @@ async def test_folder_list_isolation_two_users_and_null_rows(
     list_a = (await user_a.get("/api/folders")).json()
     list_b = (await user_b.get("/api/folders")).json()
 
-    assert [row["id"] for row in list_a] == [folder_a["id"]]
-    assert [row["id"] for row in list_b] == [folder_b["id"]]
+    shared_a = [row for row in list_a if row["name"] == "Общие"]
+    shared_b = [row for row in list_b if row["name"] == "Общие"]
+    assert len(shared_a) == 1 and len(shared_b) == 1
+    assert [row["id"] for row in list_a] == [folder_a["id"], shared_a[0]["id"]]
+    assert [row["id"] for row in list_b] == [folder_b["id"], shared_b[0]["id"]]
     assert null_folder not in [row["id"] for row in list_a + list_b]
     assert all("owner_id" not in row for row in list_a + list_b)
 
@@ -477,6 +480,58 @@ async def test_owned_empty_folder_delete_still_works(user_a: AsyncClient) -> Non
 # ---------------------------------------------------------------------------
 # 10. Foreign mutations create no rows and leak no owner ids
 # ---------------------------------------------------------------------------
+
+
+# ---------------------------------------------------------------------------
+# 11. Shared system root ownership and cross-user protection
+# ---------------------------------------------------------------------------
+
+
+async def test_shared_root_owned_by_creator_and_isolated(
+    user_a: AsyncClient, user_b: AsyncClient
+) -> None:
+    owner_a = await _user_id(USER_A_USERNAME)
+    owner_b = await _user_id(USER_B_USERNAME)
+
+    list_a = (await user_a.get("/api/folders")).json()
+    list_b = (await user_b.get("/api/folders")).json()
+    shared_a = next(row for row in list_a if row["name"] == "Общие")
+    shared_b = next(row for row in list_b if row["name"] == "Общие")
+
+    assert shared_a["id"] != shared_b["id"]
+    assert shared_a["parent_id"] is None
+    assert shared_b["parent_id"] is None
+    async with db.get_sessionmaker()() as session:
+        assert await session.scalar(
+            select(Folder.owner_id).where(Folder.id == shared_a["id"])
+        ) == owner_a
+        assert await session.scalar(
+            select(Folder.owner_id).where(Folder.id == shared_b["id"])
+        ) == owner_b
+
+
+@pytest.mark.parametrize("endpoint_name", ["patch", "delete"])
+async def test_foreign_shared_root_rejected_identical_404(
+    user_a: AsyncClient, user_b: AsyncClient, endpoint_name: str
+) -> None:
+    list_b = (await user_b.get("/api/folders")).json()
+    shared_b = next(row for row in list_b if row["name"] == "Общие")
+
+    if endpoint_name == "patch":
+        response = await user_a.patch(
+            f"/api/folders/{shared_b['id']}",
+            headers=JSON_HEADERS,
+            json={"name": "hijacked"},
+        )
+    else:
+        response = await user_a.delete(
+            f"/api/folders/{shared_b['id']}", headers=JSON_HEADERS
+        )
+
+    assert response.status_code == 404
+    assert response.json() == FOLDER_NOT_FOUND_BODY
+    list_b_after = (await user_b.get("/api/folders")).json()
+    assert shared_b["id"] in [row["id"] for row in list_b_after]
 
 
 async def test_foreign_mutations_create_no_rows_and_leak_no_owner_ids(

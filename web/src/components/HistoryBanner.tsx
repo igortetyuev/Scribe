@@ -8,6 +8,7 @@ import type { DocumentDetailOut, VersionOut } from '../types'
 export interface HistoryBannerProps {
   document: DocumentDetailOut
   version: VersionOut
+  canRestore?: boolean
   onReturn: () => void
   onRestored?: (updated: DocumentDetailOut) => void
 }
@@ -15,6 +16,7 @@ export interface HistoryBannerProps {
 export function HistoryBanner({
   document,
   version,
+  canRestore = true,
   onReturn,
   onRestored,
 }: HistoryBannerProps) {
@@ -27,7 +29,7 @@ export function HistoryBanner({
   }, [document.id, version.id])
 
   async function handleRestore(): Promise<void> {
-    if (restoring) {
+    if (!canRestore || restoring) {
       return
     }
     const baseVersionId = document.head_version_id
@@ -80,14 +82,16 @@ export function HistoryBanner({
         >
           Вернуться к текущему
         </button>
-        <button
-          type="button"
-          className="btn btn--small btn--primary"
-          onClick={() => void handleRestore()}
-          disabled={restoring}
-        >
-          {restoring ? 'Восстановление…' : 'Восстановить эту версию'}
-        </button>
+        {canRestore && (
+          <button
+            type="button"
+            className="btn btn--small btn--primary"
+            onClick={() => void handleRestore()}
+            disabled={restoring}
+          >
+            {restoring ? 'Восстановление…' : 'Восстановить эту версию'}
+          </button>
+        )}
       </div>
       {error && (
         <div className="error-text history-banner__error" role="alert">

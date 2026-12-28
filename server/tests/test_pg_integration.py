@@ -39,6 +39,8 @@ APP_TABLES = frozenset(
         "folders",
         "users",
         "auth_sessions",
+        "document_shares",
+        "document_share_blocks",
     }
 )
 
@@ -242,6 +244,58 @@ async def test_proofread_kind_migration_on_scratch_database(scratch_url: str) ->
                 text("DELETE FROM utterances WHERE document_id = 900001")
             )
             await conn.execute(text("DELETE FROM documents WHERE id = 900001"))
+        await engine.dispose()
+
+
+async def test_shared_root_unique_index_on_scratch_database(scratch_url: str) -> None:
+    _run_alembic(scratch_url, "upgrade", "head")
+    engine = create_async_engine(scratch_url)
+    username = f"pg-shared-{uuid.uuid4().hex}"
+    try:
+        async with engine.begin() as conn:
+            await conn.execute(
+                text(
+                    "INSERT INTO users (username, created_at, updated_at) "
+                    "VALUES (:username, now(), now())"
+                ),
+                {"username": username},
+            )
+            user_id = (
+                await conn.execute(
+                    text("SELECT id FROM users WHERE username = :username"),
+                    {"username": username},
+                )
+            ).scalar_one()
+            await conn.execute(
+                text(
+                    "INSERT INTO folders (name, parent_id, owner_id, kind, "
+                    "created_at, updated_at) "
+                    "VALUES ('Общие', NULL, :user_id, 'shared', now(), now())"
+                ),
+                {"user_id": user_id},
+            )
+            with pytest.raises(IntegrityError):
+                await conn.execute(
+                    text(
+                        "INSERT INTO folders (name, parent_id, owner_id, kind, "
+                        "created_at, updated_at) "
+                        "VALUES ('Общие', NULL, :user_id, 'shared', now(), now())"
+                    ),
+                    {"user_id": user_id},
+                )
+    finally:
+        async with engine.begin() as conn:
+            await conn.execute(
+                text(
+                    "DELETE FROM folders WHERE owner_id IN "
+                    "(SELECT id FROM users WHERE username = :username)"
+                ),
+                {"username": username},
+            )
+            await conn.execute(
+                text("DELETE FROM users WHERE username = :username"),
+                {"username": username},
+            )
         await engine.dispose()
 
 

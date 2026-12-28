@@ -9,12 +9,19 @@ from typing import Annotated, NoReturn
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from scribe.api.auth import require_auth, require_document_owner
+from scribe.api.auth import (
+    DocumentAccess,
+    require_auth,
+    require_document_edit,
+    require_document_owner,
+    require_document_view,
+)
 from scribe.db import get_session
 from scribe.doc.ops import OpError
 from scribe.models import User
 from scribe.services import documents as documents_service
 from scribe.services import scribing
+from scribe.services import sharing as sharing_service
 from scribe.services import worker as worker_service
 from scribe.services.documents import (
     EDIT_LEASE_TOKEN_HEADER,
@@ -120,15 +127,70 @@ def _raise_http(exc: Exception) -> NoReturn:
             status_code=422,
             detail={"code": "invalid_operation", "op_code": exc.code},
         ) from exc
+    if isinstance(exc, sharing_service.SharingValidationError):
+        logger.info("sharing_validation_error code=%s", exc.code)
+        raise HTTPException(status_code=422, detail={"code": exc.code}) from exc
+    if isinstance(exc, sharing_service.SharingConflictError):
+        logger.info("sharing_conflict code=%s", exc.code)
+        raise HTTPException(status_code=409, detail={"code": exc.code}) from exc
+    if isinstance(exc, sharing_service.SharingNotFoundError):
+        raise HTTPException(
+            status_code=404, detail={"code": "document_not_found"}
+        ) from exc
     raise exc
+
+
+def _access_meta(access: DocumentAccess) -> documents_service.DocumentAccessMeta:
+    """Caller-visible metadata for any resolved document access row.
+
+    Owner rows keep the document's own ``folder_id``; shared rows override
+    it with the share placement. The override is explicit so a NULL share
+    placement never exposes the owner's private ``folder_id``.
+    """
+    return documents_service.DocumentAccessMeta(
+        access=access.access,
+        owner_username=access.owner_username,
+        share_id=access.share_id,
+        folder_id=access.folder_id,
+        folder_id_override=access.share_id is not None,
+    )
 
 
 @router.get("", response_model=list[DocumentOut])
 async def read_documents(
     session: SessionDep, user: CurrentUser
 ) -> list[DocumentOut]:
-    docs = await documents_service.list_documents(session, owner_id=user.id)
-    return [documents_service.document_out(doc) for doc in docs]
+    """Merge owned documents with accepted shared documents, newest-first.
+
+    Pending and declined rows never appear; shared rows carry the caller's
+    access level, owner username, share id, and the share placement folder.
+    """
+    owned = await documents_service.list_documents(session, owner_id=user.id)
+    rows = [
+        documents_service.document_out(
+            doc,
+            meta=documents_service.DocumentAccessMeta(
+                access="owner", owner_username=user.username
+            ),
+        )
+        for doc in owned
+    ]
+    shared = await documents_service.list_shared_documents(session, user.id)
+    for doc, share, owner_username in shared:
+        rows.append(
+            documents_service.document_out(
+                doc,
+                meta=documents_service.DocumentAccessMeta(
+                    access=share.permission,
+                    owner_username=owner_username,
+                    share_id=share.id,
+                    folder_id=share.folder_id,
+                    folder_id_override=True,
+                ),
+            )
+        )
+    rows.sort(key=lambda row: (row.created_at, row.id), reverse=True)
+    return rows
 
 
 @router.post("", response_model=DocumentDetailOut)
@@ -170,9 +232,11 @@ async def import_document(
 async def read_document(
     doc_id: int, session: SessionDep, user: CurrentUser
 ) -> DocumentDetailOut:
-    await require_document_owner(session, doc_id, user)
+    access = await require_document_view(session, doc_id, user)
     try:
-        return await documents_service.get_document_detail_response(session, doc_id)
+        return await documents_service.get_document_detail_response(
+            session, doc_id, meta=_access_meta(access)
+        )
     except Exception as exc:
         _raise_http(exc)
 
@@ -184,25 +248,76 @@ async def patch_document(
     session: SessionDep,
     user: CurrentUser,
 ) -> DocumentOut:
-    await require_document_owner(session, doc_id, user)
-    committed = False
-    try:
-        fields = payload.model_fields_set
-        doc = await documents_service.update_document(
-            session,
-            doc_id,
-            title=payload.title,
-            folder_id=payload.folder_id,
-            title_provided="title" in fields,
-            folder_provided="folder_id" in fields,
+    access = await require_document_view(session, doc_id, user)
+    fields = payload.model_fields_set
+    title_provided = "title" in fields
+    folder_provided = "folder_id" in fields
+    if access.access == "owner":
+        committed = False
+        try:
+            doc = await documents_service.update_document(
+                session,
+                doc_id,
+                title=payload.title,
+                folder_id=payload.folder_id,
+                title_provided=title_provided,
+                folder_provided=folder_provided,
+            )
+            committed = True
+            return documents_service.document_out(doc, meta=_access_meta(access))
+        except Exception as exc:
+            _raise_http(exc)
+        finally:
+            if committed:
+                _publish_document_changed(doc_id, "metadata")
+    # Recipient branching: title-only requires edit and updates the owner
+    # document title; folder-only moves the recipient's share placement and
+    # never touches documents.folder_id; mixed patches are rejected before
+    # either write.
+    if title_provided and folder_provided:
+        raise HTTPException(
+            status_code=422, detail={"code": "mixed_shared_patch_unsupported"}
         )
-        committed = True
-        return documents_service.document_out(doc)
+    if not title_provided and not folder_provided:
+        raise HTTPException(status_code=422, detail={"code": "empty_patch"})
+    if title_provided:
+        # Re-resolve access after acquiring the document row lock so a
+        # committed edit->view downgrade or revoke cannot be bypassed by a
+        # stale pre-lock authorization decision.
+        access = await require_document_edit(session, doc_id, user)
+        committed = False
+        try:
+            doc = await documents_service.update_document(
+                session, doc_id, title=payload.title, title_provided=True
+            )
+            committed = True
+            return documents_service.document_out(doc, meta=_access_meta(access))
+        except Exception as exc:
+            _raise_http(exc)
+        finally:
+            if committed:
+                _publish_document_changed(doc_id, "metadata")
+    if payload.folder_id is None:
+        raise HTTPException(status_code=422, detail={"code": "invalid_folder"})
+    share_id = access.share_id
+    if share_id is None:
+        # Impossible for accepted shared rows; keep the indistinguishable 404.
+        raise HTTPException(
+            status_code=404, detail={"code": "document_not_found"}
+        )
+    try:
+        share = await sharing_service.update_share_placement(
+            session,
+            share_id=share_id,
+            recipient_id=user.id,
+            folder_id=payload.folder_id,
+        )
     except Exception as exc:
         _raise_http(exc)
-    finally:
-        if committed:
-            _publish_document_changed(doc_id, "metadata")
+    doc = await documents_service.get_document(session, doc_id)
+    meta = _access_meta(access)
+    meta.folder_id = share.folder_id
+    return documents_service.document_out(doc, meta=meta)
 
 
 @router.delete("/{doc_id}", status_code=204)
@@ -225,7 +340,7 @@ async def read_version(
     session: SessionDep,
     user: CurrentUser,
 ) -> VersionOut:
-    await require_document_owner(session, doc_id, user)
+    await require_document_view(session, doc_id, user)
     try:
         version = await documents_service.get_document_version(session, doc_id, version_id)
         return documents_service.version_out(version)
@@ -240,7 +355,7 @@ async def export_document(
     user: CurrentUser,
     version_id: int | None = Query(default=None, ge=1),
 ) -> Response:
-    await require_document_owner(session, doc_id, user)
+    await require_document_view(session, doc_id, user)
     try:
         markdown = await documents_service.export_document_markdown(
             session, doc_id, version_id
@@ -257,7 +372,7 @@ async def manual_op(
     session: SessionDep,
     user: CurrentUser,
 ) -> DocumentDetailOut:
-    await require_document_owner(session, doc_id, user)
+    access = await require_document_edit(session, doc_id, user)
     committed = False
     trigger_enqueued = False
     try:
@@ -269,7 +384,9 @@ async def manual_op(
         )
         committed = True
         trigger_enqueued = True
-        detail = await documents_service.get_document_detail_response(session, doc_id)
+        detail = await documents_service.get_document_detail_response(
+            session, doc_id, meta=_access_meta(access)
+        )
     except HeadMovedError as exc:
         await _record_manual_conflict(session, doc_id)
         _raise_http(exc)
@@ -290,7 +407,7 @@ async def put_content(
     session: SessionDep,
     user: CurrentUser,
 ) -> DocumentDetailOut:
-    await require_document_owner(session, doc_id, user)
+    access = await require_document_edit(session, doc_id, user)
     committed = False
     trigger_enqueued = False
     try:
@@ -303,7 +420,9 @@ async def put_content(
         )
         committed = True
         trigger_enqueued = True
-        detail = await documents_service.get_document_detail_response(session, doc_id)
+        detail = await documents_service.get_document_detail_response(
+            session, doc_id, meta=_access_meta(access)
+        )
     except HeadMovedError as exc:
         await _record_manual_conflict(session, doc_id)
         _raise_http(exc)
@@ -325,7 +444,7 @@ async def restore_document(
     user: CurrentUser,
     payload: RestoreRequest | None = None,
 ) -> DocumentDetailOut:
-    await require_document_owner(session, doc_id, user)
+    access = await require_document_edit(session, doc_id, user)
     committed = False
     try:
         base_version_id = payload.base_version_id if payload is not None else None
@@ -333,7 +452,9 @@ async def restore_document(
             session, doc_id, version_id, base_version_id
         )
         committed = True
-        return await documents_service.get_document_detail_response(session, doc_id)
+        return await documents_service.get_document_detail_response(
+            session, doc_id, meta=_access_meta(access)
+        )
     except Exception as exc:
         _raise_http(exc)
     finally:
@@ -345,12 +466,23 @@ async def restore_document(
 async def copy_document(
     doc_id: int, session: SessionDep, user: CurrentUser
 ) -> DocumentOut:
-    await require_document_owner(session, doc_id, user)
+    access = await require_document_view(session, doc_id, user)
     try:
+        # Recipient copies are recipient-owned, unshared, placed at the
+        # recipient private root, and independent of the owner's folder; the
+        # response always describes the new caller-owned copy.
         doc = await documents_service.copy_document(
-            session, doc_id, owner_id=user.id
+            session,
+            doc_id,
+            owner_id=user.id,
+            inherit_folder=access.access == "owner",
         )
-        return documents_service.document_out(doc)
+        return documents_service.document_out(
+            doc,
+            meta=documents_service.DocumentAccessMeta(
+                access="owner", owner_username=user.username
+            ),
+        )
     except Exception as exc:
         _raise_http(exc)
 
@@ -362,7 +494,7 @@ async def create_edit_lease(
     session: SessionDep,
     user: CurrentUser,
 ) -> LeaseOut:
-    await require_document_owner(session, doc_id, user)
+    await require_document_edit(session, doc_id, user)
     token = request.headers.get(EDIT_LEASE_TOKEN_HEADER)
     try:
         if token is None:
@@ -386,7 +518,7 @@ async def delete_edit_lease(
     session: SessionDep,
     user: CurrentUser,
 ) -> Response:
-    await require_document_owner(session, doc_id, user)
+    await require_document_edit(session, doc_id, user)
     token = request.headers.get(EDIT_LEASE_TOKEN_HEADER)
     try:
         if token is None or not documents_service.release_edit_lease(doc_id, token):
@@ -402,12 +534,14 @@ async def proofread_document(
     session: SessionDep,
     user: CurrentUser,
 ) -> DocumentDetailOut:
-    await require_document_owner(session, doc_id, user)
+    access = await require_document_edit(session, doc_id, user)
     enqueued = False
     try:
         await worker_service.enqueue_proofread(session, doc_id, wake=False)
         enqueued = True
-        detail = await documents_service.get_document_detail_response(session, doc_id)
+        detail = await documents_service.get_document_detail_response(
+            session, doc_id, meta=_access_meta(access)
+        )
     except Exception as exc:
         _raise_http(exc)
     finally:
@@ -422,12 +556,14 @@ async def reprocess_document(
     session: SessionDep,
     user: CurrentUser,
 ) -> DocumentDetailOut:
-    await require_document_owner(session, doc_id, user)
+    access = await require_document_edit(session, doc_id, user)
     enqueued = False
     try:
         await worker_service.enqueue_reprocess(session, doc_id, wake=False)
         enqueued = True
-        detail = await documents_service.get_document_detail_response(session, doc_id)
+        detail = await documents_service.get_document_detail_response(
+            session, doc_id, meta=_access_meta(access)
+        )
     except Exception as exc:
         _raise_http(exc)
     finally:
@@ -443,7 +579,7 @@ async def create_text_utterance(
     session: SessionDep,
     user: CurrentUser,
 ) -> DocumentDetailOut:
-    await require_document_owner(session, doc_id, user)
+    access = await require_document_edit(session, doc_id, user)
     enqueued = False
     try:
         await worker_service.enqueue_text_utterance(
@@ -453,7 +589,9 @@ async def create_text_utterance(
             wake=False,
         )
         enqueued = True
-        detail = await documents_service.get_document_detail_response(session, doc_id)
+        detail = await documents_service.get_document_detail_response(
+            session, doc_id, meta=_access_meta(access)
+        )
     except Exception as exc:
         _raise_http(exc)
     finally:
@@ -472,12 +610,14 @@ async def delete_utterance(
     session: SessionDep,
     user: CurrentUser,
 ) -> DocumentDetailOut:
-    await require_document_owner(session, doc_id, user)
+    access = await require_document_edit(session, doc_id, user)
     committed = False
     try:
         await documents_service.delete_last_utterance(session, doc_id, utterance_id)
         committed = True
-        return await documents_service.get_document_detail_response(session, doc_id)
+        return await documents_service.get_document_detail_response(
+            session, doc_id, meta=_access_meta(access)
+        )
     except Exception as exc:
         _raise_http(exc)
     finally:
@@ -495,12 +635,14 @@ async def retry_utterance(
     session: SessionDep,
     user: CurrentUser,
 ) -> DocumentDetailOut:
-    await require_document_owner(session, doc_id, user)
+    access = await require_document_edit(session, doc_id, user)
     try:
         await worker_service.retry_failed_utterance(
             session, doc_id, utterance_id, wake=False
         )
-        detail = await documents_service.get_document_detail_response(session, doc_id)
+        detail = await documents_service.get_document_detail_response(
+            session, doc_id, meta=_access_meta(access)
+        )
     except Exception as exc:
         _raise_http(exc)
     worker_service.wake_document(doc_id)

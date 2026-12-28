@@ -21,6 +21,10 @@ import type {
   RestoreRequest,
   SemanticCheckResult,
   SettingsUpdate,
+  ShareCreateRequest,
+  ShareOut,
+  SharePermissionRequest,
+  SharingOverview,
   TextUtteranceCreateRequest,
   VersionOut,
 } from './types'
@@ -105,6 +109,26 @@ const ERROR_MESSAGES: Record<string, string> = {
   too_many_attempts: 'Слишком много попыток входа. Подождите и повторите позже.',
   admin_required: 'Действие доступно только администратору.',
   invalid_password: 'Пароль должен содержать от 8 до 256 символов.',
+  share_recipient_unavailable:
+    'Получатель недоступен. Проверьте имя пользователя и повторите попытку.',
+  invalid_username: 'Некорректное имя пользователя.',
+  invalid_permission: 'Недопустимый уровень доступа.',
+  self_share: 'Нельзя расшарить документ самому себе.',
+  permission_conflict:
+    'У этого получателя уже есть доступ к документу с другим уровнем.',
+  share_not_pending: 'Приглашение больше не ожидает ответа.',
+  share_not_accepted: 'Этот общий доступ ещё не принят.',
+  must_leave_first:
+    'Сначала выйдите из общего документа, затем заблокируйте отправителя.',
+  share_not_found: 'Общий доступ не найден.',
+  block_not_found: 'Блокировка отправителя не найдена.',
+  system_folder_protected:
+    'Системную папку нельзя переименовывать, перемещать или удалять.',
+  shared_folder_boundary:
+    'Нельзя перемещать элементы между личным и общим деревом.',
+  mixed_shared_patch_unsupported:
+    'Общий документ нельзя одновременно переименовывать и перемещать.',
+  edit_access_required: 'Для этого действия нужен доступ на редактирование.',
   ...PROOFREAD_ERROR_MESSAGES,
   ...REPROCESS_ERROR_MESSAGES,
 }
@@ -562,6 +586,91 @@ export async function changePassword(
     body: payload,
     signal,
   })
+}
+
+export async function listDocumentShares(
+  documentId: number,
+  signal?: AbortSignal,
+): Promise<ShareOut[]> {
+  return apiFetch<ShareOut[]>(`/api/documents/${documentId}/shares`, { signal })
+}
+
+export async function createDocumentShare(
+  documentId: number,
+  payload: ShareCreateRequest,
+  signal?: AbortSignal,
+): Promise<ShareOut> {
+  return apiFetch<ShareOut>(`/api/documents/${documentId}/shares`, {
+    method: 'POST',
+    body: payload,
+    signal,
+  })
+}
+
+export async function updateDocumentShare(
+  documentId: number,
+  shareId: number,
+  payload: SharePermissionRequest,
+  signal?: AbortSignal,
+): Promise<ShareOut> {
+  return apiFetch<ShareOut>(`/api/documents/${documentId}/shares/${shareId}`, {
+    method: 'PATCH',
+    body: payload,
+    signal,
+  })
+}
+
+export async function deleteDocumentShare(
+  documentId: number,
+  shareId: number,
+): Promise<void> {
+  await apiFetch<void>(`/api/documents/${documentId}/shares/${shareId}`, {
+    method: 'DELETE',
+  })
+}
+
+export async function getSharingOverview(
+  signal?: AbortSignal,
+): Promise<SharingOverview> {
+  return apiFetch<SharingOverview>('/api/sharing/overview', { signal })
+}
+
+export async function acceptShare(
+  shareId: number,
+  signal?: AbortSignal,
+): Promise<ShareOut> {
+  return apiFetch<ShareOut>(`/api/shares/${shareId}/accept`, {
+    method: 'POST',
+    signal,
+  })
+}
+
+export async function declineShare(
+  shareId: number,
+  signal?: AbortSignal,
+): Promise<ShareOut> {
+  return apiFetch<ShareOut>(`/api/shares/${shareId}/decline`, {
+    method: 'POST',
+    signal,
+  })
+}
+
+export async function blockShare(
+  shareId: number,
+  signal?: AbortSignal,
+): Promise<ShareOut> {
+  return apiFetch<ShareOut>(`/api/shares/${shareId}/block`, {
+    method: 'POST',
+    signal,
+  })
+}
+
+export async function leaveShare(shareId: number): Promise<void> {
+  await apiFetch<void>(`/api/shares/${shareId}`, { method: 'DELETE' })
+}
+
+export async function unblockSender(blockId: number): Promise<void> {
+  await apiFetch<void>(`/api/sharing/blocks/${blockId}`, { method: 'DELETE' })
 }
 
 export function documentSocketUrl(documentId: number): string {

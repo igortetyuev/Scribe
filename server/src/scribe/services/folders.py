@@ -10,7 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from scribe.db import utcnow
-from scribe.models import Document, Folder
+from scribe.models import Document, DocumentShare, Folder
 from scribe.text import contains_surrogate
 
 logger = logging.getLogger(__name__)
@@ -36,6 +36,17 @@ class FolderNotEmptyError(Exception):
 
 class FolderCycleError(Exception):
     """A folder move would create a cycle in the folder tree."""
+
+
+class SystemFolderError(Exception):
+    """The folder is a protected system folder; the operation is rejected."""
+
+
+class SharedFolderBoundaryError(FolderValidationError):
+    """A move would cross the shared-subtree boundary."""
+
+    def __init__(self) -> None:
+        super().__init__("shared_folder_boundary")
 
 
 def _check_controls(value: str) -> None:
@@ -75,6 +86,7 @@ class FolderOut(BaseModel):
 
     id: int
     name: str
+    kind: str
     parent_id: int | None
     created_at: datetime
     updated_at: datetime
@@ -144,6 +156,56 @@ async def _ensure_no_cycle(
         current = parent.parent_id
 
 
+async def _in_shared_subtree(session: AsyncSession, folder: Folder) -> bool:
+    """True when the folder is the shared root or lives inside its subtree."""
+    current: Folder | None = folder
+    seen: set[int] = set()
+    while current is not None and current.id not in seen:
+        if current.kind == "shared":
+            return True
+        seen.add(current.id)
+        if current.parent_id is None:
+            break
+        current = await session.get(Folder, current.parent_id)
+    return False
+
+
+async def folder_in_shared_subtree(
+    session: AsyncSession, folder_id: int | None
+) -> bool:
+    """True when ``folder_id`` is the shared root or lives inside its subtree.
+
+    Identity is the real ``kind='shared'`` ancestry, never the localized
+    «Общие» name. A missing or NULL folder id is never inside the subtree.
+    """
+    if folder_id is None:
+        return False
+    folder = await session.get(Folder, folder_id)
+    if folder is None:
+        return False
+    return await _in_shared_subtree(session, folder)
+
+
+async def _ensure_shared_boundary(
+    session: AsyncSession, folder: Folder, parent_id: int | None
+) -> None:
+    """Reject moves that would move a folder across the shared-subtree edge.
+
+    Shared placements may be organized inside the subtree; ordinary private
+    folders cannot enter and inner folders cannot leave.
+    """
+    folder_shared = await _in_shared_subtree(session, folder)
+    if parent_id is None:
+        parent_shared = False
+    else:
+        parent = await session.get(Folder, parent_id)
+        if parent is None:
+            raise FolderValidationError("invalid_folder")
+        parent_shared = await _in_shared_subtree(session, parent)
+    if folder_shared != parent_shared:
+        raise SharedFolderBoundaryError
+
+
 async def create_folder(
     session: AsyncSession,
     *,
@@ -175,6 +237,8 @@ async def update_folder(
     folder = await _get_folder(session, folder_id, owner_id=owner_id)
     if not name_provided and not parent_provided:
         raise FolderValidationError("empty_patch")
+    if folder.kind == "shared":
+        raise SystemFolderError
     if name_provided:
         if name is None:
             raise FolderValidationError("folder_name_required")
@@ -186,6 +250,7 @@ async def update_folder(
             if parent_id == folder.id:
                 raise FolderCycleError
             await _ensure_no_cycle(session, folder, parent_id, owner_id=owner_id)
+        await _ensure_shared_boundary(session, folder, parent_id)
         folder.parent_id = parent_id
     folder.updated_at = utcnow()
     await session.commit()
@@ -194,9 +259,15 @@ async def update_folder(
 
 
 async def delete_folder(
-    session: AsyncSession, folder_id: int, owner_id: int | None = None
+    session: AsyncSession,
+    folder_id: int,
+    owner_id: int | None = None,
+    *,
+    force: bool = False,
 ) -> None:
     folder = await _get_folder(session, folder_id, owner_id=owner_id)
+    if folder.kind == "shared" and not force:
+        raise SystemFolderError
     child_folder_id = await session.scalar(
         select(Folder.id).where(Folder.parent_id == folder_id).limit(1)
     )
@@ -206,6 +277,14 @@ async def delete_folder(
         select(Document.id).where(Document.folder_id == folder_id).limit(1)
     )
     if child_document_id is not None:
+        raise FolderNotEmptyError
+    # Share placements count as folder contents.
+    share_id = await session.scalar(
+        select(DocumentShare.id)
+        .where(DocumentShare.folder_id == folder_id)
+        .limit(1)
+    )
+    if share_id is not None:
         raise FolderNotEmptyError
     await session.delete(folder)
     await session.commit()
@@ -221,8 +300,11 @@ __all__ = [
     "FolderOut",
     "FolderPatchRequest",
     "FolderValidationError",
+    "SharedFolderBoundaryError",
+    "SystemFolderError",
     "create_folder",
     "delete_folder",
+    "folder_in_shared_subtree",
     "folder_out",
     "list_folders",
     "update_folder",

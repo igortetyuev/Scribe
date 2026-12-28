@@ -6,6 +6,7 @@ from sqlalchemy import (
     CheckConstraint,
     DateTime,
     ForeignKey,
+    Index,
     Integer,
     String,
     Text,
@@ -113,9 +114,22 @@ class Document(Base):
 
 class Folder(Base):
     __tablename__ = "folders"
+    __table_args__ = (
+        CheckConstraint("kind IN ('user', 'shared')", name="ck_folders_kind"),
+        Index(
+            "uq_folders_shared_root_per_user",
+            "owner_id",
+            unique=True,
+            postgresql_where=text("kind = 'shared' AND parent_id IS NULL"),
+            sqlite_where=text("kind = 'shared' AND parent_id IS NULL"),
+        ),
+    )
 
     id: Mapped[int] = mapped_column(ID_TYPE, primary_key=True, autoincrement=True)
     name: Mapped[str] = mapped_column(String(200), nullable=False)
+    kind: Mapped[str] = mapped_column(
+        String(10), nullable=False, default="user", server_default="user"
+    )
     parent_id: Mapped[int | None] = mapped_column(
         ID_TYPE,
         ForeignKey(
@@ -140,6 +154,95 @@ class Folder(Base):
     )
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow
+    )
+
+
+class DocumentShare(Base):
+    __tablename__ = "document_shares"
+    __table_args__ = (
+        UniqueConstraint(
+            "document_id",
+            "recipient_user_id",
+            name="uq_document_shares_document_recipient",
+        ),
+        CheckConstraint(
+            "permission IN ('view', 'edit')", name="ck_document_shares_permission"
+        ),
+        CheckConstraint(
+            "status IN ('pending', 'accepted', 'declined')",
+            name="ck_document_shares_status",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(ID_TYPE, primary_key=True, autoincrement=True)
+    document_id: Mapped[int] = mapped_column(
+        ID_TYPE,
+        ForeignKey(
+            "documents.id",
+            name="fk_document_shares_document_id_documents",
+            ondelete="CASCADE",
+        ),
+        nullable=False,
+    )
+    recipient_user_id: Mapped[int] = mapped_column(
+        ID_TYPE,
+        ForeignKey(
+            "users.id",
+            name="fk_document_shares_recipient_user_id_users",
+            ondelete="CASCADE",
+        ),
+        nullable=False,
+    )
+    permission: Mapped[str] = mapped_column(String(10), nullable=False)
+    status: Mapped[str] = mapped_column(String(10), nullable=False)
+    folder_id: Mapped[int | None] = mapped_column(
+        ID_TYPE,
+        ForeignKey(
+            "folders.id",
+            name="fk_document_shares_folder_id_folders",
+            ondelete="SET NULL",
+        ),
+        nullable=True,
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow
+    )
+
+
+class DocumentShareBlock(Base):
+    __tablename__ = "document_share_blocks"
+    __table_args__ = (
+        UniqueConstraint(
+            "blocker_user_id",
+            "sender_user_id",
+            name="uq_document_share_blocks_blocker_sender",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(ID_TYPE, primary_key=True, autoincrement=True)
+    blocker_user_id: Mapped[int] = mapped_column(
+        ID_TYPE,
+        ForeignKey(
+            "users.id",
+            name="fk_document_share_blocks_blocker_user_id_users",
+            ondelete="CASCADE",
+        ),
+        nullable=False,
+    )
+    sender_user_id: Mapped[int] = mapped_column(
+        ID_TYPE,
+        ForeignKey(
+            "users.id",
+            name="fk_document_share_blocks_sender_user_id_users",
+            ondelete="CASCADE",
+        ),
+        nullable=False,
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
     )
 
 

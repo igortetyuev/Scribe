@@ -12,6 +12,7 @@ from scribe.api.auth import require_auth
 from scribe.db import get_session
 from scribe.models import User
 from scribe.services import folders as folders_service
+from scribe.services import sharing as sharing_service
 from scribe.services.folders import (
     FolderCreateRequest,
     FolderCycleError,
@@ -20,6 +21,7 @@ from scribe.services.folders import (
     FolderOut,
     FolderPatchRequest,
     FolderValidationError,
+    SystemFolderError,
 )
 
 logger = logging.getLogger(__name__)
@@ -42,6 +44,11 @@ def _raise_http(exc: Exception) -> NoReturn:
     if isinstance(exc, FolderCycleError):
         logger.info("folder_cycle")
         raise HTTPException(status_code=409, detail={"code": "folder_cycle"}) from exc
+    if isinstance(exc, SystemFolderError):
+        logger.info("system_folder_protected")
+        raise HTTPException(
+            status_code=409, detail={"code": "system_folder_protected"}
+        ) from exc
     if isinstance(exc, FolderValidationError):
         logger.info("folder_validation_error code=%s", exc.code)
         raise HTTPException(status_code=422, detail={"code": exc.code}) from exc
@@ -52,6 +59,7 @@ def _raise_http(exc: Exception) -> NoReturn:
 async def read_folders(
     session: SessionDep, user: CurrentUser
 ) -> list[FolderOut]:
+    await sharing_service.ensure_shared_folder(session, user.id)
     folders = await folders_service.list_folders(session, owner_id=user.id)
     return [folders_service.folder_out(folder) for folder in folders]
 

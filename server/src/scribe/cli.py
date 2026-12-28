@@ -21,6 +21,7 @@ from scribe.crypto import SecretKeyNotConfiguredError
 from scribe.models import (
     AuthSession,
     Document,
+    DocumentShare,
     Folder,
     SemanticIndexState,
     User,
@@ -30,6 +31,7 @@ from scribe.semantic import indexer as indexer_module
 from scribe.semantic.chunking import chunk_blocks, chunk_point_id
 from scribe.semantic.errors import SemanticError
 from scribe.semantic.outbox import claim_document, mark_document_dirty
+from scribe.services import sharing as sharing_service
 from scribe.services.auth import (
     AuthValidationError,
     canonicalize_username,
@@ -566,6 +568,7 @@ async def _user_add(args: argparse.Namespace) -> int:
             return 1
         if args.adopt_unowned:
             doc_count, folder_count = await _adopt_unowned_rows(session, user.id)
+        await sharing_service.ensure_shared_folder(session, int(user.id), commit=False)
         await session.commit()
     print(
         f"user_created username={canonical} "
@@ -681,6 +684,26 @@ async def _user_edit(args: argparse.Namespace) -> int:
     return 0
 
 
+async def _shared_root_has_content(session: AsyncSession, folder_id: int) -> bool:
+    """True when a shared root holds inner folders, documents, or placements."""
+    child_folder_id = await session.scalar(
+        select(Folder.id).where(Folder.parent_id == folder_id).limit(1)
+    )
+    if child_folder_id is not None:
+        return True
+    child_document_id = await session.scalar(
+        select(Document.id).where(Document.folder_id == folder_id).limit(1)
+    )
+    if child_document_id is not None:
+        return True
+    share_id = await session.scalar(
+        select(DocumentShare.id)
+        .where(DocumentShare.folder_id == folder_id)
+        .limit(1)
+    )
+    return share_id is not None
+
+
 async def _user_delete(args: argparse.Namespace) -> int:
     try:
         canonical = canonicalize_username(args.username)
@@ -707,19 +730,33 @@ async def _user_delete(args: argparse.Namespace) -> int:
             .scalars()
             .all()
         ]
-        owned_folder_ids = [
-            int(item)
-            for item in (
+        owned_folder_rows = [
+            (int(folder_id), kind)
+            for folder_id, kind in (
                 await session.execute(
-                    select(Folder.id)
+                    select(Folder.id, Folder.kind)
                     .where(Folder.owner_id == user.id)
                     .order_by(Folder.id.asc())
                 )
-            )
-            .scalars()
-            .all()
+            ).all()
         ]
-        if (owned_doc_ids or owned_folder_ids) and not args.purge:
+        owned_folder_ids = [folder_id for folder_id, _kind in owned_folder_rows]
+        shared_root_ids = {
+            folder_id
+            for folder_id, kind in owned_folder_rows
+            if kind == sharing_service.SHARED_FOLDER_KIND
+        }
+        # A bare automatically created empty shared root is not user data;
+        # real inner organization still counts.
+        data_folder_ids = [
+            folder_id
+            for folder_id in owned_folder_ids
+            if folder_id not in shared_root_ids
+        ]
+        for root_id in sorted(shared_root_ids):
+            if await _shared_root_has_content(session, root_id):
+                data_folder_ids.append(root_id)
+        if (owned_doc_ids or data_folder_ids) and not args.purge:
             print("user_owns_data", file=sys.stderr)
             return 1
         if args.purge and not args.yes:
@@ -753,14 +790,30 @@ async def _user_delete(args: argparse.Namespace) -> int:
                     depth += 1
                 return depth
 
+            if owned_folder_ids:
+                # Purge is destructive: drop share placements pointing into the
+                # owned subtree so inner folders do not block deletion.
+                await session.execute(
+                    delete(DocumentShare).where(
+                        DocumentShare.folder_id.in_(owned_folder_ids)
+                    )
+                )
             for folder_id in sorted(
                 owned_folder_ids, key=lambda fid: (-_depth(fid), fid)
             ):
                 try:
-                    await delete_folder(session, folder_id)
+                    await delete_folder(
+                        session, folder_id, force=folder_id in shared_root_ids
+                    )
                 except FolderNotEmptyError:
                     print("folder_not_empty", file=sys.stderr)
                     return 1
+        else:
+            for root_id in sorted(shared_root_ids):
+                if root_id not in data_folder_ids:
+                    root = await session.get(Folder, root_id)
+                    if root is not None:
+                        await session.delete(root)
         await session.delete(user)
         await session.commit()
     print(

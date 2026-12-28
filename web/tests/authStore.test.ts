@@ -14,12 +14,15 @@ import {
   loading,
   loginAction,
   logoutAction,
+  pendingInvitationCount,
   refreshDocumentList,
   setCurrentDocument,
+  sharingError,
+  sharingOverview,
   startAuth,
   validatePasswordChange,
 } from '../src/store'
-import type { AuthUser, DocumentDetailOut, DocumentOut } from '../src/types'
+import type { AuthUser, DocumentDetailOut, DocumentOut, SharingOverview } from '../src/types'
 
 const adminUser: AuthUser = { id: 1, username: 'admin', is_admin: true }
 const regularUser: AuthUser = { id: 2, username: 'user', is_admin: false }
@@ -87,6 +90,29 @@ const detailRoute = (respond: () => Response | Promise<Response>): Route => ({
   respond,
 })
 
+const overviewRoute = (
+  respond: () => Response | Promise<Response>,
+): Route => ({
+  match: (url) => url.endsWith('/api/sharing/overview'),
+  respond,
+})
+
+const sharingOverviewFixture: SharingOverview = {
+  invitations: [
+    {
+      share_id: 1,
+      document_id: 10,
+      document_title: 'Shared doc',
+      owner_username: 'alice',
+      permission: 'view',
+      created_at: '2025-01-01T00:00:00Z',
+      updated_at: '2025-01-02T00:00:00Z',
+    },
+  ],
+  shared_documents: [],
+  blocked_senders: [],
+}
+
 function resetStore(): void {
   authState.set('unknown')
   authUser.set(null)
@@ -97,6 +123,8 @@ function resetStore(): void {
   currentFolderId.set(null)
   error.set(null)
   loading.set(false)
+  sharingOverview.set(null)
+  sharingError.set(null)
 }
 
 beforeEach(resetStore)
@@ -113,15 +141,35 @@ describe('startup auth state machine', () => {
       meRoute(() => jsonResponse(adminUser)),
       listRoute(() => jsonResponse([makeSummary(7)])),
       detailRoute(() => jsonResponse(makeDetail(7))),
+      overviewRoute(() => jsonResponse(sharingOverviewFixture)),
     ])
 
     await startAuth()
+    await vi.waitFor(() => {
+      expect(sharingOverview.get()).toEqual(sharingOverviewFixture)
+    })
 
     expect(authState.get()).toBe('authenticated')
     expect(authUser.get()).toEqual(adminUser)
     expect(authError.get()).toBeNull()
     expect(seen.some((url) => url.endsWith('/api/documents'))).toBe(true)
     expect(currentDocument.get()?.id).toBe(7)
+  })
+
+  it('triggers sharing overview on successful startup auth', async () => {
+    const seen = stubRoutes([
+      meRoute(() => jsonResponse(adminUser)),
+      listRoute(() => jsonResponse([])),
+      overviewRoute(() => jsonResponse(sharingOverviewFixture)),
+    ])
+
+    await startAuth()
+    await vi.waitFor(() => {
+      expect(sharingOverview.get()).toEqual(sharingOverviewFixture)
+    })
+
+    expect(seen.some((url) => url.endsWith('/api/sharing/overview'))).toBe(true)
+    expect(pendingInvitationCount.get()).toBe(1)
   })
 
   it('shows login without document initialization when unauthenticated', async () => {
@@ -139,6 +187,7 @@ describe('startup auth state machine', () => {
     expect(authState.get()).toBe('unauthenticated')
     expect(authUser.get()).toBeNull()
     expect(seen.some((url) => url.endsWith('/api/documents'))).toBe(false)
+    expect(seen.some((url) => url.endsWith('/api/sharing/overview'))).toBe(false)
   })
 
   it('treats startup network failure as a recoverable error with retry', async () => {
@@ -157,12 +206,38 @@ describe('startup auth state machine', () => {
     stubRoutes([
       meRoute(() => jsonResponse(regularUser)),
       listRoute(() => jsonResponse([])),
+      overviewRoute(() => jsonResponse(sharingOverviewFixture)),
     ])
     await startAuth()
 
     expect(authState.get()).toBe('authenticated')
     expect(authUser.get()).toEqual(regularUser)
     expect(authError.get()).toBeNull()
+  })
+
+  it('sharing overview failure does not prevent startup auth or document init', async () => {
+    const seen = stubRoutes([
+      meRoute(() => jsonResponse(adminUser)),
+      listRoute(() => jsonResponse([makeSummary(7)])),
+      detailRoute(() => jsonResponse(makeDetail(7))),
+      overviewRoute(() =>
+        jsonResponse(
+          { detail: { code: 'internal_error', message: 'boom' } },
+          500,
+        ),
+      ),
+    ])
+
+    await startAuth()
+    await vi.waitFor(() => {
+      expect(sharingError.get()).not.toBeNull()
+    })
+
+    expect(authState.get()).toBe('authenticated')
+    expect(authUser.get()).toEqual(adminUser)
+    expect(authError.get()).toBeNull()
+    expect(currentDocument.get()?.id).toBe(7)
+    expect(seen.some((url) => url.endsWith('/api/sharing/overview'))).toBe(true)
   })
 })
 
@@ -175,15 +250,39 @@ describe('login action', () => {
       },
       listRoute(() => jsonResponse([makeSummary(3)])),
       detailRoute(() => jsonResponse(makeDetail(3))),
+      overviewRoute(() => jsonResponse(sharingOverviewFixture)),
     ])
 
     const result = await loginAction('admin', 'secret123')
+    await vi.waitFor(() => {
+      expect(sharingOverview.get()).toEqual(sharingOverviewFixture)
+    })
 
     expect(result).toEqual({ ok: true, message: null })
     expect(authState.get()).toBe('authenticated')
     expect(authUser.get()).toEqual(adminUser)
     expect(seen.some((url) => url.endsWith('/api/documents'))).toBe(true)
     expect(currentDocument.get()?.id).toBe(3)
+  })
+
+  it('triggers sharing overview on successful login', async () => {
+    const seen = stubRoutes([
+      {
+        match: (url) => url.endsWith('/api/auth/login'),
+        respond: () => jsonResponse(adminUser),
+      },
+      listRoute(() => jsonResponse([])),
+      overviewRoute(() => jsonResponse(sharingOverviewFixture)),
+    ])
+
+    const result = await loginAction('admin', 'secret123')
+    await vi.waitFor(() => {
+      expect(sharingOverview.get()).toEqual(sharingOverviewFixture)
+    })
+
+    expect(result.ok).toBe(true)
+    expect(seen.some((url) => url.endsWith('/api/sharing/overview'))).toBe(true)
+    expect(pendingInvitationCount.get()).toBe(1)
   })
 
   it('keeps invalid credentials inline without recursive auth clearing', async () => {
@@ -206,6 +305,34 @@ describe('login action', () => {
     expect(authState.get()).toBe('unauthenticated')
     expect(authUser.get()).toBeNull()
     expect(seen.some((url) => url.endsWith('/api/documents'))).toBe(false)
+    expect(seen.some((url) => url.endsWith('/api/sharing/overview'))).toBe(false)
+  })
+
+  it('sharing overview failure does not prevent login or document init', async () => {
+    const seen = stubRoutes([
+      {
+        match: (url) => url.endsWith('/api/auth/login'),
+        respond: () => jsonResponse(adminUser),
+      },
+      listRoute(() => jsonResponse([makeSummary(3)])),
+      detailRoute(() => jsonResponse(makeDetail(3))),
+      overviewRoute(() =>
+        jsonResponse(
+          { detail: { code: 'internal_error', message: 'boom' } },
+          500,
+        ),
+      ),
+    ])
+
+    const result = await loginAction('admin', 'secret123')
+    await vi.waitFor(() => {
+      expect(sharingError.get()).not.toBeNull()
+    })
+
+    expect(result.ok).toBe(true)
+    expect(authState.get()).toBe('authenticated')
+    expect(currentDocument.get()?.id).toBe(3)
+    expect(seen.some((url) => url.endsWith('/api/sharing/overview'))).toBe(true)
   })
 })
 

@@ -35,14 +35,17 @@ from scribe.doc.ops import (
 )
 from scribe.models import (
     Document,
+    DocumentShare,
     Edit,
     Folder,
     SemanticIndexState,
+    User,
     Utterance,
     Version,
 )
 from scribe.semantic import notify as semantic_notify
 from scribe.semantic.outbox import mark_document_dirty
+from scribe.services import folders as folders_service
 from scribe.text import contains_surrogate
 
 logger = logging.getLogger(__name__)
@@ -292,6 +295,9 @@ class DocumentOut(BaseModel):
     folder_id: int | None
     created_at: datetime
     updated_at: datetime
+    access: str = "owner"
+    owner_username: str | None = None
+    share_id: int | None = None
 
 
 class VersionOut(BaseModel):
@@ -340,8 +346,32 @@ class LeaseOut(BaseModel):
     lease_token: str
 
 
-def document_out(doc: Document) -> DocumentOut:
-    return DocumentOut.model_validate(doc)
+@dataclass(slots=True)
+class DocumentAccessMeta:
+    """Additive caller-visible access metadata for document responses.
+
+    ``folder_id`` overrides the owner's private folder id with the share
+    placement for accepted shared rows. ``folder_id_override`` makes the
+    override explicit so a NULL share placement never falls back to (and
+    never accidentally exposes) the owner's private ``folder_id``.
+    """
+
+    access: str = "owner"
+    owner_username: str | None = None
+    share_id: int | None = None
+    folder_id: int | None = None
+    folder_id_override: bool = False
+
+
+def document_out(doc: Document, meta: DocumentAccessMeta | None = None) -> DocumentOut:
+    out = DocumentOut.model_validate(doc)
+    if meta is not None:
+        out.access = meta.access
+        out.owner_username = meta.owner_username
+        out.share_id = meta.share_id
+        if meta.folder_id_override:
+            out.folder_id = meta.folder_id
+    return out
 
 
 def version_out(version: Version) -> VersionOut:
@@ -413,6 +443,27 @@ async def list_documents(
     return list(result.scalars().all())
 
 
+async def list_shared_documents(
+    session: AsyncSession, recipient_id: int
+) -> list[tuple[Document, DocumentShare, str]]:
+    """Accepted shared documents for one recipient, newest-first.
+
+    Pending and declined rows never appear; the owner username is resolved
+    through an inner join so NULL-owned legacy rows stay invisible.
+    """
+    result = await session.execute(
+        select(Document, DocumentShare, User.username)
+        .join(DocumentShare, DocumentShare.document_id == Document.id)
+        .join(User, User.id == Document.owner_id)
+        .where(
+            DocumentShare.recipient_user_id == recipient_id,
+            DocumentShare.status == "accepted",
+        )
+        .order_by(Document.created_at.desc(), Document.id.desc())
+    )
+    return list(result.all())
+
+
 async def ensure_document_exists(session: AsyncSession, doc_id: int) -> None:
     doc_id_value = await session.scalar(select(Document.id).where(Document.id == doc_id))
     if doc_id_value is None:
@@ -424,6 +475,14 @@ async def get_document(session: AsyncSession, doc_id: int) -> Document:
     if doc is None:
         raise DocumentNotFoundError(doc_id)
     return doc
+
+
+async def lock_document_row(session: AsyncSession, doc_id: int) -> bool:
+    """Lock the document row where the dialect supports FOR UPDATE."""
+    result = await session.execute(
+        select(Document.id).where(Document.id == doc_id).with_for_update()
+    )
+    return result.scalar_one_or_none() is not None
 
 
 async def _get_head_version(session: AsyncSession, doc: Document) -> Version | None:
@@ -495,9 +554,18 @@ async def create_document(
 
 
 async def copy_document(
-    session: AsyncSession, doc_id: int, owner_id: int | None = None
+    session: AsyncSession,
+    doc_id: int,
+    owner_id: int | None = None,
+    *,
+    inherit_folder: bool = True,
 ) -> Document:
-    """Create an independent copy of the source head content in one commit."""
+    """Create an independent copy of the source head content in one commit.
+
+    Owner copies inherit the source folder by default. Recipient copies of
+    shared documents pass ``inherit_folder=False`` so the copy is placed at
+    the recipient private root and never references the owner's folder.
+    """
     source = await get_document(session, doc_id)
     head = await _get_head_version(session, source)
     content = (
@@ -506,7 +574,8 @@ async def copy_document(
         else serialize_blocks([])
     )
     doc = await _insert_document(session, copy_title(source.title), owner_id)
-    doc.folder_id = source.folder_id
+    if inherit_folder:
+        doc.folder_id = source.folder_id
     version = Version(
         document_id=doc.id,
         seq=0,
@@ -571,6 +640,14 @@ async def update_document(
         )
         if folder_owner_id is None or folder_owner_id != doc.owner_id:
             raise DocumentValidationError("invalid_folder")
+        # Private documents may not enter the shared subtree. Leaving it is
+        # allowed for legacy rows that already violate the invariant.
+        if await folders_service.folder_in_shared_subtree(session, folder_id):
+            source_shared = await folders_service.folder_in_shared_subtree(
+                session, doc.folder_id
+            )
+            if not source_shared:
+                raise DocumentValidationError("shared_folder_boundary")
     dirtied = False
     if title_provided:
         if title is not None:
@@ -595,6 +672,13 @@ async def delete_document(session: AsyncSession, doc_id: int) -> None:
         update(Document)
         .where(Document.id == doc_id)
         .values(head_version_id=None)
+        .execution_options(synchronize_session=False)
+    )
+    # Remove share placements explicitly so deletion never depends on FK
+    # cascade enforcement and leaves no orphan access rows.
+    await session.execute(
+        delete(DocumentShare)
+        .where(DocumentShare.document_id == doc_id)
         .execution_options(synchronize_session=False)
     )
     await session.execute(
@@ -1284,15 +1368,25 @@ async def load_document_detail(session: AsyncSession, doc_id: int) -> DocumentDe
     )
 
 
-def document_detail_out(data: DocumentDetailData) -> DocumentDetailOut:
+def document_detail_out(
+    data: DocumentDetailData, meta: DocumentAccessMeta | None = None
+) -> DocumentDetailOut:
     doc = data.document
+    folder_id = (
+        meta.folder_id
+        if meta is not None and meta.folder_id_override
+        else doc.folder_id
+    )
     return DocumentDetailOut(
         id=doc.id,
         title=doc.title,
         head_version_id=doc.head_version_id,
-        folder_id=doc.folder_id,
+        folder_id=folder_id,
         created_at=doc.created_at,
         updated_at=doc.updated_at,
+        access=meta.access if meta is not None else "owner",
+        owner_username=meta.owner_username if meta is not None else None,
+        share_id=meta.share_id if meta is not None else None,
         head_version=version_out(data.head_version) if data.head_version else None,
         versions=[version_out(version) for version in data.versions],
         utterances=[
@@ -1311,9 +1405,9 @@ def document_detail_out(data: DocumentDetailData) -> DocumentDetailOut:
 
 
 async def get_document_detail_response(
-    session: AsyncSession, doc_id: int
+    session: AsyncSession, doc_id: int, meta: DocumentAccessMeta | None = None
 ) -> DocumentDetailOut:
-    return document_detail_out(await load_document_detail(session, doc_id))
+    return document_detail_out(await load_document_detail(session, doc_id), meta)
 
 
 def _valid_edit_lease_token(token: str) -> bool:
@@ -1438,6 +1532,7 @@ __all__ = [
     "MAX_ACTIVE_EDIT_LEASES_PER_DOCUMENT",
     "MAX_EDIT_LEASE_TOKEN_LENGTH",
     "ContentUpdateRequest",
+    "DocumentAccessMeta",
     "DocumentCreateRequest",
     "DocumentDetailData",
     "DocumentDetailOut",
@@ -1483,6 +1578,7 @@ __all__ = [
     "is_edit_lease_active",
     "is_unapplied_manual_conflict",
     "list_documents",
+    "list_shared_documents",
     "load_document_detail",
     "parse_blocks",
     "record_manual_conflict",

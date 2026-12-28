@@ -10,7 +10,7 @@ from typing import cast
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
 from scribe.api.auth import COOKIE_NAME
-from scribe.services import scribing
+from scribe.services import scribing, sharing
 from scribe.services.scribing import (
     MAX_BINARY_FRAME_BYTES,
     MAX_TEXT_FRAME_BYTES,
@@ -54,6 +54,28 @@ async def _revalidate_session(
             if user is None or user.id != user_id:
                 await connection.close(4401)
                 return
+            try:
+                access = await service.document_access(connection.doc_id, user_id)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning(
+                    "ws_revalidation_error doc_id=%s connection_id=%s code=%s",
+                    connection.doc_id,
+                    connection.id,
+                    type(exc).__name__,
+                )
+                await connection.close(1011)
+                return
+            if access is None:
+                await connection.close(4404)
+                return
+            can_edit = access in {sharing.ACCESS_OWNER, sharing.PERMISSION_EDIT}
+            if can_edit:
+                connection.can_edit = True
+            elif connection.can_edit:
+                connection.can_edit = False
+                await service.finalize_connection_recording(connection)
     except asyncio.CancelledError:
         raise
 
@@ -91,10 +113,10 @@ async def scribe_document_ws(websocket: WebSocket, doc_id: int) -> None:
         await websocket.close(code=4401)
         return
 
-    # Owner-aware document lookup before accept; missing, foreign-owned, and
-    # NULL-owned documents close identically 4404. No admin bypass.
+    # Access resolution before accept; missing, foreign-owned, NULL-owned,
+    # pending, and declined documents close identically 4404. No admin bypass.
     try:
-        owned = await service.document_owned_by(doc_id, user.id)
+        access = await service.document_access(doc_id, user.id)
     except Exception as exc:
         logger.warning(
             "ws_document_check_error doc_id=%s code=%s",
@@ -104,13 +126,14 @@ async def scribe_document_ws(websocket: WebSocket, doc_id: int) -> None:
         with contextlib.suppress(Exception):
             await websocket.close(code=1011)
         return
-    if not owned:
+    if access is None:
         await websocket.close(code=4404)
         return
+    can_edit = access in {sharing.ACCESS_OWNER, sharing.PERMISSION_EDIT}
 
     await websocket.accept()
     connection = await service.register_connection(
-        doc_id, cast(SocketLike, websocket)
+        doc_id, cast(SocketLike, websocket), user.id, can_edit
     )
     revalidation_task: asyncio.Task[None] | None = None
     if not connection.closed:

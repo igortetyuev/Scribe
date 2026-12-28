@@ -9,6 +9,7 @@ import {
   putDocumentContent,
 } from '../api'
 import { withDocumentMutation } from '../audio/scribeSocket'
+import { canEditDocumentAccess } from '../lib/access'
 import { openEditLease } from '../lib/editLease'
 import type { TextSelection, ToolbarTransform } from '../lib/mdToolbar'
 import { saveMarkdownFile } from '../lib/save'
@@ -103,6 +104,7 @@ interface BlockEditorProps {
   documentId: number
   block: Block
   currentHeadId: number | null
+  canEdit: boolean
   onDocumentUpdated: (updated: DocumentDetailOut) => void
   onClose: () => void
   onDirtyChange: (dirty: boolean) => void
@@ -112,6 +114,7 @@ function BlockEditor({
   documentId,
   block,
   currentHeadId,
+  canEdit,
   onDocumentUpdated,
   onClose,
   onDirtyChange,
@@ -150,7 +153,7 @@ function BlockEditor({
   }
 
   async function handleSave(): Promise<void> {
-    if (saving || conflict) {
+    if (!canEdit || saving || conflict) {
       return
     }
     if (draft === block.md) {
@@ -187,7 +190,7 @@ function BlockEditor({
   }
 
   async function handleOverwrite(): Promise<void> {
-    if (saving) {
+    if (!canEdit || saving) {
       return
     }
     setSaving(true)
@@ -222,13 +225,15 @@ function BlockEditor({
     }
   }
 
-  const disabled = saving || conflict
+  const disabled = saving || conflict || !canEdit
 
   return (
     <div className="doc-block-editor">
       <div className="doc-block-editor__header">
         <span className="muted">
-          Редактирование блока · Ctrl/⌘+Enter — сохранить
+          {canEdit
+            ? 'Редактирование блока · Ctrl/⌘+Enter — сохранить'
+            : 'Блок доступен только для чтения'}
         </span>
       </div>
       <Toolbar onTransform={applyTransform} disabled={disabled} />
@@ -249,7 +254,7 @@ function BlockEditor({
         onSave={() => void handleSave()}
         onCancel={handleCancel}
       />
-      {conflict && (
+      {conflict && canEdit && (
         <div className="conflict-banner" role="alertdialog" aria-label="Конфликт версий">
           <span>
             Документ уже изменился. Перезаписать изменения в этом блоке?
@@ -280,19 +285,21 @@ function BlockEditor({
         </div>
       )}
       <div className="doc-block-editor__actions">
-        <button
-          type="button"
-          className="btn btn--small btn--primary"
-          onClick={() => void handleSave()}
-          disabled={disabled}
-        >
-          {saving ? 'Сохранение…' : 'Сохранить'}
-        </button>
+        {canEdit && (
+          <button
+            type="button"
+            className="btn btn--small btn--primary"
+            onClick={() => void handleSave()}
+            disabled={disabled}
+          >
+            {saving ? 'Сохранение…' : 'Сохранить'}
+          </button>
+        )}
         <button
           type="button"
           className="btn btn--small btn--ghost"
           onClick={handleCancel}
-          disabled={disabled}
+          disabled={saving || (conflict && canEdit)}
         >
           Отмена
         </button>
@@ -397,8 +404,12 @@ function DocumentView({
     (headVersion === null || displayedVersion.id !== headVersion.id)
   const blocks = displayedVersion?.content?.blocks ?? []
   const currentHeadId = document.head_version_id ?? headVersion?.id ?? null
+  const canEditByAccess = canEditDocumentAccess(document.access)
   const canEditDocument =
-    !isHistorical && displayedVersion !== null && currentHeadId !== null
+    canEditByAccess &&
+    !isHistorical &&
+    displayedVersion !== null &&
+    currentHeadId !== null
   const highlightedIds = collectHighlightedBlockIds(selectedUtterance)
   const editingBlock =
     !isHistorical && editingBlockId !== null
@@ -509,9 +520,11 @@ function DocumentView({
     document.id,
   ])
 
+  // The interpreted lease key includes the current edit capability so a
+  // downgrade to view closes the lease instead of keeping it alive.
   const leaseSessionKey =
     viewMode === 'interpreted'
-      ? editingBlock
+      ? canEditDocument && editingBlock
         ? `block:${editingBlock.id}`
         : null
       : canEditDocument
@@ -618,7 +631,7 @@ function DocumentView({
   }
 
   async function handleRawSave(): Promise<void> {
-    if (rawSaving || isHistorical || !displayedVersion) {
+    if (!canEditByAccess || rawSaving || isHistorical || !displayedVersion) {
       return
     }
     const markdown = rawHeadText
@@ -648,7 +661,7 @@ function DocumentView({
   }
 
   async function handleRawOverwrite(): Promise<void> {
-    if (!rawConflict || rawSaving) {
+    if (!canEditByAccess || !rawConflict || rawSaving) {
       return
     }
     const markdown = rawConflict.markdown
@@ -791,6 +804,7 @@ function DocumentView({
         <HistoryBanner
           document={document}
           version={displayedVersion}
+          canRestore={canEditByAccess}
           onReturn={() => changeSelection(null)}
           onRestored={handleRestored}
         />
@@ -822,8 +836,9 @@ function DocumentView({
           )}
           {blocks.length === 0 && editingBlock === null && (
             <div className="empty-state">
-              Документ пуст. Переключитесь в режим исходного markdown, чтобы
-              добавить текст.
+              {canEditByAccess
+                ? 'Документ пуст. Переключитесь в режим исходного markdown, чтобы добавить текст.'
+                : 'Документ пуст.'}
             </div>
           )}
           {blocks.map((block) => {
@@ -834,6 +849,7 @@ function DocumentView({
                   documentId={document.id}
                   block={block}
                   currentHeadId={currentHeadId}
+                  canEdit={canEditByAccess}
                   onDocumentUpdated={applyDocumentUpdate}
                   onClose={closeBlockEditor}
                   onDirtyChange={setBlockDirty}
@@ -905,7 +921,7 @@ function DocumentView({
                     ? 'Есть несохранённые изменения'
                     : 'Изменений нет'}
                 </span>
-                {rawHeadDirty && (
+                {rawHeadDirty && canEditByAccess && (
                   <button
                     type="button"
                     className="btn btn--small btn--ghost"
@@ -915,14 +931,16 @@ function DocumentView({
                     Отменить изменения
                   </button>
                 )}
-                <button
-                  type="button"
-                  className="btn btn--small btn--primary"
-                  onClick={() => void handleRawSave()}
-                  disabled={rawSaving || rawConflict !== null}
-                >
-                  {rawSaving ? 'Сохранение…' : 'Сохранить'}
-                </button>
+                {canEditByAccess && (
+                  <button
+                    type="button"
+                    className="btn btn--small btn--primary"
+                    onClick={() => void handleRawSave()}
+                    disabled={rawSaving || rawConflict !== null}
+                  >
+                    {rawSaving ? 'Сохранение…' : 'Сохранить'}
+                  </button>
+                )}
               </div>
               {rawHeadLoading && (
                 <div className="muted doc-status">Обновление markdown…</div>
@@ -949,14 +967,16 @@ function DocumentView({
                     Документ уже изменился. Перезаписать текущие изменения?
                   </span>
                   <div className="conflict-banner__actions">
-                    <button
-                      type="button"
-                      className="btn btn--small btn--danger"
-                      onClick={() => void handleRawOverwrite()}
-                      disabled={rawSaving}
-                    >
-                      Перезаписать
-                    </button>
+                    {canEditByAccess && (
+                      <button
+                        type="button"
+                        className="btn btn--small btn--danger"
+                        onClick={() => void handleRawOverwrite()}
+                        disabled={rawSaving}
+                      >
+                        Перезаписать
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="btn btn--small"
@@ -977,14 +997,18 @@ function DocumentView({
                 onTransform={(transform) =>
                   rawEditorRef.current?.applyTransform(transform)
                 }
-                disabled={rawSaving || rawConflict !== null}
+                disabled={
+                  rawSaving || rawConflict !== null || !canEditByAccess
+                }
               />
               <MdEditor
                 ref={rawEditorRef}
                 value={rawHeadText}
                 onChange={handleRawEditorChange}
                 onSelectionChange={setRawSelection}
-                readOnly={rawSaving || rawConflict !== null}
+                readOnly={
+                  rawSaving || rawConflict !== null || !canEditByAccess
+                }
                 ariaLabel="Редактор markdown документа"
                 placeholder="Текст документа в markdown"
                 onSave={() => void handleRawSave()}

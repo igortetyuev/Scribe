@@ -130,12 +130,84 @@ export function wouldCreateCycle(
   return false
 }
 
+/**
+ * The system shared root is the single root-level folder with
+ * `kind === 'shared'`. Identity is the kind field, never the localized
+ * display name. Returns null when no shared root exists.
+ */
+export function findSharedRootFolder(
+  folders: readonly FolderOut[],
+): FolderOut | null {
+  const known = folderIds(folders)
+  for (const folder of folders) {
+    if (
+      folder.kind === 'shared' &&
+      effectiveParentId(folder.parent_id, known) === null
+    ) {
+      return folder
+    }
+  }
+  return null
+}
+
+/**
+ * True when the folder itself or any ancestor has `kind === 'shared'`.
+ * Missing/orphan parent references stop the walk deterministically.
+ */
+export function isFolderInSharedSubtree(
+  folders: readonly FolderOut[],
+  folderId: number,
+): boolean {
+  const byId = new Map(folders.map((folder) => [folder.id, folder]))
+  const seen = new Set<number>()
+  let current: number | null = folderId
+  while (current !== null && !seen.has(current)) {
+    seen.add(current)
+    const folder = byId.get(current)
+    if (!folder) {
+      return false
+    }
+    if (folder.kind === 'shared') {
+      return true
+    }
+    current = folder.parent_id
+  }
+  return false
+}
+
+/**
+ * True when a document placed in `documentFolderId` lives inside the shared
+ * subtree. Root-level documents (null folder) are outside the subtree.
+ */
+export function isDocumentInSharedSubtree(
+  folders: readonly FolderOut[],
+  documentFolderId: number | null,
+): boolean {
+  return (
+    documentFolderId !== null && isFolderInSharedSubtree(folders, documentFolderId)
+  )
+}
+
 export function resolveDrop(
   dragged: DraggedItem,
   targetFolderId: number | null,
   folders: readonly FolderOut[] = [],
 ): DropAction {
+  const sharedRoot = findSharedRootFolder(folders)
+  const targetInShared =
+    sharedRoot !== null &&
+    targetFolderId !== null &&
+    isFolderInSharedSubtree(folders, targetFolderId)
   if (dragged.kind === 'folder') {
+    // The system shared root is never draggable.
+    if (sharedRoot !== null && dragged.id === sharedRoot.id) {
+      return { type: 'noop' }
+    }
+    // Private items cannot enter the shared subtree; shared items cannot
+    // leave it. Movement within one side keeps the existing rules.
+    if (targetInShared !== isFolderInSharedSubtree(folders, dragged.id)) {
+      return { type: 'noop' }
+    }
     if (targetFolderId === dragged.id) {
       return { type: 'noop' }
     }
@@ -147,6 +219,9 @@ export function resolveDrop(
       return { type: 'noop' }
     }
     return { type: 'move-folder', folderId: dragged.id, parentId: targetFolderId }
+  }
+  if (targetInShared !== isDocumentInSharedSubtree(folders, dragged.folderId)) {
+    return { type: 'noop' }
   }
   if (dragged.folderId === targetFolderId) {
     return { type: 'noop' }

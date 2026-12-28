@@ -16,6 +16,7 @@ import {
   type UploadCompleteEvent,
 } from '../audio/scribeSocket'
 import { useAudioUploads } from '../audio/useAudioUploads'
+import { canEditDocumentAccess } from '../lib/access'
 import {
   describeProofreadError,
   isProofreadInFlight,
@@ -160,6 +161,7 @@ export function ReplicaPane({
   connectionState = 'disconnected',
 }: ReplicaPaneProps) {
   const documentId = document?.id ?? null
+  const canEdit = canEditDocumentAccess(document?.access)
   const managerRef = useRef<ScribeSocket | null>(null)
   const mountedRef = useRef(true)
   const listRef = useRef<HTMLDivElement>(null)
@@ -321,7 +323,7 @@ export function ReplicaPane({
   }
 
   function openTextDialog(): void {
-    if (textSubmitLockRef.current) {
+    if (!canEdit || textSubmitLockRef.current) {
       return
     }
     setTextDraft('')
@@ -333,7 +335,7 @@ export function ReplicaPane({
     event: FormEvent<HTMLFormElement>,
   ): Promise<void> {
     event.preventDefault()
-    if (documentId === null || textSubmitLockRef.current) {
+    if (!canEdit || documentId === null || textSubmitLockRef.current) {
       return
     }
     const text = textDraft.trim()
@@ -377,6 +379,7 @@ export function ReplicaPane({
 
   async function handleProofread(): Promise<void> {
     if (
+      !canEdit ||
       documentId === null ||
       proofreadLockRef.current ||
       isProofreadInFlight(utterances)
@@ -415,6 +418,7 @@ export function ReplicaPane({
 
   async function handleReprocess(): Promise<void> {
     if (
+      !canEdit ||
       documentId === null ||
       reprocessLockRef.current ||
       isDocumentBusy(utterances)
@@ -459,7 +463,7 @@ export function ReplicaPane({
   }
 
   async function handleRetry(utterance: UtteranceOut): Promise<void> {
-    if (documentId === null || retryingIds.has(utterance.id)) {
+    if (!canEdit || documentId === null || retryingIds.has(utterance.id)) {
       return
     }
     const targetDocumentId = documentId
@@ -507,7 +511,7 @@ export function ReplicaPane({
   }
 
   async function handleDelete(utterance: UtteranceOut): Promise<void> {
-    if (documentId === null || deletingIds.has(utterance.id)) {
+    if (!canEdit || documentId === null || deletingIds.has(utterance.id)) {
       return
     }
     if (
@@ -577,15 +581,34 @@ export function ReplicaPane({
     <div className="replica-pane">
       <RecordControls
         snapshot={currentSnapshot}
+        canEdit={canEdit}
         onStart={() => {
+          if (!canEdit) {
+            return
+          }
           void managerRef.current?.start()
         }}
-        onPause={() => managerRef.current?.pause()}
-        onResume={() => managerRef.current?.resume()}
-        onStop={() => managerRef.current?.stop()}
+        onPause={() => {
+          if (canEdit) {
+            managerRef.current?.pause()
+          }
+        }}
+        onResume={() => {
+          if (canEdit) {
+            managerRef.current?.resume()
+          }
+        }}
+        onStop={() => {
+          if (canEdit) {
+            managerRef.current?.stop()
+          }
+        }}
         uploadAction={
           <AudioUploadButton
             onFiles={(files) => {
+              if (!canEdit) {
+                return
+              }
               uploads.addFiles(files)
             }}
           />
@@ -662,6 +685,7 @@ export function ReplicaPane({
                 retrying={retryingIds.has(utterance.id)}
                 retryError={retryErrors[utterance.id] ?? null}
                 deletable={
+                  canEdit &&
                   lastUtterance?.id === utterance.id &&
                   TERMINAL_UTTERANCE_STATUSES.has(utterance.status) &&
                   !documentBusy
@@ -669,18 +693,26 @@ export function ReplicaPane({
                 deleting={deletingIds.has(utterance.id)}
                 deleteError={deleteErrors[utterance.id] ?? null}
                 onSelect={handleSelect}
-                onRetry={(item) => {
-                  void handleRetry(item)
-                }}
-                onDelete={(item) => {
-                  void handleDelete(item)
-                }}
+                onRetry={
+                  canEdit
+                    ? (item) => {
+                        void handleRetry(item)
+                      }
+                    : undefined
+                }
+                onDelete={
+                  canEdit
+                    ? (item) => {
+                        void handleDelete(item)
+                      }
+                    : undefined
+                }
               />
             ))}
           </ul>
         )}
       </div>
-      {textDialogOpen && (
+      {textDialogOpen && canEdit && (
         <div
           className="modal-backdrop"
           role="presentation"

@@ -1,14 +1,18 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from 'react'
 
 import { describeApiError } from '../api'
+import { canEditDocumentAccess } from '../lib/access'
 import { patchDocumentTitleAction } from '../store'
+import type { DocumentAccess } from '../types'
 
 export interface TitleEditorProps {
   docId: number
   title: string | null
+  access?: DocumentAccess
 }
 
-export function TitleEditor({ docId, title }: TitleEditorProps) {
+export function TitleEditor({ docId, title, access }: TitleEditorProps) {
+  const canEdit = canEditDocumentAccess(access)
   const [editing, setEditing] = useState(false)
   const [draft, setDraft] = useState(title ?? '')
   const [saving, setSaving] = useState(false)
@@ -30,6 +34,9 @@ export function TitleEditor({ docId, title }: TitleEditorProps) {
   }, [title, editing])
 
   function beginEdit(): void {
+    if (!canEdit) {
+      return
+    }
     setDraft(title ?? '')
     setError(null)
     setEditing(true)
@@ -45,7 +52,7 @@ export function TitleEditor({ docId, title }: TitleEditorProps) {
   }
 
   async function submit(): Promise<void> {
-    if (submittingRef.current || saving) {
+    if (!canEdit || submittingRef.current || saving) {
       return
     }
     const trimmed = draft.trim()
@@ -82,7 +89,7 @@ export function TitleEditor({ docId, title }: TitleEditorProps) {
 
   return (
     <div className="title-editor">
-      {editing ? (
+      {editing && canEdit ? (
         <div className="title-editor__edit">
           <input
             className="title-editor__input"
@@ -118,7 +125,7 @@ export function TitleEditor({ docId, title }: TitleEditorProps) {
             Отмена
           </button>
         </div>
-      ) : (
+      ) : canEdit ? (
         <button
           type="button"
           className="title-editor__display"
@@ -127,6 +134,10 @@ export function TitleEditor({ docId, title }: TitleEditorProps) {
         >
           {title?.trim() ? title : 'Без названия'}
         </button>
+      ) : (
+        <span className="title-editor__display title-editor__display--readonly">
+          {title?.trim() ? title : 'Без названия'}
+        </span>
       )}
       {error && (
         <div className="error-text title-editor__error" role="alert">

@@ -30,6 +30,7 @@ from scribe.services import auth as auth_service
 from scribe.services import documents as documents_service
 from scribe.services import events as events_service
 from scribe.services import settings as settings_service
+from scribe.services import sharing as sharing_service
 from scribe.services import worker as worker_service
 from scribe.services.documents import DocumentNotFoundError
 from scribe.services.events import (
@@ -64,6 +65,7 @@ UPLOAD_RATE_LIMIT_FACTOR = 8.0
 UPLOAD_RATE_LIMIT_GRACE_S = 10.0
 MAX_UPLOAD_AUDIO_BYTES = PCM_BYTES_PER_SECOND * 2 * 60 * 60
 BACKSTOP_EXTRA_S = 2.0
+_RECORDING_MUTATION_TYPES = frozenset({"start", "pause", "resume", "stop"})
 LOOPBACK_VITE_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 LOOPBACK_VITE_PORT = 5173
 
@@ -209,6 +211,8 @@ class ConnectionState:
     doc_id: int
     socket: SocketLike
     subscription: Subscription
+    user_id: int
+    can_edit: bool = True
     send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     forward_task: asyncio.Task[None] | None = None
     session_id: int | None = None
@@ -470,16 +474,15 @@ class ScribingService:
                 type(exc).__name__,
             )
 
-    async def document_owned_by(self, doc_id: int, user_id: int) -> bool:
-        """True only when the document exists and is owned by ``user_id``.
+    async def document_access(self, doc_id: int, user_id: int) -> str | None:
+        """Return ``owner``/``edit``/``view`` or None for a document/user pair.
 
-        Missing, foreign-owned, and NULL-owned documents are indistinguishable.
+        Delegates to ``sharing.resolve_access`` as the single source of truth.
+        Missing, foreign-owned, NULL-owned, pending, and declined documents
+        are indistinguishable (None).
         """
         async with self._sessions_factory()() as session:
-            owner_id = await session.scalar(
-                select(Document.owner_id).where(Document.id == doc_id)
-            )
-        return owner_id is not None and owner_id == user_id
+            return await sharing_service.resolve_access(session, user_id, doc_id)
 
     async def validate_session_token(self, token: str) -> User | None:
         """Return the user for a valid, unexpired session token, else None."""
@@ -579,7 +582,11 @@ class ScribingService:
             session.owner.session_id = None
 
     async def register_connection(
-        self, doc_id: int, socket: SocketLike
+        self,
+        doc_id: int,
+        socket: SocketLike,
+        user_id: int,
+        can_edit: bool,
     ) -> ConnectionState:
         subscription = self.hub.subscribe(doc_id)
         connection = ConnectionState(
@@ -587,6 +594,8 @@ class ScribingService:
             doc_id=doc_id,
             socket=socket,
             subscription=subscription,
+            user_id=user_id,
+            can_edit=can_edit,
         )
         self._next_connection_id += 1
         self._connections.setdefault(doc_id, set()).add(connection)
@@ -636,6 +645,11 @@ class ScribingService:
             return
         if message_type == "ping":
             await connection.send_event({"type": "pong"})
+            return
+        if message_type in _RECORDING_MUTATION_TYPES and not connection.can_edit:
+            await connection.send_event(
+                _error_event("edit_access_required", "edit_access_required")
+            )
             return
         if message_type == "start":
             await self._handle_start(connection, payload)
@@ -717,6 +731,11 @@ class ScribingService:
     async def _handle_start(
         self, connection: ConnectionState, payload: dict[str, Any]
     ) -> None:
+        if not connection.can_edit:
+            await connection.send_event(
+                _error_event("edit_access_required", "edit_access_required")
+            )
+            return
         encoding = payload.get("encoding")
         sample_rate = payload.get("sample_rate")
         if (
@@ -821,6 +840,11 @@ class ScribingService:
                 or self._shutting_down
                 or connection not in self._connections.get(doc_id, ())
             ):
+                return
+            if not connection.can_edit:
+                await connection.send_event(
+                    _error_event("edit_access_required", "edit_access_required")
+                )
                 return
             own = self._session_for_connection(connection)
             if own is not None:
@@ -983,6 +1007,21 @@ class ScribingService:
                 session.session_id,
             )
 
+    async def finalize_connection_recording(
+        self, connection: ConnectionState
+    ) -> None:
+        """Finalize the connection's own active recording, if any.
+
+        Used when an editor is downgraded to view; reuses the existing stop
+        path so hub/state/finalization semantics are unchanged and the socket
+        stays open.
+        """
+        if connection.session_id is None:
+            return
+        if self._session_for_connection(connection) is None:
+            return
+        await self._handle_stop(connection, {})
+
     async def _handle_stop(
         self, connection: ConnectionState, payload: dict[str, Any]
     ) -> None:
@@ -1017,6 +1056,11 @@ class ScribingService:
         self, connection: ConnectionState, data: bytes
     ) -> int | None:
         if connection.closed or connection.closing:
+            return None
+        if not connection.can_edit:
+            await connection.send_event(
+                _error_event("edit_access_required", "edit_access_required")
+            )
             return None
         doc_id = connection.doc_id
         session = self._session_for_connection(connection)

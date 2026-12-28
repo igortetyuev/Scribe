@@ -10,6 +10,7 @@ import { useStore } from '@nanostores/react'
 import { describeApiError } from '../api'
 import {
   buildVisibleItems,
+  findSharedRootFolder,
   MAX_TITLE_LENGTH,
   resolveDrop,
   sortItems,
@@ -42,9 +43,36 @@ import {
   sortKey,
   toggleSortDirection,
 } from '../store'
-import type { FolderOut } from '../types'
+import type { DocumentAccess, FolderOut } from '../types'
 import { DocListMenu, type DocListMenuItem } from './DocListMenu'
+import { DocumentShareDialog } from './DocumentShareDialog'
 import { Icon } from './Icon'
+
+export const SHARED_ROOT_LABEL = 'Общие'
+
+export type DocumentMenuKey = 'share' | 'copy' | 'rename' | 'delete'
+
+const DOCUMENT_MENU_LABELS: Record<DocumentMenuKey, string> = {
+  share: 'Поделиться',
+  copy: 'Копировать',
+  rename: 'Переименовать',
+  delete: 'Удалить',
+}
+
+/**
+ * The single source of truth for the document context-menu matrix. Missing
+ * optional access is treated as owner for backward compatibility.
+ */
+export function documentMenuKeys(access?: DocumentAccess): DocumentMenuKey[] {
+  const effective: DocumentAccess = access ?? 'owner'
+  if (effective === 'owner') {
+    return ['share', 'copy', 'rename', 'delete']
+  }
+  if (effective === 'edit') {
+    return ['copy', 'rename']
+  }
+  return ['copy']
+}
 
 export interface DocListProps {
   open: boolean
@@ -54,6 +82,11 @@ export interface DocListProps {
 interface RenameTarget {
   kind: 'folder' | 'document'
   id: number
+}
+
+interface ShareTarget {
+  id: number
+  title: string | null
 }
 
 interface OpenMenu {
@@ -130,6 +163,12 @@ export function DocList({ open, onClose }: DocListProps) {
   const [newFolderName, setNewFolderName] = useState('')
   const [dragging, setDragging] = useState<DraggedItem | null>(null)
   const [dropTarget, setDropTarget] = useState<string | null>(null)
+  const [shareTarget, setShareTarget] = useState<ShareTarget | null>(null)
+
+  const sharedRootId = useMemo(
+    () => findSharedRootFolder(folders)?.id ?? null,
+    [folders],
+  )
 
   const visibleItems = useMemo(
     () =>
@@ -160,6 +199,7 @@ export function DocList({ open, onClose }: DocListProps) {
     setNewFolderName('')
     setDragging(null)
     setDropTarget(null)
+    setShareTarget(null)
     setBusy(false)
     void refreshDocumentList()
     void refreshFolderList()
@@ -175,14 +215,15 @@ export function DocList({ open, onClose }: DocListProps) {
         !busy &&
         confirmingDelete === null &&
         openMenu === null &&
-        renaming === null
+        renaming === null &&
+        shareTarget === null
       ) {
         onClose()
       }
     }
     window.addEventListener('keydown', handleKeyDown)
     return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [open, busy, confirmingDelete, openMenu, renaming, onClose])
+  }, [open, busy, confirmingDelete, openMenu, renaming, shareTarget, onClose])
 
   if (!open) {
     return null
@@ -410,28 +451,22 @@ export function DocList({ open, onClose }: DocListProps) {
       ]
     }
     const doc = item.document
-    return [
-      {
-        key: 'copy',
-        label: 'Копировать',
-        onSelect: () => void handleCopy(doc.id),
-      },
-      {
-        key: 'rename',
-        label: 'Переименовать',
-        onSelect: () =>
-          beginRename(
-            { kind: 'document', id: doc.id },
-            doc.title?.trim() ? doc.title : '',
-          ),
-      },
-      {
-        key: 'delete',
-        label: 'Удалить',
-        danger: true,
-        onSelect: () => setConfirmingDelete({ kind: 'document', id: doc.id }),
-      },
-    ]
+    const handlers: Record<DocumentMenuKey, () => void> = {
+      share: () => setShareTarget({ id: doc.id, title: doc.title ?? null }),
+      copy: () => void handleCopy(doc.id),
+      rename: () =>
+        beginRename(
+          { kind: 'document', id: doc.id },
+          doc.title?.trim() ? doc.title : '',
+        ),
+      delete: () => setConfirmingDelete({ kind: 'document', id: doc.id }),
+    }
+    return documentMenuKeys(doc.access).map((key) => ({
+      key,
+      label: DOCUMENT_MENU_LABELS[key],
+      danger: key === 'delete',
+      onSelect: handlers[key],
+    }))
   }
 
   return (
@@ -439,7 +474,7 @@ export function DocList({ open, onClose }: DocListProps) {
       className="modal-backdrop"
       role="presentation"
       onMouseDown={(event) => {
-        if (event.target === event.currentTarget && !busy) {
+        if (event.target === event.currentTarget && !busy && shareTarget === null) {
           onClose()
         }
       }}
@@ -543,7 +578,7 @@ export function DocList({ open, onClose }: DocListProps) {
                     className="doc-list__crumb doc-list__crumb--current"
                     aria-current="page"
                   >
-                    {crumb.name}
+                    {crumb.id === sharedRootId ? SHARED_ROOT_LABEL : crumb.name}
                   </span>
                 ) : (
                   <button
@@ -565,7 +600,7 @@ export function DocList({ open, onClose }: DocListProps) {
                       void handleDrop(crumb.id, event)
                     }}
                   >
-                    {crumb.name}
+                    {crumb.id === sharedRootId ? SHARED_ROOT_LABEL : crumb.name}
                   </button>
                 )}
               </span>
@@ -665,6 +700,8 @@ export function DocList({ open, onClose }: DocListProps) {
 
               if (item.kind === 'folder') {
                 const folder = item.folder
+                const isSharedRoot = folder.id === sharedRootId
+                const folderLabel = isSharedRoot ? SHARED_ROOT_LABEL : folder.name
                 return (
                   <li
                     key={key}
@@ -675,7 +712,7 @@ export function DocList({ open, onClose }: DocListProps) {
                           ? 'doc-list__item doc-list__item--folder doc-list__item--dragging'
                           : 'doc-list__item doc-list__item--folder'
                     }
-                    draggable={!busy && !isRenaming}
+                    draggable={!busy && !isRenaming && !isSharedRoot}
                     onDragStart={(event) => handleDragStart(item, event)}
                     onDragEnd={handleDragEnd}
                     onDragOver={(event) => handleDragOver(folder.id, event)}
@@ -721,30 +758,32 @@ export function DocList({ open, onClose }: DocListProps) {
                         >
                           <span className="doc-list__title">
                             <Icon name="folder" size={14} />
-                            {folder.name}
+                            {folderLabel}
                           </span>
                           <span className="doc-list__meta">
                             {formatTimestamp(folder.updated_at)}
                           </span>
                         </button>
                       )}
-                      <button
-                        type="button"
-                        className="btn btn--small btn--icon doc-list__menu-btn"
-                        aria-label={`Меню папки «${folder.name}»`}
-                        aria-haspopup="menu"
-                        aria-expanded={isMenuOpen}
-                        onClick={(event) =>
-                          setOpenMenu(
-                            isMenuOpen
-                              ? null
-                              : { key, anchor: event.currentTarget },
-                          )
-                        }
-                        disabled={busy}
-                      >
-                        <Icon name="dots" />
-                      </button>
+                      {!isSharedRoot && (
+                        <button
+                          type="button"
+                          className="btn btn--small btn--icon doc-list__menu-btn"
+                          aria-label={`Меню папки «${folderLabel}»`}
+                          aria-haspopup="menu"
+                          aria-expanded={isMenuOpen}
+                          onClick={(event) =>
+                            setOpenMenu(
+                              isMenuOpen
+                                ? null
+                                : { key, anchor: event.currentTarget },
+                            )
+                          }
+                          disabled={busy}
+                        >
+                          <Icon name="dots" />
+                        </button>
+                      )}
                       {isMenuOpen && (
                         <DocListMenu
                           anchor={openMenu.anchor}
@@ -761,7 +800,7 @@ export function DocList({ open, onClose }: DocListProps) {
                     {isConfirming && (
                       <div className="confirm-inline" role="alert">
                         <span>
-                          Удалить папку «{folder.name}»? Это действие нельзя
+                          Удалить папку «{folderLabel}»? Это действие нельзя
                           отменить.
                         </span>
                         <div className="confirm-inline__actions">
@@ -910,6 +949,14 @@ export function DocList({ open, onClose }: DocListProps) {
           </ul>
         </div>
       </div>
+      {shareTarget !== null && (
+        <DocumentShareDialog
+          open
+          documentId={shareTarget.id}
+          documentTitle={shareTarget.title}
+          onClose={() => setShareTarget(null)}
+        />
+      )}
     </div>
   )
 }

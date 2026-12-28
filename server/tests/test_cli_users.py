@@ -631,6 +631,108 @@ async def _move_doc(session, doc_id: int, folder_id: int) -> None:
     await session.commit()
 
 
+# --- shared system root compatibility ------------------------------------------
+
+
+def _shared_roots(db_path: str, owner_id: int) -> list[tuple[int, str, int | None]]:
+    async def run(session):
+        rows = (
+            await session.execute(
+                select(Folder.id, Folder.name, Folder.parent_id).where(
+                    Folder.owner_id == owner_id, Folder.kind == "shared"
+                )
+            )
+        ).all()
+        return [(int(folder_id), name, parent_id) for folder_id, name, parent_id in rows]
+
+    return _with_session(db_path, run)
+
+
+def test_user_add_creates_shared_root(
+    scratch_db: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    code = _run_main(
+        ["user", "add", "alice", "--password-stdin"],
+        stdin_bytes=(VALID_PASSWORD + "\n").encode(),
+        monkeypatch=monkeypatch,
+    )
+    assert code == 0
+    user_id = _with_session(
+        scratch_db,
+        lambda session: session.scalar(
+            select(User.id).where(User.username == "alice")
+        ),
+    )
+    roots = _shared_roots(scratch_db, int(user_id))
+    assert len(roots) == 1
+    assert roots[0][1] == "Общие"
+    assert roots[0][2] is None
+
+
+def test_delete_user_with_bare_shared_root_without_purge(
+    scratch_db: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    code = _run_main(
+        ["user", "add", "alice", "--password-stdin"],
+        stdin_bytes=(VALID_PASSWORD + "\n").encode(),
+        monkeypatch=monkeypatch,
+    )
+    assert code == 0
+    code = _run_main(["user", "delete", "alice"])
+    assert code == 0
+    assert "user_deleted username=alice" in capsys.readouterr().out
+    assert _user_count(scratch_db) == 0
+    remaining = _with_session(
+        scratch_db,
+        lambda session: session.scalar(
+            select(func.count()).select_from(Folder)
+        ),
+    )
+    assert remaining == 0
+
+
+def test_delete_user_with_shared_inner_folder_requires_purge(
+    scratch_db: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    code = _run_main(
+        ["user", "add", "alice", "--password-stdin"],
+        stdin_bytes=(VALID_PASSWORD + "\n").encode(),
+        monkeypatch=monkeypatch,
+    )
+    assert code == 0
+    user_id = _with_session(
+        scratch_db,
+        lambda session: session.scalar(
+            select(User.id).where(User.username == "alice")
+        ),
+    )
+    root_id = _shared_roots(scratch_db, int(user_id))[0][0]
+    _seed_folders(scratch_db, [("Inner", int(user_id), root_id)])
+
+    code = _run_main(["user", "delete", "alice"])
+    assert code == 1
+    assert "user_owns_data" in capsys.readouterr().err
+    assert _user_count(scratch_db) == 1
+
+    code = _run_main(["user", "delete", "alice", "--purge", "--yes"])
+    assert code == 0
+    out = capsys.readouterr().out
+    assert "folders_deleted=2" in out
+    assert _user_count(scratch_db) == 0
+    remaining = _with_session(
+        scratch_db,
+        lambda session: session.scalar(
+            select(func.count()).select_from(Folder)
+        ),
+    )
+    assert remaining == 0
+
+
 # --- adoption ------------------------------------------------------------------
 
 

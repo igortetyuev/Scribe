@@ -439,6 +439,15 @@ textarea:focus-visible {
   border-color: var(--border);
 }
 
+.title-editor__display--readonly {
+  cursor: default;
+}
+
+.title-editor__display--readonly:hover {
+  background: transparent;
+  border-color: transparent;
+}
+
 .title-editor__edit {
   display: flex;
   align-items: center;
@@ -492,6 +501,77 @@ textarea:focus-visible {
 
 .modal--text-utterance {
   width: min(100%, 640px);
+}
+
+.modal--share {
+  width: min(100%, 560px);
+}
+
+.modal--sharing {
+  width: min(100%, 640px);
+}
+
+.sharing-section {
+  margin-bottom: 12px;
+}
+
+.sharing-section:last-child {
+  margin-bottom: 0;
+}
+
+.sharing-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.share-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.share-row:last-child {
+  border-bottom: none;
+}
+
+.share-row__name {
+  font-weight: 600;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.share-row__meta {
+  font-size: 0.82rem;
+}
+
+.share-row__actions {
+  display: inline-flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-left: auto;
+}
+
+.share-invite {
+  display: flex;
+  align-items: flex-end;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+
+.share-permission {
+  display: inline-flex;
+  gap: 4px;
+}
+
+.share-permission__btn[aria-pressed='true'] {
+  border-color: var(--border-strong);
+  background: var(--surface-muted);
+  color: var(--text);
 }
 
 .text-utterance-dialog__field textarea {

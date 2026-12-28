@@ -515,6 +515,55 @@ describe('scribeSocket reducer and protocol manager', () => {
     harness.manager.dispose()
   })
 
+  it('resyncs permission metadata on a sharing_access document_changed event', async () => {
+    setCurrentDocument({
+      ...makeDetail(1, [makeVersion(5, 5)]),
+      access: 'edit' as const,
+      owner_username: 'owner',
+      share_id: 10,
+    })
+    const resyncRequests: Array<Deferred<DocumentDetailOut>> = []
+    const harness = createHarness({
+      resyncDocument: () => {
+        const deferred = createDeferred<DocumentDetailOut>()
+        resyncRequests.push(deferred)
+        return deferred.promise
+      },
+    })
+    const socket = harness.connectReady()
+    await flushMicrotasks()
+    expect(resyncRequests).toHaveLength(1)
+    resyncRequests[0]!.resolve({
+      ...makeDetail(1, [makeVersion(5, 5)]),
+      access: 'edit' as const,
+      owner_username: 'owner',
+      share_id: 10,
+    })
+    await flushMicrotasks()
+    expect(currentDocument.get()?.access).toBe('edit')
+
+    socket.json({
+      type: 'document_changed',
+      document_id: 1,
+      reason: 'sharing_access',
+    })
+    await flushMicrotasks()
+    expect(resyncRequests).toHaveLength(2)
+
+    resyncRequests[1]!.resolve({
+      ...makeDetail(1, [makeVersion(5, 5), makeVersion(6, 6)]),
+      access: 'view' as const,
+      owner_username: 'owner',
+      share_id: 10,
+    })
+    await flushMicrotasks()
+    expect(currentDocument.get()?.versions.map((item) => item.seq)).toEqual([
+      5, 6,
+    ])
+    expect(currentDocument.get()?.access).toBe('view')
+    harness.manager.dispose()
+  })
+
   it('ignores malformed and wrong-document document_changed events', async () => {
     setCurrentDocument(makeDetail(1, [makeVersion(5, 5)]))
     let resyncCalls = 0
@@ -562,6 +611,11 @@ describe('scribeSocket reducer and protocol manager', () => {
         type: 'document_changed',
         document_id: 1,
         reason: 'unknown_reason',
+      })
+      socket.json({
+        type: 'document_changed',
+        document_id: 1,
+        reason: 'sharing-access',
       })
       socket.json({
         type: 'document_changed',
@@ -1417,7 +1471,7 @@ describe('scribeSocket reducer and protocol manager', () => {
     const cases: Array<[number, RegExp]> = [
       [4401, /Сессия истекла/],
       [4403, /Доступ/],
-      [4404, /Документ не найден/],
+      [4404, /Документ недоступен/],
       [4410, /Документ/],
     ]
     for (const [code, pattern] of cases) {
@@ -1442,6 +1496,53 @@ describe('scribeSocket reducer and protocol manager', () => {
     expect(normal.manager.getSnapshot().connection).toBe('reconnecting')
     expect(normal.clock.nextDelay()).toBe(500)
     normal.manager.dispose()
+  })
+
+  it('treats edit_access_required as terminal and resyncs document access', async () => {
+    let resyncCalls = 0
+    const harness = createHarness({
+      resyncDocument: async () => {
+        resyncCalls += 1
+      },
+    })
+    const socket = harness.connectReady()
+    await flushMicrotasks()
+    // The initial ready already triggered one resync.
+    expect(resyncCalls).toBe(1)
+
+    await harness.manager.start()
+    socket.json({
+      type: 'state',
+      recording: true,
+      paused: false,
+      session_id: 7,
+    })
+    expect(harness.manager.getSnapshot().ownedRecording).toBe(true)
+
+    socket.json({ type: 'error', code: 'edit_access_required', session_id: 7 })
+    const snapshot = harness.manager.getSnapshot()
+    expect(snapshot.error).toContain('доступ на редактирование')
+    expect(snapshot.errorCode).toBe('edit_access_required')
+    expect(snapshot.desiredRecording).toBe(false)
+    expect(snapshot.desiredPaused).toBe(false)
+    expect(snapshot.ownedRecording).toBe(false)
+    expect(snapshot.connection).toBe('connected')
+    expect(harness.capture.stopCalls()).toBe(1)
+    expect(snapshot.lostBytes).toBe(0)
+
+    // Capture is stopped: no further audio is sent or counted.
+    const binaryBefore = socket.sentBinary().length
+    harness.capture.emitBytes(3200)
+    expect(socket.sentBinary().length).toBe(binaryBefore)
+
+    // No retry spam: no reconnect or resync-retry timers scheduled.
+    expect(harness.clock.pending()).toHaveLength(0)
+
+    await flushMicrotasks()
+    // ready-triggered resync + edit_access_required resync.
+    expect(resyncCalls).toBe(2)
+
+    harness.manager.dispose()
   })
 
   it('uses exponential reconnect backoff from 0.5s to a 5s cap', () => {
@@ -2087,6 +2188,107 @@ describe('scribeSocket reducer and protocol manager', () => {
     expect(snapshot.desiredRecording).toBe(false)
     expect(snapshot.error).toContain('лимит')
     expect(snapshot.errorCode).toBe('recording_session_limit_reached')
+    harness.manager.dispose()
+  })
+
+  it('terminates locally on unsolicited server state recording=false while paused', async () => {
+    const harness = createHarness()
+    const socket = harness.connectReady()
+    await harness.manager.start()
+    socket.json({ type: 'state', recording: true, paused: false, session_id: 10 })
+    harness.manager.pause()
+
+    // Server finalizes the recording (e.g. permission downgrade).
+    socket.json({ type: 'state', recording: false, paused: false, session_id: 10 })
+
+    const snapshot = harness.manager.getSnapshot()
+    expect(snapshot.desiredRecording).toBe(false)
+    expect(snapshot.desiredPaused).toBe(false)
+    expect(snapshot.ownedRecording).toBe(false)
+    expect(snapshot.sessionId).toBeNull()
+    expect(snapshot.error).toBeNull()
+    expect(snapshot.errorCode).toBeNull()
+    expect(harness.capture.stopCalls()).toBe(1)
+
+    // No extra stop frame sent (server already finalized).
+    expect(socket.sentJson().filter((m) => m.type === 'stop')).toHaveLength(0)
+
+    // Later captured audio does not increase lostBytes or produce binary sends.
+    const binaryBefore = socket.sentBinary().length
+    const lostBefore = snapshot.lostBytes
+    harness.capture.emitBytes(3200)
+    expect(socket.sentBinary().length).toBe(binaryBefore)
+    expect(harness.manager.getSnapshot().lostBytes).toBe(lostBefore)
+
+    harness.manager.dispose()
+  })
+
+  it('user-initiated stop followed by server state recording=false does not duplicate capture release or stop frame', async () => {
+    const harness = createHarness()
+    const socket = harness.connectReady()
+    await harness.manager.start()
+    socket.json({ type: 'state', recording: true, paused: false, session_id: 20 })
+
+    harness.manager.stop()
+    expect(harness.capture.stopCalls()).toBe(1)
+    expect(socket.sentJson().filter((m) => m.type === 'stop')).toHaveLength(1)
+
+    // Server confirms the finalization.
+    socket.json({ type: 'state', recording: false, paused: false, session_id: 20 })
+
+    // Capture not released a second time, no duplicate stop frame.
+    expect(harness.capture.stopCalls()).toBe(1)
+    expect(socket.sentJson().filter((m) => m.type === 'stop')).toHaveLength(1)
+
+    harness.manager.dispose()
+  })
+
+  it('duplicate server state recording=false events are idempotent', async () => {
+    const harness = createHarness()
+    const socket = harness.connectReady()
+    await harness.manager.start()
+    socket.json({ type: 'state', recording: true, paused: false, session_id: 30 })
+
+    socket.json({ type: 'state', recording: false, paused: false, session_id: 30 })
+    expect(harness.capture.stopCalls()).toBe(1)
+
+    // Duplicate event does not release capture again.
+    socket.json({ type: 'state', recording: false, paused: false, session_id: 30 })
+    expect(harness.capture.stopCalls()).toBe(1)
+
+    harness.manager.dispose()
+  })
+
+  it('terminates locally on unsolicited server state recording=false while not paused', async () => {
+    const harness = createHarness()
+    const socket = harness.connectReady()
+    await harness.manager.start()
+    socket.json({ type: 'state', recording: true, paused: false, session_id: 40 })
+
+    // Server finalizes the recording (e.g. permission downgrade).
+    socket.json({ type: 'state', recording: false, paused: false, session_id: 40 })
+
+    const snapshot = harness.manager.getSnapshot()
+    expect(snapshot.desiredRecording).toBe(false)
+    expect(snapshot.desiredPaused).toBe(false)
+    expect(snapshot.ownedRecording).toBe(false)
+    expect(snapshot.sessionId).toBeNull()
+    expect(snapshot.error).toBeNull()
+    expect(snapshot.errorCode).toBeNull()
+    expect(harness.capture.stopCalls()).toBe(1)
+
+    // No extra stop frame sent (server already finalized).
+    expect(socket.sentJson().filter((m) => m.type === 'stop')).toHaveLength(0)
+
+    // Direct feedPcm after finalization: no binary send, no lostBytes growth.
+    // In pre-fix code this would fail because desiredRecording remains true
+    // while serverRecording is false, so feedPcm would count lost bytes.
+    const binaryBefore = socket.sentBinary().length
+    const lostBefore = snapshot.lostBytes
+    harness.manager.feedPcm(new Uint8Array(3200))
+    expect(socket.sentBinary().length).toBe(binaryBefore)
+    expect(harness.manager.getSnapshot().lostBytes).toBe(lostBefore)
+
     harness.manager.dispose()
   })
 })

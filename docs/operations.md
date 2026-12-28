@@ -2,7 +2,7 @@
 
 This runbook covers repeatable deployment of Scribe on a LAN server behind an existing Caddy internal-HTTPS site at `https://<server-host>/scribe`, PostgreSQL on localhost, and a dedicated `scribe` systemd service. All examples use placeholders (`<server-alias>`, `<server-host>`, `<stt-host>`, `<pw>`, `<trusted-cidr>`). Never commit real hostnames, SSH aliases, IP addresses, subnets, usernames, passwords, keys, or tokens.
 
-> **Authentication model:** Scribe has login and per-user document/folder ownership, but no sharing/collaboration and no admin web UI. Global runtime/provider/semantic settings are visible and mutable only to the configured admin (`SCRIBE_ADMIN_USERNAME`). The service is still designed for loopback/single-instance/trusted-LAN deployment: do not expose it to untrusted networks or the internet without a separate hardening review. See "Authentication, users, and ownership" below.
+> **Authentication model:** Scribe has login, per-user document/folder ownership, and document sharing (`view`/`edit` recipients), but no admin web UI. Global runtime/provider/semantic settings are visible and mutable only to the configured admin (`SCRIBE_ADMIN_USERNAME`). The service is still designed for loopback/single-instance/trusted-LAN deployment: do not expose it to untrusted networks or the internet without a separate hardening review. See "Authentication, users, and ownership" and "Document sharing" below.
 
 ## Deployment layout and model
 
@@ -164,7 +164,7 @@ HTTPS on the existing site with a trusted certificate is required for reliable m
 
 ## Authentication, users, and ownership
 
-Scribe authenticates users with opaque server-side sessions and enforces per-user ownership of documents and folders. There is no sharing/collaboration feature and no admin web UI. Global runtime/provider/semantic settings remain shared but are visible and mutable only to the single configured admin user.
+Scribe authenticates users with opaque server-side sessions and enforces per-user ownership of documents and folders. Document sharing (`view`/`edit` recipients) is implemented — see "Document sharing" below. There is no admin web UI. Global runtime/provider/semantic settings remain shared but are visible and mutable only to the single configured admin user.
 
 ### User management (`scribe user`)
 
@@ -173,7 +173,7 @@ Users are managed only through the `scribe user ...` CLI on the server (as the `
 - Passwords are never accepted as command-line arguments; `scribe` rejects any `--password*` argument other than `--password-stdin` with `password_must_not_be_an_argument`.
 - The interactive prompt is the default password input (typed twice for confirmation).
 - `--password-stdin` reads at most 1027 raw bytes and rejects input of 1027 bytes or more, so at most 1026 raw bytes are accepted before exactly one trailing line ending (CRLF first, then a single LF or CR) is stripped; the remainder must decode as UTF-8 and satisfy the password policy (8–256 Unicode characters, at most 1024 UTF-8 bytes, no control characters).
-- `scribe user delete` refuses while the user owns documents/folders (`user_owns_data`) unless `--purge` is given with explicit confirmation (`--yes` or a typed username). Purge deletes owned documents/folders and is intentionally rerunnable rather than atomic: an interrupted purge can be repeated safely.
+- `scribe user delete` refuses while the user owns documents/folders (`user_owns_data`) unless `--purge` is given with explicit confirmation (`--yes` or a typed username). A bare auto-created empty «Общие» shared root is not treated as user data; inner shared folders, documents, or share placements inside it count as user data and block non-purge delete. Purge deletes owned documents/folders (shared roots are deleted with `force`) and is intentionally rerunnable rather than atomic: an interrupted purge can be repeated safely.
 - `scribe user edit` renames a user or resets its password; a password reset revokes all of that user's sessions.
 - `scribe user adopt-unowned <username>` assigns all currently NULL-owned documents/folders to an existing user (idempotent recovery path).
 
@@ -188,7 +188,7 @@ Users are managed only through the `scribe user ...` CLI on the server (as the `
 | valid but nonexistent user | Same as unset until the user exists; settings/semantic endpoints fail closed. |
 | renamed/deleted admin | Admin access is lost/fails closed until the env value or the user is corrected. |
 
-Env changes require a service restart. There is no admin bypass for document/folder ownership: the admin sees only their own documents like any other user.
+Env changes require a service restart. There is no admin bypass for document/folder ownership: admin confers no ownership/sharing bypass; like any user, the admin can see only documents they own plus documents shared with them through an accepted share.
 
 ### Sessions and cookies
 
@@ -205,19 +205,19 @@ Per-document WebSocket connections enforce the same auth/ownership boundary:
 | --- | --- |
 | `4403` | Bad Origin (checked before any auth/resource probing). |
 | `4401` | Missing, invalid, expired, or revoked session cookie. |
-| `4404` | Document missing, foreign-owned, or NULL-owned — all indistinguishable; no admin bypass. |
+| `4404` | Document missing, foreign-owned, NULL-owned, or shared with the caller only as pending/declined — all indistinguishable; no admin bypass. |
 | `4410` | Document was deleted while connected. |
 | `1011` | Auth/database check failure. |
 
-Active sessions are revalidated periodically (default about 5 seconds), so revocation of an already-connected socket is bounded by that interval.
+Active sessions are revalidated periodically (default interval 5 seconds, `session_revalidation_interval`), so revocation of an already-connected socket closes `4404` at the next revalidation, not instantaneously. An edit→view downgrade does not close the socket: it flips `can_edit`, finalizes the connection's active recording safely, and subsequent record/audio/control mutations receive an `edit_access_required` error event. Already enqueued or completed async work is not retroactively cancelled.
 
 ### Realtime sync, edit leases, and concurrent browser sessions
 
-Scribe supports several independent browser tabs/connections of the **same authenticated owner** working on the same document concurrently. Sharing/collaboration across different users is not implemented.
+Scribe supports several independent browser tabs/connections of the same authenticated owner working on the same document concurrently, and accepted share recipients (owner/`edit`/`view`) connect to the same document WebSocket with the same realtime sync. Sharing across different users is implemented — see "Document sharing".
 
 **Current-document realtime sync and resync:**
 
-- After any committed document mutation (metadata `PATCH`, manual edit or `PUT` content, version restore, utterance delete), the server publishes a content-free `document_changed` event `{type, document_id, reason}` with `reason` in `{metadata, manual_edit, restore, utterance_delete}` to all WebSocket connections of that document. Granular utterance/version events continue to flow as before.
+- After any committed document mutation (metadata `PATCH`, manual edit or `PUT` content, version restore, utterance delete), the server publishes a content-free `document_changed` event `{type, document_id, reason}` with `reason` in `{metadata, manual_edit, restore, utterance_delete, sharing_access}` to all WebSocket connections of that document. Committed sharing permission updates, owner revokes, and recipient leaves also emit this invalidation (`reason: sharing_access`) for open document clients. Granular utterance/version events continue to flow as before.
 - Delivery is best-effort in-memory fanout with bounded per-subscriber queues; events can be dropped under pressure. There is no durable WebSocket delivery or replay. Recovery is WebSocket reconnect plus a full document resync. Clients also trigger an authoritative resync on every `document_changed` (coalesced, generation-invalidated, with bounded immediate retries then backoff).
 - Document-list and folder-tree updates remain refresh-based; there is no realtime list sync.
 - Recording state does not survive a backend restart: active recordings are interrupted and clients must start recording again.
@@ -226,7 +226,7 @@ Scribe supports several independent browser tabs/connections of the **same authe
 **Manual conflict markers:**
 
 - When a manual edit (`manual-op` or `PUT` content) loses the head compare-and-swap race, the API still returns 409 `head_moved`. Recording the audit marker is an independent post-rollback best-effort transaction: normally exactly one terminal failed manual utterance is recorded per failed stale save, but the marker can be lost if that transaction fails or the process crashes before it commits. The 409 remains authoritative and no partial document content is written.
-- The exact terminal marker predicate is `kind='manual'`, `status='failed'`, `error_code='conflict'`, `error_detail='manual_edit_not_applied'`, `version_id` NULL, with fixed Russian text «Ручное редактирование не применено: конфликт версий». It is an audit row only: there is no merge/conflict-resolution UI, no retry, and no automatic reapplication. Retry rejection applies only to that exact predicate. When the marker is the newest history step, the owner can explicitly delete it like any other last step; it is terminal only in that it cannot be retried or merged.
+- The exact terminal marker predicate is `kind='manual'`, `status='failed'`, `error_code='conflict'`, `error_detail='manual_edit_not_applied'`, `version_id` NULL, with fixed Russian text «Ручное редактирование не применено: конфликт версий». It is an audit row only: there is no merge/conflict-resolution UI, no retry, and no automatic reapplication. Retry rejection applies only to that exact predicate. When the marker is the newest history step, the owner or an accepted `edit` recipient can explicitly delete it like any other last step (viewers cannot); it is terminal only in that it cannot be retried or merged.
 - The UI shows the «⚠ конфликт» badge for any `error_code='conflict'` row, including retryable worker/`manual_trigger` conflict rows. The fixed note «Ручная правка не применена: документ уже изменился.» and the hidden retry button apply only to exact terminal markers; retryable conflict rows keep the retry button. Explicitly overwriting using the current head creates a separate successful manual row.
 
 **Tokenized edit leases:**
@@ -238,11 +238,11 @@ Scribe supports several independent browser tabs/connections of the **same authe
 
 **Simultaneous recording sessions:**
 
-- Multiple independent authenticated same-owner browser connections may record microphone audio or upload audio into the same document simultaneously; all resulting utterances enter the same shared durable per-document processing queue as before.
+- Multiple independent authenticated browser connections belonging to the owner and/or accepted `edit` recipients may record microphone audio or upload audio into the same document simultaneously; `view` recipients cannot. All resulting utterances enter the same shared durable per-document processing queue as before.
 - One WebSocket connection controls at most one active recording session; same-connection simultaneous microphone and file input is unsupported.
 - Cap: 8 active recording sessions per document; the 9th is rejected with `recording_session_limit_reached`.
 - The server assigns monotonically increasing integer session ids. Session ids are correlation ids only and never authorization. Pause/resume/stop control frames may carry `session_id`; without it they target the connection's own active session.
-- Protocol semantics: owner-scoped `state` events carry `session_id`; broadcast `document_state` carries additive `active_sessions`/`paused_sessions` counts; legacy boolean `recording` means at least one active session document-wide, and legacy `paused` is true only when **all** active sessions are paused. `ready` carries the same counts; `upload_complete` and `vad` carry `session_id`.
+- Protocol semantics: connection-scoped `state` events (sent to the controlling connection) carry `session_id`; broadcast `document_state` carries additive `active_sessions`/`paused_sessions` counts; legacy boolean `recording` means at least one active session document-wide, and legacy `paused` is true only when **all** active sessions are paused. `ready` carries the same counts; `upload_complete` and `vad` carry `session_id`.
 - Foreign document state never authorizes local audio capture. A disconnect finalizes only that connection's own session. Strict global causal ordering across concurrent independent sessions is not guaranteed; document-wide ordered finalization may serialize cross-session completion (accepted v1 tradeoff).
 
 ### Bootstrap runbook: first admin and ownership adoption
@@ -262,6 +262,92 @@ Covers both fresh installs and upgrades. Every first auth bootstrap requires a c
    - pre-existing documents are visible only to `igor`;
    - semantic owner payload is present after reconciliation without printing chunk text.
 7. If the user already exists or adoption was forgotten, `scribe user adopt-unowned igor` is the idempotent recovery.
+
+## Document sharing
+
+Document sharing lets an owner grant other authenticated users access to one document with `view` or `edit` permission. Sharing is per-document; there are no public links, no ownership transfer, and no recipient re-sharing (not implemented). The topology remains single-instance: sharing state lives in the configured SQL database (PostgreSQL in production; SQLite remains supported for local development and tests), and the sharing center has no realtime push.
+
+### Permission matrix
+
+| Operation | owner | accepted `edit` | accepted `view` |
+| --- | --- | --- | --- |
+| Read document/versions/export | yes | yes | yes |
+| Copy document | yes (keeps source folder) | yes (private copy) | yes (private copy) |
+| Manual edit / `PUT` content / restore | yes | yes | no (403 `edit_access_required`) |
+| Record/upload audio (WebSocket) | yes | yes | no (`edit_access_required` error event) |
+| Proofread / reprocess / text utterance / retry / delete utterance | yes | yes | no |
+| Edit lease acquire/heartbeat/release | yes | yes | no |
+| Rename title (`PATCH` `title`) | yes | yes (updates the owner document title) | no |
+| Move share placement (`PATCH` `folder_id` only) | yes (own folder tree) | yes (inside «Общие» subtree) | yes (inside «Общие» subtree) |
+| Share management (list/invite/update/revoke) | yes | no | no |
+| Delete document | yes | no | no |
+
+Pending/declined/revoked recipients have no document access: REST returns neutral 404 `document_not_found` and WebSocket closes `4404`, identical to missing/foreign-owned documents. `edit` includes `view`. Mixed title+folder patches are rejected with 422 `mixed_shared_patch_unsupported`.
+
+### REST surface and error codes
+
+- Owner routes: `GET`/`POST /api/documents/{doc_id}/shares`, `PATCH`/`DELETE /api/documents/{doc_id}/shares/{share_id}` (revoke).
+- Recipient routes: `GET /api/sharing/overview`, `POST /api/shares/{share_id}/accept`, `POST /api/shares/{share_id}/decline`, `POST /api/shares/{share_id}/block`, `DELETE /api/shares/{share_id}` (leave), `DELETE /api/sharing/blocks/{block_id}` (unblock).
+- Error codes: 422 `share_recipient_unavailable` (unknown **or** blocked recipient — deliberately indistinguishable to prevent enumeration), 422 `invalid_permission`/`invalid_username`/`self_share`, 409 `permission_conflict`/`share_not_pending`/`must_leave_first`/`share_not_accepted`, 404 `share_not_found`/`document_not_found`/`block_not_found`, 422 `mixed_shared_patch_unsupported`/`empty_patch`/`invalid_folder`.
+
+### Invitation lifecycle
+
+- The owner invites by **exact canonical username** (the same canonicalization as login); self-share is rejected. Unknown and blocked usernames both return 422 `share_recipient_unavailable`.
+- Statuses: `pending` → `accepted`/`declined`. A duplicate invite with the same permission is idempotent; a different permission conflicts with 409 `permission_conflict`; a declined recipient may be re-invited (back to `pending`) unless blocked.
+- The recipient accepts (one atomic commit: accepted status, the recipient's shared root, and the initial placement inside it) or declines; repeated accepts/declines are idempotent.
+- The owner can update the permission (`view`↔`edit`) on pending/accepted shares; declined shares cannot be updated (409 `share_not_pending`). The owner revokes by deleting the share row.
+- The recipient can leave an accepted share (deletes the row; 409 `share_not_accepted` otherwise).
+- The recipient can block the sender of a pending invitation (decline + block row in one atomic commit). Blocking an accepted share requires leaving first (409 `must_leave_first`).
+- Blocked senders are visible in the overview (`blocked_senders`) and can be unblocked; unblocking does not resurrect old invitations.
+
+### «Общие» invariants
+
+- «Общие» is a real recipient-owned root folder identified by `kind='shared'`, never by the localized name. It is auto-created/backfilled exactly once per user (partial unique index `uq_folders_shared_root_per_user`).
+- It cannot be renamed/moved/deleted through the folder API (409 `system_folder_protected`); the CLI purge path deletes it with `force`.
+- Strict sealed-subtree rules: private documents/folders cannot enter the shared subtree, and inner shared folders cannot leave it (folder moves crossing the boundary are rejected with 422 `shared_folder_boundary`); inner folders and moves inside the subtree are allowed. Recipient share-placement moves are governed separately: moving a placement to the private root/null or outside the recipient's shared subtree is rejected with 422 `invalid_folder`.
+- Share-placement moves (`PATCH /api/documents/{doc_id}` with `folder_id` only) target the recipient's shared root or a folder inside its subtree; anything else is 422 `invalid_folder`.
+
+### Copy semantics
+
+Viewer and editor recipients may copy a shared document (`POST /api/documents/{doc_id}/copy`). Recipient copies are recipient-owned, unshared, placed at the recipient private root (`folder_id=None`), and independent of the owner's folder and of later owner changes. Owner copies keep the source folder.
+
+### Sharing center refresh behavior
+
+The sharing center has no realtime push. `GET /api/sharing/overview` is refreshed when the dialog opens and after each mutation. Document realtime sync itself still works over existing document WebSocket connections for the owner and accepted recipients.
+
+### WebSocket access and revocation timing
+
+- Initial access resolution closes `4404` identically for missing/foreign-owned/NULL-owned/pending/declined documents; no admin bypass.
+- Session/access revalidation runs periodically (default interval 5 seconds). Revoked access closes `4404` at the next revalidation, not instantaneously.
+- An edit→view downgrade does not close the socket: `can_edit` flips to false, the connection's active recording is finalized safely, and subsequent record/audio/control mutations receive an `edit_access_required` error event.
+- Already enqueued or completed async work (utterances, proofread, reprocess) is not retroactively cancelled.
+
+### Semantic/Qdrant privacy consequence
+
+The approved model is owner-generated/owner-keyed semantic collection use: indexing and retrieval are keyed to the document owner (`owner_id` payload filter). When an editor collaborates, editor-generated content is indexed/retrieved under the **owner's** semantic collection and identity boundary — recipients do not get recipient-owned semantic isolation. Do not log or retrieve chunk text. The repository README/docs are not ingested into Qdrant/RAG under standing policy.
+
+### Optional PostgreSQL scratch verification (migration 0010)
+
+Stage 058 could not run the PostgreSQL scratch verification locally: `SCRIBE_TEST_PG_URL` was unset and no local PostgreSQL listener was available. Migration verification was executed on scratch SQLite (upgrade/backfill/downgrade/upgrade, row counts, constraints). To run the optional PostgreSQL verification in a suitable scratch environment:
+
+1. Provision a scratch PostgreSQL database named exactly `scribe_test` (the `pg` test module refuses any other database name, including `scribe`).
+2. Run the optional integration/constraint tests (never print credentials):
+
+   ```bash
+   cd server
+   SCRIBE_TEST_PG_URL='postgresql+asyncpg://scribe:<pw>@127.0.0.1:5432/scribe_test' uv run pytest -m pg -q
+   ```
+
+3. For manual migration verification against the scratch DB: `alembic upgrade head`, inspect `folders.kind`, the `uq_folders_shared_root_per_user` partial unique index, `document_shares`, and `document_share_blocks`, then `alembic downgrade 0009` and `alembic upgrade head` again.
+
+### Local browser E2E verification
+
+```bash
+cd web
+node tests/e2e-sharing-local.cjs
+```
+
+This test is not part of `pnpm test`. Prerequisites: local Google Chrome (via playwright-core), fake loopback STT/LLM providers (no external services or credentials), and a scratch SQLite database created by the harness (`alembic upgrade head`) on ephemeral localhost ports. Stage 066 evidence: the command exited `0` with `SUMMARY: 15/15 passed (0 failed)`; regression evidence at that point was backend `1595 passed, 6 skipped`, web `431/431`, and ruff/mypy/lint/build clean. Scope limits: single browser (Chrome), local fake providers, scratch SQLite — no cross-browser, deployed/live-provider, or PostgreSQL E2E coverage.
 
 ## `/etc/scribe/.env` permissions and key settings
 
@@ -335,7 +421,7 @@ When claimed, the worker reconstructs the source edit as parent-version `before`
 - If the propagation LLM call errors, returns unusable operations, or those operations do not apply, only the trigger row fails (`llm_*`, `doc_too_large`, `manual_trigger_failed`, `conflict`, or `editor_error`); the already committed user edit remains in the document. Failed trigger rows can be retried with the normal utterance retry endpoint/UI.
 - Trigger processing uses the same head-CAS retry loop as replayed manual edits, so a concurrent edit does not get overwritten silently; after repeated head movement the trigger fails with `conflict` rather than discarding the newer edit.
 
-When a direct manual edit (`manual-op` or `PUT` content) loses the head compare-and-swap race, the API returns 409 `head_moved`. The audit marker is recorded in an independent post-rollback best-effort transaction: normally exactly one terminal failed manual utterance is created per failed stale save, but the marker can be lost if that transaction fails or the process crashes before it commits. The 409 remains authoritative and no partial document content is written. The exact terminal marker predicate is `kind='manual'`, `status='failed'`, `error_code='conflict'`, `error_detail='manual_edit_not_applied'`, `version_id` NULL, with text «Ручное редактирование не применено: конфликт версий». This marker is an audit row only: there is no merge UI, no retry, and no automatic reapplication; retry rejection applies only to that exact predicate, while failed `manual_trigger` conflict rows remain retryable as described above. When the marker is the newest history step, the owner can explicitly delete it like any other last step; it is terminal only in that it cannot be retried or merged. The UI shows the «⚠ конфликт» badge for any `error_code='conflict'` row, but the fixed note «Ручная правка не применена: документ уже изменился.» and hidden retry button apply only to exact terminal markers; retryable conflict rows keep the retry button. Explicit overwrite against the current head creates a separate successful row.
+When a direct manual edit (`manual-op` or `PUT` content) loses the head compare-and-swap race, the API returns 409 `head_moved`. The audit marker is recorded in an independent post-rollback best-effort transaction: normally exactly one terminal failed manual utterance is created per failed stale save, but the marker can be lost if that transaction fails or the process crashes before it commits. The 409 remains authoritative and no partial document content is written. The exact terminal marker predicate is `kind='manual'`, `status='failed'`, `error_code='conflict'`, `error_detail='manual_edit_not_applied'`, `version_id` NULL, with text «Ручное редактирование не применено: конфликт версий». This marker is an audit row only: there is no merge UI, no retry, and no automatic reapplication; retry rejection applies only to that exact predicate, while failed `manual_trigger` conflict rows remain retryable as described above. When the marker is the newest history step, the owner or an accepted `edit` recipient can explicitly delete it like any other last step (viewers cannot); it is terminal only in that it cannot be retried or merged. The UI shows the «⚠ конфликт» badge for any `error_code='conflict'` row, but the fixed note «Ручная правка не применена: документ уже изменился.» and hidden retry button apply only to exact terminal markers; retryable conflict rows keep the retry button. Explicit overwrite against the current head creates a separate successful row.
 
 ## Proofreading
 
@@ -426,8 +512,9 @@ Documents can be organized into server-backed nested folders via `/api/folders` 
 
 - **Nesting and names:** folders nest arbitrarily with no depth cap; duplicate folder names are allowed. Moving a folder under itself or one of its descendants is rejected with 409 `folder_cycle`.
 - **Deletion is empty-only:** deleting a folder that still contains documents or subfolders is rejected with 409 `folder_not_empty`. There is **no recursive delete**; empty out subfolders/move documents out first.
-- **Move is idempotent:** moving a document is a single `PATCH` transaction on the document (`folder_id` field); repeating the same move has no additional organizational effect, though it may refresh `updated_at` (a repeated direct `PATCH` writes `updated_at` unconditionally). Copy is intentionally **non-idempotent** and only runs as an explicit action (`POST /api/documents/{id}/copy` or the UI «Копировать» item): it deep-copies the source head content as the copy's initial version, keeps the source folder, and titles the copy «<title> (копия)» truncated to fit the title limit.
-- **UI:** per-item `...` menus (documents: Копировать/Переименовать/Удалить; folders: Переименовать/Удалить), inline rename, breadcrumb navigation, sorting by name/created/updated with the direction persisted in `localStorage`, and native HTML5 drag&drop of both documents and folders onto folder rows and the root/current breadcrumb drop zone (client-side same-target drops are suppressed as no-ops, and folder drops that would create a cycle are rejected client-side).
+- **Move is idempotent:** moving a document is a single `PATCH` transaction on the document (`folder_id` field); repeating the same move has no additional organizational effect, though it may refresh `updated_at` (a repeated direct `PATCH` writes `updated_at` unconditionally). Recipient share-placement moves are separate: a `folder_id`-only `PATCH` on a shared document updates `document_shares.folder_id` (never `documents.folder_id`) and is bounded by the shared-subtree rules (see "Document sharing"). Copy is intentionally **non-idempotent** and only runs as an explicit action (`POST /api/documents/{id}/copy` or the UI «Копировать» item): it deep-copies the source head content as the copy's initial version and titles the copy «<title> (копия)» truncated to fit the title limit. Owner copies keep the source folder; recipient copies are recipient-owned private-root documents (`folder_id=None`, unshared).
+- **UI:** per-item `...` menus (documents: owner — Поделиться/Копировать/Переименовать/Удалить, accepted `edit` recipient — Копировать/Переименовать, `view` recipient — Копировать; folders: Переименовать/Удалить), inline rename, breadcrumb navigation, sorting by name/created/updated with the direction persisted in `localStorage`, and native HTML5 drag&drop of both documents and folders onto folder rows and the root/current breadcrumb drop zone (client-side same-target drops are suppressed as no-ops, and folder drops that would create a cycle are rejected client-side).
+- **System shared root:** the «Общие» root (`kind='shared'`) cannot be renamed/moved/deleted (409 `system_folder_protected`), and moves across the shared-subtree boundary are rejected (422 `shared_folder_boundary`). See "Document sharing".
 - **Out of scope (not implemented):** folder copy/merge, recursive delete, manual ordering, multi-select, undo/trash.
 
 ### File organization: migration 0007 rollout and rollback
@@ -439,6 +526,17 @@ Revision `0007` adds the `folders` table and the nullable indexed `documents.fol
 
 ```bash
 ssh <server-alias> "sudo -n -u scribe bash -c 'set -euo pipefail; set -a; . /etc/scribe/.env; set +a; cd /srv/scribe/app/server; exec .venv/bin/alembic downgrade 0006'"
+```
+
+### Sharing: migration 0010 rollout and rollback
+
+Revision `0010` adds `folders.kind` (`'user'`/`'shared'`; existing rows backfill to `'user'`), the partial unique index `uq_folders_shared_root_per_user` (at most one shared root per user), the `document_shares` and `document_share_blocks` tables, and backfills one «Общие» shared root per existing user. The backfill never reclassifies or renames same-named user folders.
+
+- **Rollout:** take a `pg_dump` backup first, deploy one backend instance, run `alembic upgrade head` (`deploy.sh` does this automatically before restarting), then verify: exactly one shared root per user (shared-root count equals user count), health `{"db":"ok"}`, login, and the folder tree.
+- **Rollback:** stop `scribe.service`, run `alembic downgrade 0009` in the same environment, and only then deploy/start the previous code revision. The downgrade resets document `folder_id` references out of shared subtrees, deletes shared roots and their subtrees, drops the sharing tables and the `kind` column. Documents themselves are never deleted, but sharing placement metadata is lost. This is a data-loss rollback for sharing metadata: restore the backup or accept the loss with explicit operator confirmation. Never use `alembic downgrade base` on production.
+
+```bash
+ssh <server-alias> "sudo -n -u scribe bash -c 'set -euo pipefail; set -a; . /etc/scribe/.env; set +a; cd /srv/scribe/app/server; exec .venv/bin/alembic downgrade 0009'"
 ```
 
 ## Семантический слой (Qdrant)
@@ -483,6 +581,7 @@ When `enabled=true`, enabling retrieval requires both URLs and at least one enab
 - The operator CLI `scribe semantic-check` is an unfiltered diagnostic mode (no owner filter).
 - HTTP `POST /api/semantic/check` is admin-only but still owner-filtered to that admin's documents.
 - Operator-configured external `search_collections` remain shared and unfiltered (approved residual risk R-026).
+- With sharing, an editor's generated content is indexed under the **document owner's** semantic identity/collection (owner-keyed), not the recipient's; see "Document sharing" for the privacy consequence.
 
 ### Vector space compatibility
 
@@ -647,7 +746,7 @@ Realtime sync, edit leases, conflict markers, and simultaneous recording session
 
 - **Rollout:** a rolling restart reconnects/resyncs WebSockets and causes clients to reacquire edit leases; active recordings are interrupted and must be restarted.
 - **Rollback compatibility:** older frontend/backend combinations may display conflict markers or multi-session aggregate state generically. Retrying conflict markers or performing anonymous (tokenless) lease release on rolled-back code is unsupported.
-- **Out of scope:** multi-user sharing/collaboration, merge/conflict-resolution UI, multi-instance/horizontal scaling, durable WebSocket delivery, document-list/folder realtime sync, same-connection simultaneous microphone+file input, and cross-restart recording continuity.
+- **Out of scope:** merge/conflict-resolution UI, multi-instance/horizontal scaling, durable WebSocket delivery, document-list/folder/sharing-center realtime sync, same-connection simultaneous microphone+file input, and cross-restart recording continuity.
 
 ## Backup, data-preserving recovery, and rollback
 
@@ -735,4 +834,5 @@ ssh <server-alias> 'sudo -n rm -rf /etc/scribe /srv/scribe'
 - **LLM key not working:** Check `/api/settings` key status. `llm_key_missing` means no key configured; `llm_key_unreadable` means `SCRIBE_SECRET_KEY` changed or the encrypted row cannot be decrypted (reinstall via stdin); origin mismatch after changing `SCRIBE_LLM_BASE_URL` also requires reinstalling the key. Never print or log the key.
 - **LLM request fails with `llm_bad_request` / `http_400`:** With GigaChat or gpt2giga endpoints this may mean the provider rejected `response_format`. Scribe falls back in the order `json_object → json_schema → none`, caching the discovered mode per process by normalized base URL + model. Other HTTP 400 errors (for example an invalid model name, `max_tokens`, or other parameters) are not response-format fallback failures and should be fixed in the settings. For GigaChat, set maximum output tokens to `8192` or lower; this limits the response length, not the model context window (approximately 128K tokens).
 - **Caddy config validation fails during deploy:** The script restores the previous Caddy config and does not reload. Inspect the validation error, run `sudo -n caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile`, and fix before redeploying.
+- **Sharing invite returns 422 `share_recipient_unavailable`:** the recipient username is unknown or has blocked the sender — deliberately indistinguishable. Verify the exact canonical username. Other sharing codes: 422 `invalid_permission`/`invalid_username`/`self_share`; 409 `permission_conflict`/`share_not_pending`/`must_leave_first`/`share_not_accepted`; 404 `share_not_found`/`document_not_found`/`block_not_found`.
 - **PostgreSQL integration tests skipped or refused:** By default `pytest -q` and `pytest -m pg -q` skip the PostgreSQL module when `SCRIBE_TEST_PG_URL` is unset. When set, the module accepts only a `postgresql+asyncpg` URL whose database name is exactly `scribe_test` and refuses other names (including `scribe`) before running any destructive migration or downgrade. Connection errors are surfaced, and only the scratch database is touched.

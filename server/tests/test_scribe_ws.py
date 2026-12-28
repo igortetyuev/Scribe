@@ -32,6 +32,7 @@ from scribe.models import Utterance
 from scribe.services import documents as documents_service
 from scribe.services import scribing
 from scribe.services import settings as settings_service
+from scribe.services import sharing as sharing_service
 from scribe.services import worker as worker_service
 from scribe.services.auth import revoke_session
 from scribe.services.events import Hub
@@ -1631,6 +1632,559 @@ async def test_two_users_keep_independent_sockets_without_cross_events(
         await client_b.receive_until(lambda ev: True, timeout=0.3)
     await client_a.disconnect()
     await client_b.disconnect()
+
+
+async def seed_accepted_share(
+    *,
+    doc_id: int,
+    owner_id: int,
+    recipient_username: str,
+    permission: str,
+) -> int:
+    """Invite + accept a share via committed service operations; return id."""
+    async with db.get_sessionmaker()() as session:
+        share = await sharing_service.invite(
+            session,
+            document_id=doc_id,
+            owner_id=owner_id,
+            recipient_username=recipient_username,
+            permission=permission,
+        )
+        share_id = int(share.id)
+        recipient_id = int(share.recipient_user_id)
+        await sharing_service.accept_share(
+            session, share_id=share_id, recipient_id=recipient_id
+        )
+    return share_id
+
+
+async def test_viewer_receives_forwarded_events_and_start_is_rejected(
+    fake_stt: FakeSttServer,
+    make_service: Any,
+) -> None:
+    fake_stt.default_stream_text = "viewer sees this"
+    service = make_service(fake_stt)
+    app = create_app()
+    owner_id = await ensure_ws_auth_user()
+    await seed_auth_user(
+        db.get_sessionmaker(),
+        username="ws-viewer",
+        token="ws-viewer-token",
+    )
+    doc_id = await create_document(owner_id=owner_id)
+    await seed_accepted_share(
+        doc_id=doc_id,
+        owner_id=owner_id,
+        recipient_username="ws-viewer",
+        permission="view",
+    )
+
+    owner, _ = await open_ws(app, doc_id)
+    viewer, _ = await open_ws(app, doc_id, cookie="ws-viewer-token")
+    await start_recording(owner)
+
+    state = await viewer.receive_until(lambda ev: ev["type"] == "document_state")
+    assert state["recording"] is True
+
+    await send_audio(owner, tone_pcm(1.0))
+    await owner.send_json({"type": "pause"})
+    utterance = await viewer.receive_until(
+        lambda ev: ev["type"] == "utterance" and ev["status"] == "pending",
+        timeout=3.0,
+    )
+    assert utterance["text"] == "viewer sees this"
+
+    factory_calls_before = len(fake_stt.factory_calls)
+    session_ids_before = set(service._sessions.get(doc_id, {}))
+    await viewer.send_json({"type": "start", "encoding": "bogus", "sample_rate": 1})
+    error = await viewer.receive_until(lambda ev: ev["type"] == "error")
+    assert error == {
+        "type": "error",
+        "code": "edit_access_required",
+        "detail": "edit_access_required",
+    }
+    await viewer.send_json(
+        {"type": "start", "encoding": "pcm_s16le", "sample_rate": 16000}
+    )
+    error = await viewer.receive_until(lambda ev: ev["type"] == "error")
+    assert error == {
+        "type": "error",
+        "code": "edit_access_required",
+        "detail": "edit_access_required",
+    }
+    await viewer.send_json(
+        {
+            "type": "start",
+            "encoding": "pcm_s16le",
+            "sample_rate": 16000,
+            "source": "file",
+            "expected_bytes": 3200,
+        }
+    )
+    error = await viewer.receive_until(lambda ev: ev["type"] == "error")
+    assert error == {
+        "type": "error",
+        "code": "edit_access_required",
+        "detail": "edit_access_required",
+    }
+    assert len(fake_stt.factory_calls) == factory_calls_before
+    assert set(service._sessions.get(doc_id, {})) == session_ids_before
+    await viewer.send_json({"type": "ping"})
+    assert await viewer.receive_until(lambda ev: ev["type"] == "pong") == {
+        "type": "pong"
+    }
+    await viewer.disconnect()
+    await owner.disconnect()
+
+
+async def test_viewer_binary_audio_is_rejected_before_audio_side_effects(
+    fake_stt: FakeSttServer,
+    make_service: Any,
+) -> None:
+    make_service(fake_stt)
+    app = create_app()
+    owner_id = await ensure_ws_auth_user()
+    await seed_auth_user(
+        db.get_sessionmaker(),
+        username="ws-viewer",
+        token="ws-viewer-token",
+    )
+    doc_id = await create_document(owner_id=owner_id)
+    await seed_accepted_share(
+        doc_id=doc_id,
+        owner_id=owner_id,
+        recipient_username="ws-viewer",
+        permission="view",
+    )
+
+    owner, _ = await open_ws(app, doc_id)
+    await start_recording(owner)
+    viewer, _ = await open_ws(app, doc_id, cookie="ws-viewer-token")
+
+    await viewer.send_bytes(b"\x00\x00" * 160)
+    error = await viewer.receive_until(lambda ev: ev["type"] == "error")
+    assert error == {
+        "type": "error",
+        "code": "edit_access_required",
+        "detail": "edit_access_required",
+    }
+    assert fake_stt.streams == []
+    assert await load_utterances(doc_id) == []
+    await viewer.send_json({"type": "ping"})
+    assert await viewer.receive_until(lambda ev: ev["type"] == "pong") == {
+        "type": "pong"
+    }
+    await viewer.disconnect()
+    await owner.disconnect()
+
+
+async def test_editor_connects_and_records_successfully(
+    fake_stt: FakeSttServer,
+    make_service: Any,
+) -> None:
+    fake_stt.default_stream_text = "editor speech"
+    make_service(fake_stt)
+    app = create_app()
+    owner_id = await ensure_ws_auth_user()
+    await seed_auth_user(
+        db.get_sessionmaker(),
+        username="ws-editor",
+        token="ws-editor-token",
+    )
+    doc_id = await create_document(owner_id=owner_id)
+    await seed_accepted_share(
+        doc_id=doc_id,
+        owner_id=owner_id,
+        recipient_username="ws-editor",
+        permission="edit",
+    )
+
+    editor, _ = await open_ws(app, doc_id, cookie="ws-editor-token")
+    state = await start_recording(editor)
+    assert state["recording"] is True
+    await send_audio(editor, tone_pcm(1.0))
+    await editor.send_json({"type": "pause"})
+    utterance = await editor.receive_until(
+        lambda ev: ev["type"] == "utterance" and ev["status"] == "pending",
+        timeout=3.0,
+    )
+    assert utterance["text"] == "editor speech"
+    rows = await wait_for_utterances(doc_id, status="pending")
+    assert len(rows) == 1
+    await editor.disconnect()
+
+
+async def test_owner_permission_downgrade_publishes_sharing_access_document_changed(
+    fake_stt: FakeSttServer,
+    make_service: Any,
+) -> None:
+    """An idle open editor receives sharing_access without waiting for
+    the revalidation interval; the REST commit publishes it immediately."""
+    make_service(fake_stt)
+    app = create_app()
+    owner_id = await ensure_ws_auth_user()
+    await seed_auth_user(
+        db.get_sessionmaker(),
+        username="ws-editor",
+        token="ws-editor-token",
+    )
+    doc_id = await create_document(owner_id=owner_id)
+    share_id = await seed_accepted_share(
+        doc_id=doc_id,
+        owner_id=owner_id,
+        recipient_username="ws-editor",
+        permission="edit",
+    )
+
+    editor, _ = await open_ws(app, doc_id, cookie="ws-editor-token")
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(
+        transport=transport, base_url="http://127.0.0.1"
+    ) as http:
+        response = await http.patch(
+            f"/api/documents/{doc_id}/shares/{share_id}",
+            headers={
+                "X-Scribe": "1",
+                "Content-Type": "application/json",
+                "Cookie": f"{AUTH_COOKIE_NAME}={TEST_SESSION_TOKEN}",
+            },
+            json={"permission": "view"},
+        )
+    assert response.status_code == 200, response.text
+
+    event = await editor.receive_until(
+        lambda ev: ev["type"] == "document_changed", timeout=3.0
+    )
+    assert event == {
+        "type": "document_changed",
+        "document_id": doc_id,
+        "reason": "sharing_access",
+    }
+    await editor.disconnect()
+
+
+async def test_revoked_share_gets_invalidation_then_closes_4404_within_bound(
+    fake_stt: FakeSttServer,
+    make_service: Any,
+) -> None:
+    """REST revoke both invalidates the open client and preserves the bounded close."""
+    make_service(fake_stt, session_revalidation_interval=0.05)
+    app = create_app()
+    owner_id = await ensure_ws_auth_user()
+    await seed_auth_user(
+        db.get_sessionmaker(),
+        username="ws-viewer",
+        token="ws-viewer-token",
+    )
+    doc_id = await create_document(owner_id=owner_id)
+    share_id = await seed_accepted_share(
+        doc_id=doc_id,
+        owner_id=owner_id,
+        recipient_username="ws-viewer",
+        permission="view",
+    )
+    viewer, _ = await open_ws(app, doc_id, cookie="ws-viewer-token")
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(
+        transport=transport, base_url="http://127.0.0.1"
+    ) as http:
+        response = await http.delete(
+            f"/api/documents/{doc_id}/shares/{share_id}",
+            headers={
+                "X-Scribe": "1",
+                "Cookie": f"{AUTH_COOKIE_NAME}={TEST_SESSION_TOKEN}",
+            },
+        )
+    assert response.status_code == 204, response.text
+
+    seen: list[dict[str, Any]] = []
+    assert await viewer.expect_close(timeout=3.0, seen=seen) == 4404
+    invalidations = [
+        event for event in seen if event["type"] == "document_changed"
+    ]
+    assert invalidations == [
+        {
+            "type": "document_changed",
+            "document_id": doc_id,
+            "reason": "sharing_access",
+        }
+    ]
+    await viewer.finish()
+
+
+async def test_downgrade_edit_to_view_finalizes_recording_and_keeps_socket(
+    fake_stt: FakeSttServer,
+    make_service: Any,
+) -> None:
+    fake_stt.default_stream_text = "downgraded speech"
+    service = make_service(fake_stt, session_revalidation_interval=0.05)
+    app = create_app()
+    owner_id = await ensure_ws_auth_user()
+    await seed_auth_user(
+        db.get_sessionmaker(),
+        username="ws-editor",
+        token="ws-editor-token",
+    )
+    doc_id = await create_document(owner_id=owner_id)
+    share_id = await seed_accepted_share(
+        doc_id=doc_id,
+        owner_id=owner_id,
+        recipient_username="ws-editor",
+        permission="edit",
+    )
+
+    editor, _ = await open_ws(app, doc_id, cookie="ws-editor-token")
+    state = await start_recording(editor)
+    await send_audio(editor, tone_pcm(1.0))
+
+    async with db.get_sessionmaker()() as session:
+        await sharing_service.update_share_permission(
+            session, share_id=share_id, owner_id=owner_id, permission="view"
+        )
+
+    stopped = await editor.receive_until(
+        lambda ev: ev["type"] == "state" and ev["recording"] is False,
+        timeout=3.0,
+    )
+    assert stopped["session_id"] == state["session_id"]
+    await wait_until(lambda: doc_id not in service._sessions, timeout=3.0)
+    rows = await wait_for_utterances(doc_id, status="pending", timeout=3.0)
+    assert len(rows) == 1
+
+    await editor.send_json(
+        {"type": "start", "encoding": "pcm_s16le", "sample_rate": 16000}
+    )
+    error = await editor.receive_until(lambda ev: ev["type"] == "error")
+    assert error["code"] == "edit_access_required"
+    await editor.send_bytes(b"\x00\x00" * 160)
+    error = await editor.receive_until(lambda ev: ev["type"] == "error")
+    assert error["code"] == "edit_access_required"
+    # Residual post-downgrade control frames are gated centrally too.
+    for control_type in ("pause", "resume", "stop"):
+        await editor.send_json({"type": control_type})
+        error = await editor.receive_until(lambda ev: ev["type"] == "error")
+        assert error == {
+            "type": "error",
+            "code": "edit_access_required",
+            "detail": "edit_access_required",
+        }
+    await editor.send_json({"type": "ping"})
+    assert await editor.receive_until(lambda ev: ev["type"] == "pong") == {
+        "type": "pong"
+    }
+    await editor.disconnect()
+
+
+async def test_post_downgrade_residual_session_control_frames_are_inert(
+    fake_stt: FakeSttServer,
+    make_service: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Failure-inject finalization as a no-op: even with a residual paused
+    session, post-downgrade control frames are rejected before mutation."""
+    service = make_service(fake_stt, session_revalidation_interval=0.05)
+    app = create_app()
+    owner_id = await ensure_ws_auth_user()
+    await seed_auth_user(
+        db.get_sessionmaker(),
+        username="ws-editor",
+        token="ws-editor-token",
+    )
+    doc_id = await create_document(owner_id=owner_id)
+    share_id = await seed_accepted_share(
+        doc_id=doc_id,
+        owner_id=owner_id,
+        recipient_username="ws-editor",
+        permission="edit",
+    )
+
+    editor, _ = await open_ws(app, doc_id, cookie="ws-editor-token")
+    state = await start_recording(editor)
+    session_id = int(state["session_id"])
+    await editor.send_json({"type": "pause"})
+    paused = await editor.receive_until(
+        lambda ev: ev["type"] == "state" and ev["paused"] is True
+    )
+    assert paused["session_id"] == session_id
+
+    async def skip_finalize(_connection: Any) -> None:
+        return None
+
+    monkeypatch.setattr(
+        service, "finalize_connection_recording", skip_finalize
+    )
+    connection = next(iter(service._connections[doc_id]))
+    async with db.get_sessionmaker()() as session:
+        await sharing_service.update_share_permission(
+            session, share_id=share_id, owner_id=owner_id, permission="view"
+        )
+    await wait_until(lambda: not connection.can_edit, timeout=3.0)
+
+    sessions = service._sessions[doc_id]
+    assert sessions[session_id].active is True
+    assert sessions[session_id].paused is True
+    for control_type in ("resume", "pause", "stop"):
+        await editor.send_json({"type": control_type, "session_id": session_id})
+        error = await editor.receive_until(lambda ev: ev["type"] == "error")
+        assert error == {
+            "type": "error",
+            "code": "edit_access_required",
+            "detail": "edit_access_required",
+        }
+        assert sessions[session_id].active is True
+        assert sessions[session_id].paused is True
+    await editor.disconnect()
+
+
+async def test_upgrade_view_to_edit_allows_recording_without_reconnect(
+    fake_stt: FakeSttServer,
+    make_service: Any,
+) -> None:
+    fake_stt.default_stream_text = "upgraded speech"
+    service = make_service(fake_stt, session_revalidation_interval=0.05)
+    app = create_app()
+    owner_id = await ensure_ws_auth_user()
+    await seed_auth_user(
+        db.get_sessionmaker(),
+        username="ws-viewer",
+        token="ws-viewer-token",
+    )
+    doc_id = await create_document(owner_id=owner_id)
+    share_id = await seed_accepted_share(
+        doc_id=doc_id,
+        owner_id=owner_id,
+        recipient_username="ws-viewer",
+        permission="view",
+    )
+
+    viewer, _ = await open_ws(app, doc_id, cookie="ws-viewer-token")
+    connection = next(iter(service._connections[doc_id]))
+    assert connection.can_edit is False
+
+    async with db.get_sessionmaker()() as session:
+        await sharing_service.update_share_permission(
+            session, share_id=share_id, owner_id=owner_id, permission="edit"
+        )
+    await wait_until(lambda: connection.can_edit, timeout=3.0)
+
+    state = await start_recording(viewer)
+    assert state["recording"] is True
+    await send_audio(viewer, tone_pcm(1.0))
+    await viewer.send_json({"type": "pause"})
+    utterance = await viewer.receive_until(
+        lambda ev: ev["type"] == "utterance" and ev["status"] == "pending",
+        timeout=3.0,
+    )
+    assert utterance["text"] == "upgraded speech"
+    await viewer.disconnect()
+
+
+async def test_viewer_cannot_control_other_connection_session_by_id(
+    fake_stt: FakeSttServer,
+    make_service: Any,
+) -> None:
+    service = make_service(fake_stt)
+    app = create_app()
+    owner_id = await ensure_ws_auth_user()
+    await seed_auth_user(
+        db.get_sessionmaker(),
+        username="ws-viewer",
+        token="ws-viewer-token",
+    )
+    doc_id = await create_document(owner_id=owner_id)
+    await seed_accepted_share(
+        doc_id=doc_id,
+        owner_id=owner_id,
+        recipient_username="ws-viewer",
+        permission="view",
+    )
+
+    owner, _ = await open_ws(app, doc_id)
+    state = await start_recording(owner)
+    session_id = state["session_id"]
+    viewer, _ = await open_ws(app, doc_id, cookie="ws-viewer-token")
+
+    # The central edit gate rejects viewer control frames before session
+    # resolution, so the owner's session is never touched.
+    for control_type in ("pause", "resume", "stop"):
+        await viewer.send_json({"type": control_type, "session_id": session_id})
+        error = await viewer.receive_until(lambda ev: ev["type"] == "error")
+        assert error == {
+            "type": "error",
+            "code": "edit_access_required",
+            "detail": "edit_access_required",
+        }
+    sessions = service._sessions[doc_id]
+    assert sessions[session_id].active is True
+    assert sessions[session_id].paused is False
+    # Unknown/malformed frames and ping keep their existing behavior.
+    await viewer.send_json({"type": "mystery"})
+    error = await viewer.receive_until(lambda ev: ev["type"] == "error")
+    assert error == {
+        "type": "error",
+        "code": "bad_message",
+        "detail": "unknown_type",
+    }
+    await viewer.send_text("{")
+    error = await viewer.receive_until(lambda ev: ev["type"] == "error")
+    assert error == {
+        "type": "error",
+        "code": "bad_message",
+        "detail": "invalid_json",
+    }
+    await viewer.send_json({"type": "ping"})
+    assert await viewer.receive_until(lambda ev: ev["type"] == "pong") == {
+        "type": "pong"
+    }
+    await viewer.disconnect()
+    await owner.disconnect()
+
+
+async def test_owner_and_editor_record_independently(
+    fake_stt: FakeSttServer,
+    make_service: Any,
+) -> None:
+    fake_stt.default_stream_text = "shared speech"
+    make_service(fake_stt)
+    app = create_app()
+    owner_id = await ensure_ws_auth_user()
+    await seed_auth_user(
+        db.get_sessionmaker(),
+        username="ws-editor",
+        token="ws-editor-token",
+    )
+    doc_id = await create_document(owner_id=owner_id)
+    await seed_accepted_share(
+        doc_id=doc_id,
+        owner_id=owner_id,
+        recipient_username="ws-editor",
+        permission="edit",
+    )
+
+    owner, _ = await open_ws(app, doc_id)
+    editor, _ = await open_ws(app, doc_id, cookie="ws-editor-token")
+    owner_state = await start_recording(owner)
+    editor_state = await start_recording(editor)
+    assert owner_state["session_id"] != editor_state["session_id"]
+
+    await send_audio(owner, tone_pcm(1.0))
+    await send_audio(editor, tone_pcm(1.0))
+    await owner.send_json({"type": "pause"})
+    await editor.send_json({"type": "pause"})
+    rows = await wait_for_utterances(
+        doc_id, status="pending", count=2, timeout=3.0
+    )
+    assert len({row["seq"] for row in rows}) == 2
+
+    await editor.send_json(
+        {"type": "stop", "session_id": owner_state["session_id"]}
+    )
+    error = await editor.receive_until(lambda ev: ev["type"] == "error")
+    assert error["code"] == "not_recording"
+    await owner.disconnect()
+    await editor.disconnect()
 
 
 async def test_revalidation_task_does_not_survive_disconnect(

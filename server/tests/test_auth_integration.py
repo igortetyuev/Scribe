@@ -123,8 +123,15 @@ async def test_real_login_drives_ownership_and_admin_enforcement(engine: Any) ->
         assert [doc["id"] for doc in regular_docs] == [regular_doc["id"]]
         admin_folders = (await admin.get("/api/folders")).json()
         regular_folders = (await regular.get("/api/folders")).json()
-        assert [folder["id"] for folder in admin_folders] == [admin_folder["id"]]
-        assert [folder["id"] for folder in regular_folders] == [regular_folder["id"]]
+        # Each user also owns exactly one lazily created «Общие» system root.
+        assert sum(f["name"] == "Общие" for f in admin_folders) == 1
+        assert sum(f["name"] == "Общие" for f in regular_folders) == 1
+        assert [
+            folder["id"] for folder in admin_folders if folder["name"] != "Общие"
+        ] == [admin_folder["id"]]
+        assert [
+            folder["id"] for folder in regular_folders if folder["name"] != "Общие"
+        ] == [regular_folder["id"]]
 
         # Cross-user access is an indistinguishable 404 in both directions.
         foreign_doc = await regular.get(f"/api/documents/{admin_doc['id']}")

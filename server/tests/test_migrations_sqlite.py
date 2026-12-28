@@ -423,6 +423,193 @@ def test_0006_creates_empty_state_table_with_constraints_and_downgrade(
         conn.close()
 
 
+def test_0010_sharing_schema_backfill_and_downgrade(
+    db_path: Path, db_url: str
+) -> None:
+    _run_alembic(db_url, "upgrade", "0009")
+
+    conn = _connect(db_path)
+    try:
+        conn.execute(
+            "INSERT INTO users (id, username, created_at, updated_at) "
+            "VALUES (1, 'alice', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')"
+        )
+        conn.execute(
+            "INSERT INTO users (id, username, created_at, updated_at) "
+            "VALUES (2, 'bob', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')"
+        )
+        conn.execute(
+            "INSERT INTO users (id, username, created_at, updated_at) "
+            "VALUES (3, 'carol', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')"
+        )
+        # Pre-existing ordinary folder named «Общие» must stay kind='user'.
+        conn.execute(
+            "INSERT INTO folders (id, name, parent_id, owner_id, created_at, "
+            "updated_at) VALUES (10, 'Общие', NULL, 1, '2026-01-01T00:00:00Z', "
+            "'2026-01-01T00:00:00Z')"
+        )
+        conn.execute(
+            "INSERT INTO folders (id, name, parent_id, owner_id, created_at, "
+            "updated_at) VALUES (11, 'root', NULL, 2, '2026-01-01T00:00:00Z', "
+            "'2026-01-01T00:00:00Z')"
+        )
+        conn.execute(
+            "INSERT INTO documents (id, title, next_seq, next_version_seq, "
+            "owner_id, created_at, updated_at) "
+            "VALUES (1, 'doc', 0, 0, 1, '2026-01-01T00:00:00Z', "
+            "'2026-01-01T00:00:00Z')"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    _run_alembic(db_url, "upgrade", "head")
+
+    conn = _connect(db_path)
+    try:
+        folder_columns = [row[1] for row in conn.execute("PRAGMA table_info(folders)")]
+        assert "kind" in folder_columns
+        # Existing rows backfill to 'user'; the ordinary «Общие» is untouched.
+        assert (
+            conn.execute("SELECT kind FROM folders WHERE id = 10").fetchone()[0]
+            == "user"
+        )
+        assert (
+            conn.execute("SELECT kind FROM folders WHERE id = 11").fetchone()[0]
+            == "user"
+        )
+        # Exactly one shared root per existing user.
+        rows = conn.execute(
+            "SELECT owner_id, name, parent_id, kind FROM folders "
+            "WHERE kind = 'shared' ORDER BY owner_id"
+        ).fetchall()
+        assert [row[0] for row in rows] == [1, 2, 3]
+        assert all(
+            row[1] == "Общие" and row[2] is None and row[3] == "shared"
+            for row in rows
+        )
+        # Pre-existing rows are preserved.
+        assert conn.execute("SELECT COUNT(*) FROM documents").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM folders").fetchone()[0] == 5
+        assert {"document_shares", "document_share_blocks"} <= _table_names(db_path)
+
+        # The partial unique index rejects a second shared root per user.
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "INSERT INTO folders (name, parent_id, owner_id, kind, "
+                "created_at, updated_at) VALUES ('Общие', NULL, 1, 'shared', "
+                "'2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')"
+            )
+        conn.rollback()
+        # A shared root for another user is allowed.
+        conn.execute(
+            "INSERT INTO users (id, username, created_at, updated_at) "
+            "VALUES (4, 'dave', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')"
+        )
+        conn.execute(
+            "INSERT INTO folders (name, parent_id, owner_id, kind, created_at, "
+            "updated_at) VALUES ('Общие', NULL, 4, 'shared', "
+            "'2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')"
+        )
+        conn.commit()
+        # The kind check constraint rejects invalid values.
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "INSERT INTO folders (name, parent_id, owner_id, kind, "
+                "created_at, updated_at) VALUES ('x', NULL, NULL, 'bogus', "
+                "'2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')"
+            )
+        conn.rollback()
+
+        # Inner organization under alice's shared root.
+        root_id = conn.execute(
+            "SELECT id FROM folders WHERE kind = 'shared' AND owner_id = 1"
+        ).fetchone()[0]
+        conn.execute(
+            "INSERT INTO folders (name, parent_id, owner_id, kind, created_at, "
+            "updated_at) VALUES ('Inner', ?, 1, 'user', '2026-01-01T00:00:00Z', "
+            "'2026-01-01T00:00:00Z')",
+            (root_id,),
+        )
+        conn.commit()
+
+        # document_shares constraints.
+        conn.execute(
+            "INSERT INTO document_shares (document_id, recipient_user_id, "
+            "permission, status, folder_id, created_at, updated_at) "
+            "VALUES (1, 2, 'view', 'pending', NULL, '2026-01-01T00:00:00Z', "
+            "'2026-01-01T00:00:00Z')"
+        )
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "INSERT INTO document_shares (document_id, recipient_user_id, "
+                "permission, status, created_at, updated_at) "
+                "VALUES (1, 2, 'view', 'pending', '2026-01-01T00:00:00Z', "
+                "'2026-01-01T00:00:00Z')"
+            )
+        conn.rollback()
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "INSERT INTO document_shares (document_id, recipient_user_id, "
+                "permission, status, created_at, updated_at) "
+                "VALUES (1, 3, 'bogus', 'pending', '2026-01-01T00:00:00Z', "
+                "'2026-01-01T00:00:00Z')"
+            )
+        conn.rollback()
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "INSERT INTO document_shares (document_id, recipient_user_id, "
+                "permission, status, created_at, updated_at) "
+                "VALUES (1, 3, 'view', 'bogus', '2026-01-01T00:00:00Z', "
+                "'2026-01-01T00:00:00Z')"
+            )
+        conn.rollback()
+
+        # document_share_blocks uniqueness.
+        conn.execute(
+            "INSERT INTO document_share_blocks (blocker_user_id, sender_user_id, "
+            "created_at) VALUES (1, 2, '2026-01-01T00:00:00Z')"
+        )
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "INSERT INTO document_share_blocks (blocker_user_id, "
+                "sender_user_id, created_at) VALUES (1, 2, "
+                "'2026-01-01T00:00:00Z')"
+            )
+        conn.rollback()
+    finally:
+        conn.close()
+
+    _run_alembic(db_url, "downgrade", "0009")
+    conn = _connect(db_path)
+    try:
+        assert "kind" not in [
+            row[1] for row in conn.execute("PRAGMA table_info(folders)")
+        ]
+        assert not ({"document_shares", "document_share_blocks"} & _table_names(db_path))
+        # Shared roots and their subtrees are dropped; ordinary folders survive.
+        assert conn.execute("SELECT COUNT(*) FROM folders").fetchone()[0] == 2
+        assert conn.execute("SELECT COUNT(*) FROM documents").fetchone()[0] == 1
+    finally:
+        conn.close()
+
+    _run_alembic(db_url, "upgrade", "head")
+    conn = _connect(db_path)
+    try:
+        # Re-upgrade backfills exactly one root per user, no duplicates.
+        rows = conn.execute(
+            "SELECT owner_id FROM folders WHERE kind = 'shared' ORDER BY owner_id"
+        ).fetchall()
+        assert [row[0] for row in rows] == [1, 2, 3, 4]
+        # The ordinary «Общие» remains kind='user' and coexists.
+        assert (
+            conn.execute("SELECT kind FROM folders WHERE id = 10").fetchone()[0]
+            == "user"
+        )
+    finally:
+        conn.close()
+
+
 def _document_columns(db_path: Path) -> list[str]:
     conn = _connect(db_path)
     try:

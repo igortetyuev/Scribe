@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from conftest import AUTH_COOKIE_NAME, TEST_SESSION_TOKEN
+from conftest import AUTH_COOKIE_NAME, TEST_SESSION_TOKEN, seed_auth_user
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from test_scribe_ws import (
@@ -27,6 +27,7 @@ from test_scribe_ws import (
     ensure_ws_auth_user,
     load_utterances,
     open_ws,
+    seed_accepted_share,
     send_audio,
     send_audio_timed,
     silence_pcm,
@@ -42,6 +43,7 @@ from scribe.db import Base, utcnow
 from scribe.models import Utterance
 from scribe.services import documents as documents_service
 from scribe.services import scribing
+from scribe.services import sharing as sharing_service
 from scribe.services import worker as worker_service
 from scribe.services.events import Subscription
 from scribe.services.scribing import ScribingService
@@ -1154,3 +1156,57 @@ async def test_explicit_stop_while_segment_finalize_is_in_flight_preserves_one_u
         for row in await load_utterances(doc_id)
     ] == [(1, "pending", "speech finalized across explicit stop")]
     await client.disconnect()
+
+
+async def test_downgrade_during_config_load_prevents_session_creation(
+    make_service: Any,
+) -> None:
+    server = GatedProbeSttServer()
+    service = make_service(server, session_revalidation_interval=0.05)
+    app = create_app()
+    owner_id = await ensure_ws_auth_user()
+    await seed_auth_user(
+        db.get_sessionmaker(),
+        username="ws-editor",
+        token="ws-editor-token",
+    )
+    doc_id = await create_document(owner_id=owner_id)
+    share_id = await seed_accepted_share(
+        doc_id=doc_id,
+        owner_id=owner_id,
+        recipient_username="ws-editor",
+        permission="edit",
+    )
+    editor, _ = await open_ws(app, doc_id, cookie="ws-editor-token")
+    connection = next(iter(service._connections[doc_id]))
+    server.probe_gate_enabled = True
+
+    start_task = asyncio.create_task(
+        service.handle_text_frame(connection, json.dumps(START_PAYLOAD))
+    )
+    await wait_until(lambda: server.probe_entered_count == 1, timeout=2.0)
+
+    async with db.get_sessionmaker()() as session:
+        await sharing_service.update_share_permission(
+            session, share_id=share_id, owner_id=owner_id, permission="view"
+        )
+    await wait_until(lambda: not connection.can_edit, timeout=2.0)
+
+    server.probe_release.set()
+    await start_task
+
+    error = await editor.receive_until(
+        lambda ev: ev["type"] == "error", timeout=2.0
+    )
+    assert error == {
+        "type": "error",
+        "code": "edit_access_required",
+        "detail": "edit_access_required",
+    }
+    assert doc_id not in service._sessions
+    assert connection.session_id is None
+    await editor.send_json({"type": "ping"})
+    assert await editor.receive_until(lambda ev: ev["type"] == "pong") == {
+        "type": "pong"
+    }
+    await editor.disconnect()

@@ -8,6 +8,7 @@ import { Icon } from './components/Icon'
 import { LoginForm } from './components/LoginForm'
 import { ReplicaPane } from './components/ReplicaPane'
 import { SettingsDialog } from './components/SettingsDialog'
+import { SharingCenterDialog } from './components/SharingCenterDialog'
 import { SplitPane } from './components/SplitPane'
 import { TitleEditor } from './components/TitleEditor'
 import {
@@ -24,6 +25,7 @@ import {
   importDocumentAction,
   loading,
   logoutAction,
+  pendingInvitationCount,
   selectedUtteranceId,
   setError,
   startAuth,
@@ -41,6 +43,7 @@ export default function App() {
   const startupError = useStore(authError)
   const isAdmin = useStore(canManageSettings)
   const docCount = useStore(documentList).length
+  const pendingInvites = useStore(pendingInvitationCount)
   const document = useStore(currentDocument)
   const utteranceList = useStore(utterances)
   const selectedId = useStore(selectedUtteranceId)
@@ -50,6 +53,7 @@ export default function App() {
   const appError = useStore(error)
   const [listOpen, setListOpen] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
+  const [sharingOpen, setSharingOpen] = useState(false)
   const [documentActionBusy, setDocumentActionBusy] = useState(false)
   const fileInputRef = useRef<HTMLInputElement>(null)
 
@@ -211,6 +215,22 @@ export default function App() {
           >
             <Icon name="settings" />
           </button>
+          <button
+            type="button"
+            className="btn btn--icon"
+            title="Общий доступ"
+            aria-label={
+              pendingInvites > 0
+                ? `Общий доступ, приглашения: ${pendingInvites}`
+                : 'Общий доступ'
+            }
+            onClick={() => setSharingOpen(true)}
+          >
+            <Icon name="share" />
+            {pendingInvites > 0 && (
+              <span className="btn__count">{pendingInvites}</span>
+            )}
+          </button>
           <span className="app-user muted" title={user.username}>
             {user.username}
           </span>
@@ -259,6 +279,7 @@ export default function App() {
                     key={document.id}
                     docId={document.id}
                     title={document.title}
+                    access={document.access}
                   />
                 ) : (
                   <span className="pane-column__label">Документ</span>
@@ -285,6 +306,10 @@ export default function App() {
         isAdmin={isAdmin}
         username={user.username}
         onLogout={() => void logoutAction()}
+      />
+      <SharingCenterDialog
+        open={sharingOpen}
+        onClose={() => setSharingOpen(false)}
       />
     </div>
   )

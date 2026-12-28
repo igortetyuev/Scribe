@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
@@ -11,7 +12,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from scribe.config import get_settings
 from scribe.db import get_session
-from scribe.models import Document, User
+from scribe.models import Document, DocumentShare, User
+from scribe.services import documents as documents_service
 from scribe.services.auth import (
     DEFAULT_SESSION_TTL,
     AuthValidationError,
@@ -25,6 +27,7 @@ from scribe.services.auth import (
     validate_session,
     verify_password,
 )
+from scribe.services.sharing import STATUS_ACCEPTED
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 
@@ -91,22 +94,121 @@ async def require_admin(request: Request, session: SessionDep) -> User:
     return user
 
 
+@dataclass(slots=True)
+class DocumentAccess:
+    """Resolved caller access to one document.
+
+    ``access`` is ``owner``, ``edit``, or ``view``. Share metadata is only
+    populated for accepted shared rows; owner ids are never exposed.
+    """
+
+    access: str
+    share_id: int | None = None
+    folder_id: int | None = None
+    owner_username: str | None = None
+
+
+async def resolve_document_access(
+    session: AsyncSession, user_id: int, doc_id: int
+) -> DocumentAccess | None:
+    """Return the caller's access to ``doc_id``, or None when invisible.
+
+    Missing rows, rows owned by another user without an accepted share,
+    pending/declined shares, and legacy rows with a NULL owner are all
+    indistinguishable as None; no owner ids or share metadata leak.
+    """
+    owner_id = await session.scalar(
+        select(Document.owner_id).where(Document.id == doc_id)
+    )
+    if owner_id is None:
+        return None
+    if owner_id == user_id:
+        owner_username = await session.scalar(
+            select(User.username).where(User.id == user_id)
+        )
+        return DocumentAccess(access="owner", owner_username=owner_username)
+    row = (
+        await session.execute(
+            select(
+                DocumentShare.id,
+                DocumentShare.status,
+                DocumentShare.permission,
+                DocumentShare.folder_id,
+            ).where(
+                DocumentShare.document_id == doc_id,
+                DocumentShare.recipient_user_id == user_id,
+            )
+        )
+    ).one_or_none()
+    if row is None or row.status != STATUS_ACCEPTED:
+        return None
+    owner_username = await session.scalar(
+        select(User.username).where(User.id == owner_id)
+    )
+    return DocumentAccess(
+        access=str(row.permission),
+        share_id=int(row.id),
+        folder_id=row.folder_id,
+        owner_username=owner_username,
+    )
+
+
 async def require_document_owner(
     session: AsyncSession, doc_id: int, user: User
 ) -> None:
     """Raise 404 unless the document exists and is owned by the user.
 
-    A single owner lookup treats missing rows, rows owned by another user,
-    and legacy rows with a NULL owner identically as invisible; owner ids
-    are never exposed.
+    Missing rows, rows owned by another user, and legacy rows with a NULL
+    owner are treated identically as invisible; owner ids are never exposed.
+    A visible shared recipient attempting an owner-only action gets 403.
     """
-    owner_id = await session.scalar(
-        select(Document.owner_id).where(Document.id == doc_id)
-    )
-    if owner_id is None or owner_id != user.id:
+    access = await resolve_document_access(session, user.id, doc_id)
+    if access is None:
         raise HTTPException(
             status_code=404, detail={"code": "document_not_found"}
         )
+    if access.access != "owner":
+        raise HTTPException(
+            status_code=403, detail={"code": "owner_access_required"}
+        )
+
+
+async def require_document_view(
+    session: AsyncSession, doc_id: int, user: User
+) -> DocumentAccess:
+    """Return the caller's access; 404 when the document is invisible."""
+    access = await resolve_document_access(session, user.id, doc_id)
+    if access is None:
+        raise HTTPException(
+            status_code=404, detail={"code": "document_not_found"}
+        )
+    return access
+
+
+async def require_document_edit(
+    session: AsyncSession, doc_id: int, user: User
+) -> DocumentAccess:
+    """Lock the document row, then resolve access; 403 for viewers.
+
+    The row lock is acquired before any authorization decision so a
+    concurrent committed permission change cannot be bypassed by a stale
+    pre-lock read. Missing rows are indistinguishable as 404.
+    """
+    locked = await documents_service.lock_document_row(session, doc_id)
+    if not locked:
+        raise HTTPException(
+            status_code=404, detail={"code": "document_not_found"}
+        )
+    access = await resolve_document_access(session, user.id, doc_id)
+    if access is None:
+        raise HTTPException(
+            status_code=404, detail={"code": "document_not_found"}
+        )
+    if access.access == "view":
+        raise HTTPException(
+            status_code=403, detail={"code": "edit_access_required"}
+        )
+    return access
 
 
 def _cookie_secure(request: Request) -> bool:

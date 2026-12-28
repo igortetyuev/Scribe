@@ -3,7 +3,10 @@ import { describe, expect, it } from 'vitest'
 import {
   buildVisibleItems,
   copyTitle,
+  findSharedRootFolder,
   folderLabel,
+  isDocumentInSharedSubtree,
+  isFolderInSharedSubtree,
   resolveDrop,
   sortItems,
   wouldCreateCycle,
@@ -290,6 +293,179 @@ describe('resolveDrop', () => {
     expect(resolveDrop({ kind: 'document', id: 10, folderId: null }, null)).toEqual({
       type: 'noop',
     })
+  })
+})
+
+describe('shared tree identity and strict drag rules', () => {
+  // Tree: shared root 1 (kind shared) with inner shared folder 2;
+  // private folders 3 (root) and 4 (inside 3); private folder 5 is named
+  // «Общие» but has no shared kind (identity must use kind, not the name).
+  const sharedFolders: FolderOut[] = [
+    folder(1, 'Общие', null, { kind: 'shared' }),
+    // Inner folders inside the shared subtree carry ordinary kind; they are
+    // inside only by ancestry from the shared root.
+    folder(2, 'Внутренняя', 1),
+    folder(3, 'Личная'),
+    folder(4, 'Вложенная личная', 3),
+    folder(5, 'Общие'),
+    folder(6, 'Глубже', 2),
+  ]
+  it('finds the shared root by kind, not by the «Общие» name', () => {
+    expect(findSharedRootFolder(sharedFolders)?.id).toBe(1)
+    // A private folder with the same display name is never the shared root.
+    const withoutKind = sharedFolders.map((f) => ({ ...f, kind: undefined }))
+    expect(findSharedRootFolder(withoutKind)).toBeNull()
+  })
+
+  it('detects shared-subtree membership by kind ancestry', () => {
+    expect(isFolderInSharedSubtree(sharedFolders, 1)).toBe(true)
+    expect(isFolderInSharedSubtree(sharedFolders, 2)).toBe(true)
+    expect(isFolderInSharedSubtree(sharedFolders, 3)).toBe(false)
+    expect(isFolderInSharedSubtree(sharedFolders, 4)).toBe(false)
+    expect(isFolderInSharedSubtree(sharedFolders, 5)).toBe(false)
+    expect(isFolderInSharedSubtree(sharedFolders, 999)).toBe(false)
+    expect(isDocumentInSharedSubtree(sharedFolders, 1)).toBe(true)
+    expect(isDocumentInSharedSubtree(sharedFolders, 2)).toBe(true)
+    expect(isDocumentInSharedSubtree(sharedFolders, 3)).toBe(false)
+    expect(isDocumentInSharedSubtree(sharedFolders, null)).toBe(false)
+  })
+
+  it('rejects dragging the system shared root anywhere', () => {
+    for (const target of [null, 2, 3, 4, 5] as const) {
+      expect(resolveDrop({ kind: 'folder', id: 1 }, target, sharedFolders)).toEqual({
+        type: 'noop',
+      })
+    }
+  })
+
+  it('rejects private documents entering the shared subtree', () => {
+    expect(
+      resolveDrop({ kind: 'document', id: 13, folderId: null }, 1, sharedFolders),
+    ).toEqual({ type: 'noop' })
+    expect(
+      resolveDrop({ kind: 'document', id: 13, folderId: null }, 2, sharedFolders),
+    ).toEqual({ type: 'noop' })
+    expect(
+      resolveDrop({ kind: 'document', id: 12, folderId: 3 }, 1, sharedFolders),
+    ).toEqual({ type: 'noop' })
+  })
+
+  it('rejects private folders entering the shared subtree', () => {
+    expect(
+      resolveDrop({ kind: 'folder', id: 3 }, 1, sharedFolders),
+    ).toEqual({ type: 'noop' })
+    expect(
+      resolveDrop({ kind: 'folder', id: 4 }, 2, sharedFolders),
+    ).toEqual({ type: 'noop' })
+  })
+
+  it('rejects shared documents leaving the shared subtree', () => {
+    expect(
+      resolveDrop({ kind: 'document', id: 11, folderId: 2 }, null, sharedFolders),
+    ).toEqual({ type: 'noop' })
+    expect(
+      resolveDrop({ kind: 'document', id: 10, folderId: 1 }, 3, sharedFolders),
+    ).toEqual({ type: 'noop' })
+    expect(
+      resolveDrop({ kind: 'document', id: 11, folderId: 2 }, 4, sharedFolders),
+    ).toEqual({ type: 'noop' })
+  })
+
+  it('rejects shared folders leaving the shared subtree', () => {
+    expect(
+      resolveDrop({ kind: 'folder', id: 2 }, null, sharedFolders),
+    ).toEqual({ type: 'noop' })
+    expect(
+      resolveDrop({ kind: 'folder', id: 2 }, 3, sharedFolders),
+    ).toEqual({ type: 'noop' })
+  })
+
+  it('allows documents within the shared subtree, including into the root', () => {
+    expect(
+      resolveDrop({ kind: 'document', id: 11, folderId: 2 }, 1, sharedFolders),
+    ).toEqual({ type: 'move-document', documentId: 11, folderId: 1 })
+    expect(
+      resolveDrop({ kind: 'document', id: 10, folderId: 1 }, 2, sharedFolders),
+    ).toEqual({ type: 'move-document', documentId: 10, folderId: 2 })
+  })
+
+  it('no-ops a shared document dropped onto its current folder', () => {
+    expect(
+      resolveDrop({ kind: 'document', id: 11, folderId: 2 }, 2, sharedFolders),
+    ).toEqual({ type: 'noop' })
+  })
+
+  it('allows inner shared folders to move within the shared subtree', () => {
+    expect(
+      resolveDrop({ kind: 'folder', id: 6 }, 1, sharedFolders),
+    ).toEqual({ type: 'move-folder', folderId: 6, parentId: 1 })
+    // Dropping an inner shared folder onto its current parent is a noop.
+    expect(
+      resolveDrop({ kind: 'folder', id: 6 }, 2, sharedFolders),
+    ).toEqual({ type: 'noop' })
+  })
+
+  it('keeps private-to-private movement unchanged', () => {
+    expect(
+      resolveDrop({ kind: 'document', id: 13, folderId: null }, 3, sharedFolders),
+    ).toEqual({ type: 'move-document', documentId: 13, folderId: 3 })
+    expect(
+      resolveDrop({ kind: 'document', id: 12, folderId: 3 }, null, sharedFolders),
+    ).toEqual({ type: 'move-document', documentId: 12, folderId: null })
+    expect(
+      resolveDrop({ kind: 'folder', id: 4 }, null, sharedFolders),
+    ).toEqual({ type: 'move-folder', folderId: 4, parentId: null })
+    expect(
+      resolveDrop({ kind: 'folder', id: 3 }, 5, sharedFolders),
+    ).toEqual({ type: 'move-folder', folderId: 3, parentId: 5 })
+  })
+
+  it('treats a same-named private folder as an ordinary target', () => {
+    // Folder 5 is named «Общие» but is private: private docs may enter it.
+    expect(
+      resolveDrop({ kind: 'document', id: 13, folderId: null }, 5, sharedFolders),
+    ).toEqual({ type: 'move-document', documentId: 13, folderId: 5 })
+    // And shared items still cannot enter it.
+    expect(
+      resolveDrop({ kind: 'document', id: 11, folderId: 2 }, 5, sharedFolders),
+    ).toEqual({ type: 'noop' })
+  })
+
+  it('keeps cycle and same-target rules inside the shared subtree', () => {
+    // Moving folder 1 under its own descendant 2 would be a cycle, but the
+    // shared-root drag rule already rejects it; a non-root shared folder
+    // still respects cycles.
+    expect(
+      resolveDrop({ kind: 'folder', id: 2 }, 6, sharedFolders),
+    ).toEqual({ type: 'noop' })
+    expect(
+      resolveDrop({ kind: 'folder', id: 6 }, 1, sharedFolders),
+    ).toEqual({ type: 'move-folder', folderId: 6, parentId: 1 })
+  })
+
+  it('keeps missing-folder references deterministic', () => {
+    // A dragged folder absent from the list is treated as private: it may
+    // not enter the shared subtree, and shared targets reject it.
+    expect(
+      resolveDrop({ kind: 'folder', id: 99 }, 1, sharedFolders),
+    ).toEqual({ type: 'noop' })
+    expect(
+      resolveDrop({ kind: 'folder', id: 99 }, 3, sharedFolders),
+    ).toEqual({ type: 'move-folder', folderId: 99, parentId: 3 })
+    // A document in a missing folder is treated as root (outside shared).
+    expect(
+      resolveDrop({ kind: 'document', id: 13, folderId: 999 }, 1, sharedFolders),
+    ).toEqual({ type: 'noop' })
+  })
+
+  it('preserves existing behavior when no shared root exists', () => {
+    const plain = sharedFolders.filter((f) => f.kind !== 'shared')
+    expect(
+      resolveDrop({ kind: 'document', id: 13, folderId: null }, 3, plain),
+    ).toEqual({ type: 'move-document', documentId: 13, folderId: 3 })
+    expect(
+      resolveDrop({ kind: 'folder', id: 4 }, null, plain),
+    ).toEqual({ type: 'move-folder', folderId: 4, parentId: null })
   })
 })
 

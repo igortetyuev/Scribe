@@ -34,11 +34,12 @@ const DOCUMENT_CHANGED_REASONS: ReadonlySet<string> = new Set([
   'manual_edit',
   'restore',
   'utterance_delete',
+  'sharing_access',
 ])
 const TERMINAL_CLOSE_MESSAGES = new Map<number, string>([
   [4401, 'Сессия истекла. Войдите заново.'],
   [4403, 'Доступ к документу запрещён сервером (недопустимый источник).'],
-  [4404, 'Документ не найден. Возможно, он был удалён.'],
+  [4404, 'Документ недоступен. Возможно, он был удалён или доступ к нему изменился.'],
   [4410, 'Документ закрыт или удалён на сервере.'],
 ])
 
@@ -412,6 +413,8 @@ export function describeSocketError(code: string): string {
       return 'Сервер отклонил сообщение.'
     case 'not_recording':
       return 'Сессия записи уже остановлена.'
+    case 'edit_access_required':
+      return 'Для записи нужен доступ на редактирование.'
     default:
       return 'Ошибка записи на сервере.'
   }
@@ -1582,6 +1585,17 @@ export class ScribeSocket {
     this.clearPending(
       wasRecording && this.desiredRecording && !this.desiredPaused,
     )
+    if (wasRecording && this.desiredRecording) {
+      // Server finalized the recording (e.g. permission downgrade).
+      // Terminate locally: clear desired state and release capture.
+      this.desiredRecording = false
+      this.desiredPaused = false
+      this.starting = false
+      this.captureToken += 1
+      const capture = this.capture
+      this.capture = null
+      safeStopCapture(capture)
+    }
     this.notify()
   }
 
@@ -1691,9 +1705,15 @@ export class ScribeSocket {
       'recording_session_limit_reached',
     ])
     const fatalUploadCodes = new Set(['upload_too_large', 'invalid_audio'])
+    // edit_access_required is terminal even after the start handshake
+    // (e.g. audio/control frames after a permission downgrade).
+    const terminalCodes = new Set([
+      'busy',
+      'edit_access_required',
+      ...fatalUploadCodes,
+    ])
     if (
-      code === 'busy' ||
-      fatalUploadCodes.has(code) ||
+      terminalCodes.has(code) ||
       (this.startPending && fatalStartCodes.has(code))
     ) {
       this.desiredRecording = false
@@ -1711,6 +1731,11 @@ export class ScribeSocket {
       const capture = this.capture
       this.capture = null
       safeStopCapture(capture)
+    }
+    if (code === 'edit_access_required') {
+      // Refresh authoritative access metadata so the UI can switch to
+      // view-only after a downgrade. Existing resync coalescing applies.
+      void this.triggerResync()
     }
     this.notify()
   }

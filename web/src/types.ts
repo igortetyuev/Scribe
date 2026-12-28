@@ -21,6 +21,10 @@ export interface BlockDocument {
   blocks: Block[]
 }
 
+export type DocumentAccess = 'owner' | 'view' | 'edit'
+
+export type FolderKind = 'user' | 'shared'
+
 export interface DocumentOut {
   id: number
   title: string | null
@@ -28,6 +32,9 @@ export interface DocumentOut {
   folder_id?: number | null
   created_at: string
   updated_at: string
+  access?: DocumentAccess
+  owner_username?: string | null
+  share_id?: number | null
 }
 
 export interface FolderOut {
@@ -36,6 +43,7 @@ export interface FolderOut {
   parent_id: number | null
   created_at: string
   updated_at: string
+  kind?: FolderKind
 }
 
 export interface VersionOut {
@@ -112,6 +120,7 @@ export type DocumentChangedReason =
   | 'manual_edit'
   | 'restore'
   | 'utterance_delete'
+  | 'sharing_access'
 
 export interface DocumentChangedEvent {
   type: 'document_changed'
@@ -338,4 +347,54 @@ export interface LoginRequest {
 export interface PasswordChangeRequest {
   current_password: string
   new_password: string
+}
+
+export type SharePermission = 'view' | 'edit'
+
+export type ShareStatus = 'pending' | 'accepted' | 'declined'
+
+export interface ShareOut {
+  id: number
+  document_id: number
+  recipient_username: string
+  permission: SharePermission
+  status: ShareStatus
+  folder_id: number | null
+  created_at: string
+  updated_at: string
+}
+
+export interface ShareCreateRequest {
+  username: string
+  permission: SharePermission
+}
+
+export interface SharePermissionRequest {
+  permission: SharePermission
+}
+
+export interface InvitationOut {
+  share_id: number
+  document_id: number
+  document_title: string | null
+  owner_username: string
+  permission: SharePermission
+  created_at: string
+  updated_at: string
+}
+
+export interface SharedDocumentOut extends InvitationOut {
+  folder_id: number | null
+}
+
+export interface BlockedSenderOut {
+  block_id: number
+  sender_username: string
+  created_at: string
+}
+
+export interface SharingOverview {
+  invitations: InvitationOut[]
+  shared_documents: SharedDocumentOut[]
+  blocked_senders: BlockedSenderOut[]
 }

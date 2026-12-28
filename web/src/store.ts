@@ -1,17 +1,22 @@
 import { atom, computed } from 'nanostores'
 
 import {
+  acceptShare as acceptShareApi,
   ApiError,
+  blockShare as blockShareApi,
   changePassword as changePasswordApi,
   copyDocument as copyDocumentApi,
   createDocument as createDocumentApi,
   createFolder as createFolderApi,
+  declineShare as declineShareApi,
   deleteDocument as deleteDocumentApi,
   deleteFolder as deleteFolderApi,
   describeApiError,
   fetchCurrentUser,
   getDocument as getDocumentApi,
+  getSharingOverview as getSharingOverviewApi,
   importDocument as importDocumentApi,
+  leaveShare as leaveShareApi,
   listDocuments as listDocumentsApi,
   listFolders as listFoldersApi,
   loginRequest,
@@ -19,6 +24,7 @@ import {
   patchDocument as patchDocumentApi,
   patchFolder as patchFolderApi,
   setAuthenticationRequiredHandler,
+  unblockSender as unblockSenderApi,
 } from './api'
 import { wouldCreateCycle, type SortDirection, type SortKey } from './lib/filetree'
 import type {
@@ -26,6 +32,7 @@ import type {
   DocumentDetailOut,
   DocumentOut,
   FolderOut,
+  SharingOverview,
   UtteranceOut,
   VersionOut,
 } from './types'
@@ -56,6 +63,15 @@ export type AuthState = 'unknown' | 'unauthenticated' | 'authenticated' | 'error
 export const authState = atom<AuthState>('unknown')
 export const authUser = atom<AuthUser | null>(null)
 export const authError = atom<string | null>(null)
+
+export const sharingOverview = atom<SharingOverview | null>(null)
+export const sharingLoading = atom<boolean>(false)
+export const sharingError = atom<string | null>(null)
+
+export const pendingInvitationCount = computed(
+  sharingOverview,
+  (overview) => overview?.invitations.length ?? 0,
+)
 
 export const canManageSettings = computed(
   authUser,
@@ -111,6 +127,9 @@ function documentSummary(detail: DocumentDetailOut): DocumentOut {
     folder_id: detail.folder_id,
     created_at: detail.created_at,
     updated_at: detail.updated_at,
+    access: detail.access,
+    owner_username: detail.owner_username,
+    share_id: detail.share_id,
   }
 }
 
@@ -213,6 +232,9 @@ export function clearSessionState(): void {
   error.set(null)
   loading.set(false)
   connectionState.set('disconnected')
+  sharingOverview.set(null)
+  sharingLoading.set(false)
+  sharingError.set(null)
 }
 
 // Central 401 handling for direct component API calls (SettingsDialog,
@@ -238,6 +260,10 @@ export async function initializeDocumentWorkspace(): Promise<void> {
   if (!currentDocument.get() && docs.length > 0 && docs[0]) {
     await openDocument(docs[0].id)
   }
+  // One-shot sharing overview refresh so the pending invitation badge can
+  // appear on fresh login/startup. Non-blocking: sharing errors are captured
+  // internally and never affect document initialization.
+  void refreshSharingOverview()
 }
 
 /**
@@ -580,6 +606,67 @@ export async function moveDocumentAction(
   } finally {
     setLoading(false)
   }
+}
+
+/**
+ * Refreshes the recipient sharing overview. Failures set a localized
+ * sharing error and keep the previous overview untouched.
+ */
+export async function refreshSharingOverview(): Promise<void> {
+  sharingLoading.set(true)
+  sharingError.set(null)
+  try {
+    const overview = await getSharingOverviewApi()
+    sharingOverview.set(overview)
+  } catch (err) {
+    sharingError.set(describeApiError(err))
+  } finally {
+    sharingLoading.set(false)
+  }
+}
+
+/**
+ * Runs a sharing mutation, refreshing the overview on success (plus document
+ * and folder lists when membership/placement can change). Failures set a
+ * localized sharing error and never mutate local sharing state.
+ */
+async function runSharingMutation(
+  mutate: () => Promise<unknown>,
+  refreshLists: boolean,
+): Promise<boolean> {
+  sharingError.set(null)
+  try {
+    await mutate()
+    await refreshSharingOverview()
+    if (refreshLists) {
+      await refreshDocumentList()
+      await refreshFolderList()
+    }
+    return true
+  } catch (err) {
+    sharingError.set(describeApiError(err))
+    return false
+  }
+}
+
+export function acceptShareAction(shareId: number): Promise<boolean> {
+  return runSharingMutation(() => acceptShareApi(shareId), true)
+}
+
+export function declineShareAction(shareId: number): Promise<boolean> {
+  return runSharingMutation(() => declineShareApi(shareId), false)
+}
+
+export function blockShareAction(shareId: number): Promise<boolean> {
+  return runSharingMutation(() => blockShareApi(shareId), false)
+}
+
+export function leaveShareAction(shareId: number): Promise<boolean> {
+  return runSharingMutation(() => leaveShareApi(shareId), true)
+}
+
+export function unblockSenderAction(blockId: number): Promise<boolean> {
+  return runSharingMutation(() => unblockSenderApi(blockId), false)
 }
 
 export async function copyDocumentAction(documentId: number): Promise<DocumentOut | null> {

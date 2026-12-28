@@ -10,6 +10,7 @@ import { Icon } from './Icon'
 
 export interface RecordControlsProps {
   snapshot: ScribeSocketSnapshot
+  canEdit?: boolean
   onStart: () => void
   onPause: () => void
   onResume: () => void
@@ -69,6 +70,7 @@ export function recordingStateLabel(snapshot: ScribeSocketSnapshot): string {
 
 export function RecordControls({
   snapshot,
+  canEdit = true,
   onStart,
   onPause,
   onResume,
@@ -127,62 +129,64 @@ export function RecordControls({
         </span>
       </div>
 
-      <div className="record-controls__actions">
-        {!isActive && (
-          <button
-            type="button"
-            className="btn btn--primary btn--icon"
-            onClick={onStart}
-            disabled={startDisabled}
-            aria-label="Начать запись"
-            title={
-              blockedReason ??
-              (connecting
-                ? 'Подождите подключения к серверу'
-                : 'Начать запись с микрофона')
-            }
-          >
-            <Icon name="mic" />
-          </button>
-        )}
-        {uploadAction}
-        {isActive && !paused && !isFileUpload && (
-          <button
-            type="button"
-            className="btn"
-            onClick={onPause}
-            disabled={snapshot.starting}
-            aria-label="Приостановить запись"
-            title="Приостановить запись (микрофон остаётся включённым)"
-          >
-            Пауза
-          </button>
-        )}
-        {isActive && paused && !isFileUpload && (
-          <button
-            type="button"
-            className="btn btn--primary"
-            onClick={onResume}
-            disabled={snapshot.starting}
-            aria-label="Продолжить запись"
-            title="Продолжить запись"
-          >
-            Продолжить
-          </button>
-        )}
-        {(isActive || snapshot.ownedRecording) && (
-          <button
-            type="button"
-            className="btn btn--danger"
-            onClick={onStop}
-            aria-label={stopLabel}
-            title={stopLabel}
-          >
-            Стоп
-          </button>
-        )}
-        {extraActions}
-      </div>
+      {canEdit && (
+        <div className="record-controls__actions">
+          {!isActive && (
+            <button
+              type="button"
+              className="btn btn--primary btn--icon"
+              onClick={onStart}
+              disabled={startDisabled}
+              aria-label="Начать запись"
+              title={
+                blockedReason ??
+                (connecting
+                  ? 'Подождите подключения к серверу'
+                  : 'Начать запись с микрофона')
+              }
+            >
+              <Icon name="mic" />
+            </button>
+          )}
+          {uploadAction}
+          {isActive && !paused && !isFileUpload && (
+            <button
+              type="button"
+              className="btn"
+              onClick={onPause}
+              disabled={snapshot.starting}
+              aria-label="Приостановить запись"
+              title="Приостановить запись (микрофон остаётся включённым)"
+            >
+              Пауза
+            </button>
+          )}
+          {isActive && paused && !isFileUpload && (
+            <button
+              type="button"
+              className="btn btn--primary"
+              onClick={onResume}
+              disabled={snapshot.starting}
+              aria-label="Продолжить запись"
+              title="Продолжить запись"
+            >
+              Продолжить
+            </button>
+          )}
+          {(isActive || snapshot.ownedRecording) && (
+            <button
+              type="button"
+              className="btn btn--danger"
+              onClick={onStop}
+              aria-label={stopLabel}
+              title={stopLabel}
+            >
+              Стоп
+            </button>
+          )}
+          {extraActions}
+        </div>
+      )}
 
       {snapshot.lostBytes > 0 && (
         <div className="record-controls__lost" role="status">

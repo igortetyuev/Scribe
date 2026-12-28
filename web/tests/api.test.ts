@@ -1,19 +1,27 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import {
+  acceptShare,
   ApiError,
+  blockShare,
   changePassword,
   checkSemantic,
   copyDocument,
+  createDocumentShare,
   createEditLease,
   createFolder,
   createTextUtterance,
+  declineShare,
+  deleteDocumentShare,
   deleteEditLease,
   deleteFolder,
   deleteUtterance,
   EDIT_LEASE_TOKEN_HEADER,
   describeApiError,
   fetchCurrentUser,
+  getSharingOverview,
+  leaveShare,
+  listDocumentShares,
   listFolders,
   loginRequest,
   logoutRequest,
@@ -21,6 +29,8 @@ import {
   patchFolder,
   proofreadDocument,
   setAuthenticationRequiredHandler,
+  unblockSender,
+  updateDocumentShare,
   withBasePath,
 } from '../src/api'
 import { describeProofreadError } from '../src/lib/proofread'
@@ -582,6 +592,302 @@ describe('edit lease error mapping', () => {
       expect(displayed).toMatch(/[а-яА-Я]/)
     },
   )
+})
+
+describe('sharing API request shapes', () => {
+  const shareOut = {
+    id: 11,
+    document_id: 42,
+    recipient_username: 'bob',
+    permission: 'edit',
+    status: 'pending',
+    folder_id: 7,
+    created_at: '2025-01-01T00:00:00Z',
+    updated_at: '2025-01-02T00:00:00Z',
+  }
+
+  it('lists owner shares via GET /api/documents/{id}/shares with full round-trip', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify([shareOut]), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    const controller = new AbortController()
+
+    const result = await listDocumentShares(42, controller.signal)
+
+    expect(result).toEqual([shareOut])
+    expect(result[0]).toMatchObject({
+      permission: 'edit',
+      status: 'pending',
+      recipient_username: 'bob',
+      folder_id: 7,
+    })
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit]
+    expect(url).toBe(withBasePath('/api/documents/42/shares'))
+    expect(init.method).toBe('GET')
+    expect(init.body).toBeUndefined()
+    expect(init.signal).toBe(controller.signal)
+    expect(init.credentials).toBe('same-origin')
+    const headers = new Headers(init.headers)
+    expect(headers.get('X-Scribe')).toBe('1')
+  })
+
+  it('creates a share with username and permission', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify(shareOut), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+
+    const result = await createDocumentShare(42, {
+      username: 'bob',
+      permission: 'edit',
+    })
+
+    expect(result).toEqual(shareOut)
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit]
+    expect(url).toBe(withBasePath('/api/documents/42/shares'))
+    expect(init.method).toBe('POST')
+    expect(init.body).toBe(JSON.stringify({ username: 'bob', permission: 'edit' }))
+    const headers = new Headers(init.headers)
+    expect(headers.get('X-Scribe')).toBe('1')
+    expect(headers.get('Content-Type')).toBe('application/json')
+  })
+
+  it('patches a share permission via PATCH /api/documents/{id}/shares/{shareId}', async () => {
+    const updated = { ...shareOut, permission: 'view', status: 'accepted' }
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify(updated), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+
+    const result = await updateDocumentShare(42, 11, { permission: 'view' })
+
+    expect(result).toEqual(updated)
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit]
+    expect(url).toBe(withBasePath('/api/documents/42/shares/11'))
+    expect(init.method).toBe('PATCH')
+    expect(init.body).toBe(JSON.stringify({ permission: 'view' }))
+    const headers = new Headers(init.headers)
+    expect(headers.get('X-Scribe')).toBe('1')
+    expect(headers.get('Content-Type')).toBe('application/json')
+  })
+
+  it('deletes an owner share and returns void on 204', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response(null, { status: 204 }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(deleteDocumentShare(42, 11)).resolves.toBeUndefined()
+
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit]
+    expect(url).toBe(withBasePath('/api/documents/42/shares/11'))
+    expect(init.method).toBe('DELETE')
+    expect(init.body).toBeUndefined()
+    const headers = new Headers(init.headers)
+    expect(headers.get('X-Scribe')).toBe('1')
+    expect(headers.get('Content-Type')).toBeNull()
+  })
+
+  it('fetches the sharing overview with full field round-trip', async () => {
+    const overview = {
+      invitations: [
+        {
+          share_id: 11,
+          document_id: 42,
+          document_title: 'Общий документ',
+          owner_username: 'alice',
+          permission: 'view',
+          created_at: '2025-01-01T00:00:00Z',
+          updated_at: '2025-01-02T00:00:00Z',
+        },
+      ],
+      shared_documents: [
+        {
+          share_id: 12,
+          document_id: 43,
+          document_title: null,
+          owner_username: 'alice',
+          permission: 'edit',
+          created_at: '2025-01-01T00:00:00Z',
+          updated_at: '2025-01-02T00:00:00Z',
+          folder_id: 7,
+        },
+      ],
+      blocked_senders: [
+        {
+          block_id: 3,
+          sender_username: 'carol',
+          created_at: '2025-01-03T00:00:00Z',
+        },
+      ],
+    }
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify(overview), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    const controller = new AbortController()
+
+    const result = await getSharingOverview(controller.signal)
+
+    expect(result).toEqual(overview)
+    expect(result.shared_documents[0]).toMatchObject({
+      owner_username: 'alice',
+      permission: 'edit',
+      folder_id: 7,
+    })
+    expect(result.blocked_senders[0]).toMatchObject({
+      block_id: 3,
+      sender_username: 'carol',
+    })
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit]
+    expect(url).toBe(withBasePath('/api/sharing/overview'))
+    expect(init.method).toBe('GET')
+    expect(init.body).toBeUndefined()
+    expect(init.signal).toBe(controller.signal)
+    expect(init.credentials).toBe('same-origin')
+    const headers = new Headers(init.headers)
+    expect(headers.get('X-Scribe')).toBe('1')
+  })
+
+  it.each([
+    ['accept', acceptShare, '/api/shares/11/accept'],
+    ['decline', declineShare, '/api/shares/11/decline'],
+    ['block', blockShare, '/api/shares/11/block'],
+  ] as const)('posts recipient %s without a body', async (_name, fn, path) => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify(shareOut), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    const controller = new AbortController()
+
+    const result = await (fn as (id: number, signal?: AbortSignal) => Promise<unknown>)(
+      11,
+      controller.signal,
+    )
+
+    expect(result).toEqual(shareOut)
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit]
+    expect(url).toBe(withBasePath(path))
+    expect(init.method).toBe('POST')
+    expect(init.body).toBeUndefined()
+    expect(init.signal).toBe(controller.signal)
+    const headers = new Headers(init.headers)
+    expect(headers.get('X-Scribe')).toBe('1')
+    expect(headers.get('Content-Type')).toBe('application/json')
+  })
+
+  it('leaves a share via DELETE /api/shares/{id} and returns void on 204', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response(null, { status: 204 }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(leaveShare(11)).resolves.toBeUndefined()
+
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit]
+    expect(url).toBe(withBasePath('/api/shares/11'))
+    expect(init.method).toBe('DELETE')
+    expect(init.body).toBeUndefined()
+    const headers = new Headers(init.headers)
+    expect(headers.get('X-Scribe')).toBe('1')
+    expect(headers.get('Content-Type')).toBeNull()
+  })
+
+  it('unblocks a sender via DELETE /api/sharing/blocks/{id} and returns void on 204', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response(null, { status: 204 }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(unblockSender(3)).resolves.toBeUndefined()
+
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit]
+    expect(url).toBe(withBasePath('/api/sharing/blocks/3'))
+    expect(init.method).toBe('DELETE')
+    expect(init.body).toBeUndefined()
+    const headers = new Headers(init.headers)
+    expect(headers.get('X-Scribe')).toBe('1')
+  })
+})
+
+describe('sharing error mapping', () => {
+  it.each([
+    [422, 'share_recipient_unavailable'],
+    [422, 'invalid_username'],
+    [422, 'invalid_permission'],
+    [422, 'self_share'],
+    [409, 'permission_conflict'],
+    [409, 'share_not_pending'],
+    [409, 'share_not_accepted'],
+    [409, 'must_leave_first'],
+    [404, 'share_not_found'],
+    [404, 'block_not_found'],
+    [409, 'system_folder_protected'],
+    [422, 'shared_folder_boundary'],
+    [422, 'mixed_shared_patch_unsupported'],
+    [403, 'edit_access_required'],
+  ])(
+    'maps %i %s to a Russian message without leaking raw body or code',
+    async (status, code) => {
+      const rawBody = 'internal backend detail that must not leak'
+      const fetchMock = vi.fn().mockResolvedValue(
+        new Response(JSON.stringify({ detail: { code, message: rawBody } }), {
+          status,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      )
+      vi.stubGlobal('fetch', fetchMock)
+
+      let caught: unknown
+      try {
+        await getSharingOverview()
+      } catch (err) {
+        caught = err
+      }
+
+      expect(caught).toBeInstanceOf(ApiError)
+      const apiError = caught as ApiError
+      expect(apiError.status).toBe(status)
+      expect(apiError.code).toBe(code)
+      const displayed = describeApiError(apiError)
+      expect(displayed).not.toBe(code)
+      expect(displayed).not.toContain(rawBody)
+      expect(displayed).not.toContain(code)
+      expect(displayed).toMatch(/[а-яА-Я]/)
+    },
+  )
+
+  it('maps sharing codes to distinct Russian texts', () => {
+    const texts = new Set(
+      [
+        'share_recipient_unavailable',
+        'invalid_username',
+        'invalid_permission',
+        'self_share',
+        'permission_conflict',
+        'share_not_pending',
+        'share_not_accepted',
+        'must_leave_first',
+        'share_not_found',
+        'block_not_found',
+        'system_folder_protected',
+        'shared_folder_boundary',
+        'mixed_shared_patch_unsupported',
+        'edit_access_required',
+      ].map((code) => describeApiError(new ApiError(409, 'raw', code))),
+    )
+    expect(texts.size).toBe(14)
+  })
 })
 
 describe('checkSemantic', () => {

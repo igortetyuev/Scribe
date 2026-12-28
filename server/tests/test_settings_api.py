@@ -548,6 +548,8 @@ async def test_schema_metadata_creates_all_tables(engine: AsyncEngine) -> None:
         "folders",
         "users",
         "auth_sessions",
+        "document_shares",
+        "document_share_blocks",
     }
 
 

@@ -13,7 +13,7 @@ Event = dict[str, Any]
 
 _CLOSED = object()
 _DOCUMENT_CHANGED_REASONS = frozenset(
-    {"metadata", "manual_edit", "restore", "utterance_delete"}
+    {"metadata", "manual_edit", "restore", "utterance_delete", "sharing_access"}
 )
 
 

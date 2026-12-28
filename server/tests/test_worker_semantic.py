@@ -27,6 +27,7 @@ from scribe.llm.proofread import (
 from scribe.models import User, Utterance
 from scribe.semantic.errors import SemanticError
 from scribe.services import documents as documents_service
+from scribe.services import sharing as sharing_service
 from scribe.services import worker as worker_service
 from scribe.services.documents import ManualOpRequest, edit_leases
 from scribe.services.events import Hub
@@ -664,6 +665,53 @@ async def test_speech_rebase_reuses_stored_reference_context(
     assert [block["md"] for block in detail.head_version.content["blocks"]] == [
         "Alpha reasked"
     ]
+
+
+async def test_editor_actor_semantic_processing_uses_owner_generated_index_key(
+    engine: AsyncEngine,
+) -> None:
+    """An accepted editor share never changes the generated-index owner key.
+
+    The collaborative actor is the recipient, but semantic retrieval must keep
+    passing ``Document.owner_id`` (the owner key), never the recipient id.
+    """
+    sm = _sessions()
+    owner_id = await _ensure_owner(sm)
+    recipient_id = await _ensure_owner(sm, username="semantic-editor")
+    doc_id, _ = await _import_document(sm, owner_id=owner_id)
+    await _enable_semantic(sm)
+    async with sm() as session:
+        share = await sharing_service.invite(
+            session,
+            document_id=doc_id,
+            owner_id=owner_id,
+            recipient_username="semantic-editor",
+            permission="edit",
+        )
+        await sharing_service.accept_share(
+            session, share_id=int(share.id), recipient_id=recipient_id
+        )
+    utterance_id = await _enqueue(sm, doc_id, "editor speech update")
+    retriever = RetrieverSpy([])
+    editor = ContextStubEditor()
+    manager = WorkerManager(
+        sessionmaker=sm,
+        hub=Hub(),
+        editor=editor,
+        retriever=retriever,
+        lease_poll_interval=0.005,
+    )
+    try:
+        assert await manager.process_next(doc_id) is True
+    finally:
+        await manager.shutdown()
+
+    assert await _utterance_status(sm, utterance_id) == "applied"
+    assert len(retriever.calls) == 1
+    call = retriever.calls[0]
+    assert call["owner_id"] is not None
+    assert call["owner_id"] == owner_id
+    assert call["owner_id"] != recipient_id
 
 
 def test_worker_retrieve_helper_exports_retriever_type() -> None:
