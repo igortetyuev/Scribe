@@ -1,4 +1,5 @@
 import asyncio
+import socket
 from collections.abc import AsyncIterator, Iterator
 from datetime import timedelta
 from pathlib import Path
@@ -18,6 +19,7 @@ from scribe.db import Base, utcnow
 from scribe.llm.client import reset_structured_output_capability_cache
 from scribe.models import AuthSession, User
 from scribe.services.auth import DEFAULT_SESSION_TTL, token_digest
+from scribe.services.costs import cost_limiter
 
 # Fixed low-cost test auth material. TEST_PASSWORD_HASH is an Argon2id hash of
 # TEST_PASSWORD generated with time_cost=1/memory_cost=8192 so tests avoid the
@@ -79,6 +81,18 @@ def reset_llm_capability_cache() -> Iterator[None]:
 
 
 @pytest.fixture(autouse=True)
+def reset_cost_limiter_quota() -> Iterator[None]:
+    """Isolate process-global in-memory quota state between tests.
+
+    Clears only the rolling per-user quota entries of the module-global
+    cost limiter; the concurrency semaphore is deliberately left alone.
+    """
+    cost_limiter._quota_entries.clear()
+    yield
+    cost_limiter._quota_entries.clear()
+
+
+@pytest.fixture(autouse=True)
 def test_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[None]:
     monkeypatch.setenv("SCRIBE_DATABASE_URL", "sqlite+aiosqlite:///:memory:")
     monkeypatch.setenv("SCRIBE_SECRET_KEY", Fernet.generate_key().decode())
@@ -94,6 +108,7 @@ def test_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[None]:
     monkeypatch.setenv("SCRIBE_WEB_DIST", str(tmp_path / "missing-web-dist"))
     monkeypatch.setenv("SCRIBE_ADMIN_USERNAME", TEST_ADMIN_USERNAME)
     monkeypatch.setenv("SCRIBE_COOKIE_SECURE", "auto")
+    monkeypatch.setenv("SCRIBE_PROXY_TOKEN", "")
     get_settings.cache_clear()
     yield
     get_settings.cache_clear()
@@ -204,3 +219,19 @@ async def client_factory(engine: AsyncEngine):
         )
 
     return _make
+
+
+@pytest.fixture(autouse=True)
+def isolate_egress_dns(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Prevent .example unit-test hostnames from depending on real DNS.
+
+    Egress-specific tests may monkeypatch _resolve_host again later and must win.
+    """
+
+    async def fake_resolve(host: str, port: int) -> list[tuple[Any, ...]]:
+        if host == "localhost":
+            return [(socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("::1", port, 0, 0))]
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("9.9.9.9", port))]
+
+    monkeypatch.setattr("scribe.egress._resolve_host", fake_resolve)
+    yield

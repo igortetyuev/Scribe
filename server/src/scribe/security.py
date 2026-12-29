@@ -8,6 +8,8 @@ from starlette.exceptions import HTTPException
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from scribe.origin import origin_allowed
+
 MAX_BODY_BYTES = 4 * 1024 * 1024
 
 
@@ -88,6 +90,13 @@ class CsrfMiddleware:
                 response = _json_error(403, "csrf_required")
                 await response(scope, receive, send)
                 return
+            origin = headers.get("origin")
+            if origin is not None:
+                host = headers.get("host")
+                if not origin_allowed(origin, host):
+                    response = _json_error(403, "origin_rejected")
+                    await response(scope, receive, send)
+                    return
             has_body = bool(headers.get("content-length", "").strip()) or bool(
                 headers.get("transfer-encoding")
             )

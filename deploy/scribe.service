@@ -14,6 +14,11 @@ Restart=on-failure
 RestartSec=3
 TimeoutStopSec=15
 MemoryMax=1G
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 
 [Install]
 WantedBy=multi-user.target

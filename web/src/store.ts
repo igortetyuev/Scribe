@@ -356,8 +356,18 @@ export function validatePasswordChange(
   if (next === '') {
     return 'Введите новый пароль.'
   }
-  if (next.length < 8 || next.length > 256) {
-    return 'Новый пароль должен содержать от 8 до 256 символов.'
+  if (next.length < 12 || next.length > 256) {
+    return 'Новый пароль должен содержать от 12 до 256 символов.'
+  }
+  // Character class check: at least 2 of 4 classes.
+  // Unicode-aware: use \p{Ll} for lowercase, \p{Lu} for uppercase, \p{N} for digits.
+  let classes = 0
+  if (/\p{Ll}/u.test(next)) classes++
+  if (/\p{Lu}/u.test(next)) classes++
+  if (/\p{N}/u.test(next)) classes++
+  if (!/^[\p{L}\p{N}]+$/u.test(next)) classes++
+  if (classes < 2) {
+    return 'Новый пароль должен содержать хотя бы 2 из 4 типов символов (строчные, заглавные, цифры, спецсимволы).'
   }
   if (next === current) {
     return 'Новый пароль должен отличаться от текущего.'

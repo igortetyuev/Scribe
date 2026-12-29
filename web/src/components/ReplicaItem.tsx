@@ -54,6 +54,7 @@ const FAILED_MESSAGES: Record<string, string> = {
   llm_protocol: 'Эндпоинт вернул неожиданный формат протокола.',
   llm_key_unreadable: 'Сохранённый ключ не удалось расшифровать или прочитать.',
   invalid_operation: 'Операция LLM отклонена.',
+  quota_exceeded: 'Превышен лимит LLM. Попробуйте позже.',
   stt_failed: 'Не удалось распознать речь.',
   stt_auth: 'Ошибка авторизации STT.',
   doc_too_large:

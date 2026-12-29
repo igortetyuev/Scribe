@@ -27,7 +27,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from scribe import db
 from scribe.app import create_app
 from scribe.config import get_settings
-from scribe.db import Base
+from scribe.db import Base, utcnow
 from scribe.models import Utterance
 from scribe.services import documents as documents_service
 from scribe.services import scribing
@@ -35,6 +35,11 @@ from scribe.services import settings as settings_service
 from scribe.services import sharing as sharing_service
 from scribe.services import worker as worker_service
 from scribe.services.auth import revoke_session
+from scribe.services.costs import (
+    LLM_QUOTA_UNITS_PER_USER_PER_HOUR,
+    STT_QUOTA_BYTES_PER_USER_PER_DAY,
+    CostLimiter,
+)
 from scribe.services.events import Hub
 from scribe.services.scribing import ScribingService
 from scribe.services.settings import SettingsUpdate, SttSettings, VadSettings, VadUpdate
@@ -2204,3 +2209,272 @@ async def test_revalidation_task_does_not_survive_disconnect(
         if task.get_name().startswith("scribe-ws-revalidate-")
     ]
     assert remaining == []
+
+
+async def test_revalidation_does_not_update_last_seen_at(
+    fake_stt: FakeSttServer,
+    make_service: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Periodic websocket revalidation does not update last_seen_at.
+
+    This test is sensitive: it sets last_seen_at to just older than the touch
+    interval, so if revalidation incorrectly used touching validate_session,
+    it would update last_seen_at. It also proves revalidation ran by spying
+    on validate_session_no_touch calls.
+    """
+    from scribe.api import scribe_ws
+    from scribe.models import AuthSession
+    from scribe.services.auth import SESSION_TOUCH_INTERVAL, token_digest
+
+    # Spy on validate_session_no_touch to count calls.
+    call_count = 0
+    original_no_touch = scribe_ws.validate_session_no_touch
+
+    async def counting_no_touch(*args: Any, **kwargs: Any) -> Any:
+        nonlocal call_count
+        call_count += 1
+        return await original_no_touch(*args, **kwargs)
+
+    monkeypatch.setattr(scribe_ws, "validate_session_no_touch", counting_no_touch)
+
+    make_service(fake_stt, session_revalidation_interval=0.05)
+    app = create_app()
+    doc_id = await create_document()
+    client, _ = await open_ws(app, doc_id)
+
+    # Set last_seen_at to just older than touch interval (61s ago).
+    # This makes the test sensitive: if revalidation used touching validate_session,
+    # it would update last_seen_at because the elapsed time exceeds the touch interval.
+    artificial_old = utcnow() - SESSION_TOUCH_INTERVAL - timedelta(seconds=1)
+    async with db.get_sessionmaker()() as session:
+        result = await session.execute(
+            select(AuthSession).where(
+                AuthSession.token_digest == token_digest(TEST_SESSION_TOKEN)
+            )
+        )
+        auth_session = result.scalar_one()
+        auth_session.last_seen_at = artificial_old
+        await session.commit()
+
+    # Record spy count, then wait for at least two more revalidation calls.
+    initial_count = call_count
+    deadline = asyncio.get_running_loop().time() + 2.0
+    while call_count < initial_count + 2 and asyncio.get_running_loop().time() < deadline:
+        await asyncio.sleep(0.02)
+
+    # Verify at least two revalidations occurred.
+    assert call_count >= initial_count + 2, (
+        f"Only {call_count - initial_count} revalidations occurred"
+    )
+
+    # Verify last_seen_at remains exactly the artificially old value.
+    # Normalize timezone for comparison (SQLite returns naive datetimes).
+    from scribe.services.auth import _ensure_utc
+    async with db.get_sessionmaker()() as session:
+        result = await session.execute(
+            select(AuthSession).where(
+                AuthSession.token_digest == token_digest(TEST_SESSION_TOKEN)
+            )
+        )
+        auth_session = result.scalar_one()
+        assert _ensure_utc(auth_session.last_seen_at) == artificial_old
+
+    await client.disconnect()
+    await client.finish()
+
+
+async def test_stt_quota_exact_frame_boundary_rejects_next_frame_and_finalizes(
+    fake_stt: FakeSttServer,
+    make_service: Any,
+    wake_spy: list[int],
+) -> None:
+    """Exact-fitting silence is counted; the next even frame is rejected whole."""
+    fake_stt.default_stream_text = "quota finalizes prior speech"
+    clock = FakeClock()
+    limiter = CostLimiter(clock=clock.monotonic)
+    make_service(fake_stt, monotonic_clock=clock.monotonic, cost_limiter=limiter)
+    app = create_app()
+    owner_id = await ensure_ws_auth_user()
+    doc_id = await create_document(owner_id=owner_id)
+    client, _ = await open_ws(app, doc_id)
+    await start_recording(client)
+
+    tone = tone_pcm(0.2)
+    silence = silence_pcm(0.2)
+    await client.send_bytes(tone)
+    await wait_until(lambda: bool(fake_stt.streams), timeout=2.0)
+    stream = fake_stt.streams[0]
+    await wait_until(lambda: len(stream.pcm) == len(tone), timeout=2.0)
+
+    prefill = STT_QUOTA_BYTES_PER_USER_PER_DAY - len(tone) - len(silence)
+    assert limiter.try_admit_stt_bytes(owner_id, prefill)
+    await client.send_bytes(silence)
+    await wait_until(
+        lambda: len(stream.pcm) == len(tone) + len(silence), timeout=2.0
+    )
+    pcm_before_reject = bytes(stream.pcm)
+
+    await client.send_bytes(tone_pcm(0.2))
+    seen: list[dict[str, Any]] = []
+    close_code = await client.expect_close(seen=seen)
+    assert close_code == 1008
+    assert {
+        "type": "error",
+        "code": "stt_quota_exceeded",
+        "detail": "stt_quota_exceeded",
+    } in seen
+    assert len(fake_stt.streams) == 1
+    assert bytes(stream.pcm) == pcm_before_reject
+
+    await client.finish()
+    rows = await wait_for_utterances(doc_id, status="pending", timeout=3.0)
+    assert len(rows) == 1
+    assert rows[0]["text"] == "quota finalizes prior speech"
+    assert wake_spy == [doc_id]
+
+
+async def test_stt_quota_file_upload_rejection_leaves_accounting_unchanged(
+    fake_stt: FakeSttServer,
+    make_service: Any,
+) -> None:
+    """Exact-fitting file-upload silence counts; rejection has no accounting."""
+    clock = FakeClock()
+    limiter = CostLimiter(clock=clock.monotonic)
+    service = make_service(
+        fake_stt, monotonic_clock=clock.monotonic, cost_limiter=limiter
+    )
+    app = create_app()
+    owner_id = await ensure_ws_auth_user()
+    doc_id = await create_document(owner_id=owner_id)
+    client, _ = await open_ws(app, doc_id)
+    await client.send_json(
+        {
+            "type": "start",
+            "encoding": "pcm_s16le",
+            "sample_rate": 16000,
+            "source": "file",
+            "expected_bytes": 100,
+        }
+    )
+    state = await client.receive_until(lambda ev: ev["type"] == "state")
+    assert state["recording"] is True
+    connection = next(iter(service._connections[doc_id]))
+    session = service._session_for_connection(connection)
+    assert session is not None
+
+    accepted = b"\x00\x00" * 50
+    prefill = STT_QUOTA_BYTES_PER_USER_PER_DAY - len(accepted)
+    assert limiter.try_admit_stt_bytes(owner_id, prefill)
+    result = await service.handle_binary(connection, accepted)
+    assert result is None
+    assert session.upload_received_bytes == len(accepted)
+    assert session.rate_bytes == len(accepted)
+    last_audio_at = session.last_audio_at
+
+    result = await service.handle_binary(connection, b"\x00\x00")
+    assert result == 1008
+    assert session.upload_received_bytes == len(accepted)
+    assert session.rate_bytes == len(accepted)
+    assert session.last_audio_at == last_audio_at
+    assert fake_stt.streams == []
+    error = await client.receive_until(lambda ev: ev["type"] == "error")
+    assert error == {
+        "type": "error",
+        "code": "stt_quota_exceeded",
+        "detail": "stt_quota_exceeded",
+    }
+
+    await client.disconnect()
+
+
+async def test_speech_flush_llm_quota_exhaustion_marks_failed_without_wake(
+    fake_stt: FakeSttServer,
+    make_service: Any,
+    wake_spy: list[int],
+) -> None:
+    """A shared editor's exhausted LLM window fails the speech row terminally."""
+    fake_stt.default_stream_text = "quota exhausted speech"
+    clock = FakeClock()
+    limiter = CostLimiter(clock=clock.monotonic)
+    service = make_service(
+        fake_stt, monotonic_clock=clock.monotonic, cost_limiter=limiter
+    )
+    app = create_app()
+    owner_id = await ensure_ws_auth_user()
+    editor_id = await seed_auth_user(
+        db.get_sessionmaker(),
+        username=TEST_USER_USERNAME,
+        token=TEST_USER_SESSION_TOKEN,
+    )
+    doc_id = await create_document(owner_id=owner_id)
+    await seed_accepted_share(
+        doc_id=doc_id,
+        owner_id=owner_id,
+        recipient_username=TEST_USER_USERNAME,
+        permission="edit",
+    )
+    limiter.admit_llm(editor_id, LLM_QUOTA_UNITS_PER_USER_PER_HOUR)
+
+    editor, _ = await open_ws(app, doc_id, cookie=TEST_USER_SESSION_TOKEN)
+    await start_recording(editor)
+    await send_audio_timed(
+        editor, tone_pcm(1.0) + silence_pcm(5.0), clock
+    )
+    event = await editor.receive_until(
+        lambda ev: ev["type"] == "utterance" and ev["status"] == "failed",
+        timeout=3.0,
+    )
+    assert event["kind"] == "speech"
+    assert event["error_code"] == "quota_exceeded"
+    assert event["error_detail"] is None
+    assert event["ended_at"] is not None
+
+    rows = await wait_for_utterances(doc_id, status="failed", timeout=2.0)
+    assert len(rows) == 1
+    assert rows[0]["kind"] == "speech"
+    async with db.get_sessionmaker()() as db_session:
+        row = await db_session.get(Utterance, event["id"])
+    assert row is not None
+    assert row.error_code == "quota_exceeded"
+    assert row.error_detail is None
+    assert wake_spy == []
+    assert service._auto_proofread_tasks == {}
+    assert len(await load_utterances(doc_id)) == 1
+    assert not limiter.try_admit_llm(editor_id)
+    assert limiter.try_admit_llm(owner_id)
+
+    await editor.disconnect()
+
+
+async def test_speech_flush_llm_quota_available_pending_and_wakes(
+    fake_stt: FakeSttServer,
+    make_service: Any,
+    wake_spy: list[int],
+) -> None:
+    """The final available LLM unit preserves normal pending flush behavior."""
+    fake_stt.default_stream_text = "quota available speech"
+    clock = FakeClock()
+    limiter = CostLimiter(clock=clock.monotonic)
+    make_service(fake_stt, monotonic_clock=clock.monotonic, cost_limiter=limiter)
+    app = create_app()
+    owner_id = await ensure_ws_auth_user()
+    doc_id = await create_document(owner_id=owner_id)
+    limiter.admit_llm(owner_id, LLM_QUOTA_UNITS_PER_USER_PER_HOUR - 1)
+
+    client, _ = await open_ws(app, doc_id)
+    await start_recording(client)
+    await send_audio_timed(
+        client, tone_pcm(1.0) + silence_pcm(5.0), clock
+    )
+    event = await client.receive_until(
+        lambda ev: ev["type"] == "utterance" and ev["status"] == "pending",
+        timeout=3.0,
+    )
+    assert event["text"] == "quota available speech"
+    rows = await wait_for_utterances(doc_id, status="pending", timeout=2.0)
+    assert len(rows) == 1
+    assert wake_spy == [doc_id]
+    assert not limiter.try_admit_llm(owner_id)
+
+    await client.disconnect()

@@ -22,7 +22,8 @@ from scribe.services.auth import (
 VALID_PASSWORD = "correct-horse-battery"
 NEW_PASSWORD = "new-correct-horse"
 # 256 Unicode chars == 1024 UTF-8 bytes: the largest policy-valid password.
-MAX_BYTES_PASSWORD = "\U0001f600" * 256
+# Cased astral letters: 128 uppercase + 128 lowercase = 2 classes, satisfies policy.
+MAX_BYTES_PASSWORD = "\U00010400" * 128 + "\U00010428" * 128
 
 
 def _with_session(db_path: str, fn):

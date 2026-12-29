@@ -1035,3 +1035,231 @@ async def test_missing_api_keys_omit_auth_headers() -> None:
     qdrant = _qdrant_client(qdrant_handler, api_key=None)
     await qdrant.server_info()
     assert "api-key" not in qdrant_requests[0].headers
+
+
+# --- Egress validation tests (stage 071) --------------------------------------
+
+
+async def test_embedding_egress_private_literal_zero_transport() -> None:
+    """Private IP literal causes zero transport requests with egress error."""
+    requests: list[httpx.Request] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json={"embeddings": [[1.0]]})
+
+    client = _embedding_client(handler, base_url="http://192.168.2.1")
+    with pytest.raises(SemanticError) as exc_info:
+        await client.embed(["x"])
+
+    assert exc_info.value.code == "base_url_egress_blocked"
+    assert len(requests) == 0
+
+
+async def test_qdrant_egress_private_literal_zero_transport() -> None:
+    """Private IP literal causes zero transport requests with egress error."""
+    requests: list[httpx.Request] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json={"title": "qdrant", "version": "1.7.4"})
+
+    client = _qdrant_client(handler, base_url="http://192.168.2.1")
+    with pytest.raises(SemanticError) as exc_info:
+        await client.server_info()
+
+    assert exc_info.value.code == "base_url_egress_blocked"
+    assert len(requests) == 0
+
+
+async def test_embedding_egress_validates_each_batch_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Egress validation runs for each batch request, not just constructor."""
+    from scribe.semantic import embedding as embedding_module
+
+    validation_calls: list[str] = []
+    original_validate = embedding_module.assert_egress_allowed
+
+    async def spy_validate(url: str) -> None:
+        validation_calls.append(url)
+        await original_validate(url)
+
+    monkeypatch.setattr(embedding_module, "assert_egress_allowed", spy_validate)
+
+    requests: list[httpx.Request] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        body = json.loads(request.content)
+        return httpx.Response(
+            200,
+            json={
+                "embeddings": [
+                    [1.0, float(index)] for index in range(len(body["input"]))
+                ]
+            },
+        )
+
+    # Create enough inputs to require 2 batch requests (MAX_BATCH_SIZE + 1)
+    texts = [f"input-{index}" for index in range(MAX_BATCH_SIZE + 1)]
+    client = _embedding_client(handler)
+    await client.embed(texts)
+
+    assert len(validation_calls) == 2
+    assert len(requests) == 2
+
+
+async def test_qdrant_egress_validates_each_upsert_chunk_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Egress validation runs for each upsert chunk request."""
+    from scribe.semantic import qdrant as qdrant_module
+
+    validation_calls: list[str] = []
+    original_validate = qdrant_module.assert_egress_allowed
+
+    async def spy_validate(url: str) -> None:
+        validation_calls.append(url)
+        await original_validate(url)
+
+    monkeypatch.setattr(qdrant_module, "assert_egress_allowed", spy_validate)
+
+    requests: list[httpx.Request] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json={"status": "ok", "result": True})
+
+    # Create more than MAX_UPSERT_POINTS points to require 2 chunk requests
+    points = [
+        {
+            "id": f"point-{index}",
+            "vector": {"test_vector": [0.1, 0.2]},
+            "payload": {"document_id": 7},
+        }
+        for index in range(65)
+    ]
+    client = _qdrant_client(handler, base_url="https://qdrant.example.test")
+    await client.upsert("test_collection", points)
+
+    assert len(validation_calls) == 2
+    assert len(requests) == 2
+
+
+async def test_embedding_redirect_not_followed() -> None:
+    """Redirect responses are not followed; exactly one transport request."""
+    requests: list[httpx.Request] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(
+            302,
+            headers={"Location": "http://internal.example.com/api/embed"},
+        )
+
+    client = _embedding_client(handler)
+    with pytest.raises(SemanticError) as exc_info:
+        await client.embed(["x"])
+
+    assert exc_info.value.code == "http_302"
+    assert len(requests) == 1
+
+
+async def test_qdrant_redirect_not_followed() -> None:
+    """Redirect responses are not followed; exactly one transport request."""
+    requests: list[httpx.Request] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(
+            302,
+            headers={"Location": "http://internal.example.com/"},
+        )
+
+    client = _qdrant_client(handler)
+    with pytest.raises(SemanticError) as exc_info:
+        await client.server_info()
+
+    assert exc_info.value.code == "http_302"
+    assert len(requests) == 1
+
+
+async def test_embedding_egress_loopback_allowed_preserves_status_classification() -> None:
+    """Loopback URLs are allowed; status codes are preserved, not egress errors."""
+    requests: list[httpx.Request] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(401)
+
+    client = _embedding_client(handler, base_url="http://127.0.0.1:11434")
+    with pytest.raises(SemanticError) as exc_info:
+        await client.embed(["x"])
+
+    assert exc_info.value.code == "http_401"
+    assert exc_info.value.status == 401
+    assert len(requests) == 1
+
+
+async def test_qdrant_egress_loopback_allowed_preserves_status_classification() -> None:
+    """Loopback URLs are allowed; status codes are preserved, not egress errors."""
+    requests: list[httpx.Request] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(500)
+
+    client = _qdrant_client(handler, base_url="http://127.0.0.1:6333")
+    with pytest.raises(SemanticError) as exc_info:
+        await client.server_info()
+
+    assert exc_info.value.code == "http_500"
+    assert exc_info.value.status == 500
+    assert len(requests) == 1
+
+
+async def test_embedding_egress_resolver_failure_zero_transport(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Hostname resolution failure blocks embedding before transport."""
+    calls = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        raise AssertionError("transport should not be called")
+
+    async def fail_resolve(host: str, port: int) -> list[tuple[object, ...]]:
+        raise OSError("resolution failed")
+
+    monkeypatch.setattr("scribe.egress._resolve_host", fail_resolve)
+    client = _embedding_client(handler, base_url="http://blocked-resolver.test")
+    with pytest.raises(SemanticError) as exc_info:
+        await client.embed(["x"])
+
+    assert exc_info.value.code == "base_url_egress_blocked"
+    assert calls == 0
+
+
+async def test_qdrant_egress_resolver_failure_zero_transport(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Hostname resolution failure blocks Qdrant before transport."""
+    calls = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        raise AssertionError("transport should not be called")
+
+    async def fail_resolve(host: str, port: int) -> list[tuple[object, ...]]:
+        raise OSError("resolution failed")
+
+    monkeypatch.setattr("scribe.egress._resolve_host", fail_resolve)
+    client = _qdrant_client(handler, base_url="http://blocked-resolver.test")
+    with pytest.raises(SemanticError) as exc_info:
+        await client.server_info()
+
+    assert exc_info.value.code == "base_url_egress_blocked"
+    assert calls == 0

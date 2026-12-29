@@ -38,6 +38,7 @@ from scribe.llm.proofread import (
 from scribe.models import Document, Utterance, Version
 from scribe.services import documents as documents_service
 from scribe.services import worker as worker_service
+from scribe.services.costs import CostLimiter
 from scribe.services.documents import (
     ManualOpRequest,
     edit_leases,
@@ -203,6 +204,7 @@ class WakeSpyManager:
     def __init__(self, hub: Hub | None = None) -> None:
         self.hub = hub if hub is not None else Hub()
         self.woken: list[int] = []
+        self._cost_limiter = CostLimiter()
 
     def wake(self, doc_id: int) -> None:
         self.woken.append(doc_id)

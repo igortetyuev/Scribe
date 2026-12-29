@@ -1,3 +1,4 @@
+import ipaddress
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Literal
@@ -35,6 +36,12 @@ class Settings(BaseSettings):
     # always/never force it.
     cookie_secure: Literal["auto", "always", "never"] = "auto"
 
+    # Shared secret for trusted proxy forwarding; empty means fail closed.
+    proxy_token: str = ""
+
+    # Comma-separated exact IP literals of trusted proxies (loopback by default).
+    trusted_proxy_ips: str = "127.0.0.1,::1"
+
     llm_api_key: str = ""
     stt_api_key: str = ""
 
@@ -55,6 +62,9 @@ class Settings(BaseSettings):
     qdrant_api_key: str = ""
     embedding_api_key: str = ""
 
+    # Comma-separated CIDRs allowed for egress even if non-global.
+    egress_allowed_private_cidrs: str = "127.0.0.0/8,::1/128,192.168.1.0/24"
+
     web_dist: Path = _DEFAULT_WEB_DIST
 
     @field_validator("web_dist", mode="before")
@@ -66,9 +76,26 @@ class Settings(BaseSettings):
             return Path(value).expanduser()
         return value
 
+    @field_validator("egress_allowed_private_cidrs")
+    @classmethod
+    def _validate_egress_cidrs(cls, value: str) -> str:
+        for entry in value.split(","):
+            entry = entry.strip()
+            if not entry:
+                continue
+            try:
+                ipaddress.ip_network(entry, strict=False)
+            except ValueError as exc:
+                raise ValueError(f"Invalid CIDR in egress_allowed_private_cidrs: {entry}") from exc
+        return value
+
     @property
     def allowed_host_list(self) -> list[str]:
         return [item.strip() for item in self.allowed_hosts.split(",") if item.strip()]
+
+    @property
+    def trusted_proxy_ip_list(self) -> list[str]:
+        return [item.strip() for item in self.trusted_proxy_ips.split(",") if item.strip()]
 
 
 @lru_cache

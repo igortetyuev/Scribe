@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from conftest import TEST_ADMIN_USERNAME, seeded_user_id
+from conftest import TEST_ADMIN_USERNAME, seed_auth_user, seeded_user_id
 from httpx import AsyncClient
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import (
@@ -33,6 +33,12 @@ from scribe.llm.editor import EditorOutcome
 from scribe.models import Utterance, Version
 from scribe.services import documents as documents_service
 from scribe.services import worker as worker_service
+from scribe.services.costs import (
+    LLM_QUOTA_UNITS_PER_USER_PER_HOUR,
+    MAX_CONCURRENT_LLM_OPERATIONS,
+    CostLimiter,
+    QuotaExceededError,
+)
 from scribe.services.documents import (
     ManualOpRequest,
     edit_leases,
@@ -46,8 +52,14 @@ from scribe.services.settings import (
     update_settings,
 )
 from scribe.services.worker import (
+    MAX_ACTIVE_DOCUMENT_WORKERS,
     WorkerManager,
     claim_next_utterance,
+    enqueue_auto_proofread,
+    enqueue_proofread,
+    enqueue_reprocess,
+    enqueue_text_utterance,
+    retry_failed_utterance,
     try_claim_utterance,
 )
 
@@ -1772,9 +1784,23 @@ async def test_single_document_workers_are_keyed_by_document(engine: Any) -> Non
     doc_b, _ = await _create_document(sm)
     await _enqueue(sm, doc_a, "a")
     await _enqueue(sm, doc_b, "b")
-    editor = StubEditor(
-        lambda _blocks, _replica, _recent, _settings: _outcome([NoopOp()])
-    )
+    started: list[str] = []
+    both_started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def handler(
+        _blocks: Sequence[Block],
+        replica: str,
+        _recent: Sequence[str],
+        _settings: LlmSettings,
+    ) -> EditorOutcome:
+        started.append(replica)
+        if len(started) == 2:
+            both_started.set()
+        await release.wait()
+        return _outcome([NoopOp()])
+
+    editor = StubEditor(handler)
     manager = WorkerManager(
         sessionmaker=sm,
         hub=Hub(),
@@ -1783,6 +1809,9 @@ async def test_single_document_workers_are_keyed_by_document(engine: Any) -> Non
     )
     try:
         assert await manager.startup() == [doc_a, doc_b]
+        await asyncio.wait_for(both_started.wait(), timeout=3.0)
+        assert sorted(manager.active_worker_documents()) == sorted([doc_a, doc_b])
+        release.set()
         await _wait_for(
             lambda: _all_statuses(sm, doc_a, ["noop"]),
             label="doc a noop",
@@ -1791,8 +1820,9 @@ async def test_single_document_workers_are_keyed_by_document(engine: Any) -> Non
             lambda: _all_statuses(sm, doc_b, ["noop"]),
             label="doc b noop",
         )
-        assert sorted(manager.active_worker_documents()) == sorted([doc_a, doc_b])
+        assert sorted(started) == ["a", "b"]
     finally:
+        release.set()
         await manager.shutdown()
 
 
@@ -1945,13 +1975,13 @@ async def test_wake_before_delayed_recovery_avoids_duplicate_worker(
         old_recovery = manager._recovery_tasks[doc_id]
         manager.wake(doc_id)
         assert manager._recovery_tasks.get(doc_id) is None
-        assert len(manager.active_worker_documents()) == 1
+        assert len(manager.active_worker_documents()) <= 1
         await _wait_status(sm, utterance_id, "applied")
         await asyncio.sleep(0.05)
         assert claim_calls >= 2
         assert len(editor.calls) == 1
         assert len(await _versions_for_utterance(sm, utterance_id)) == 1
-        assert len(manager.active_worker_documents()) == 1
+        assert len(manager.active_worker_documents()) <= 1
         assert old_recovery.done()
     finally:
         await manager.shutdown()
@@ -2035,6 +2065,9 @@ async def test_normal_idle_worker_exit_does_not_schedule_recovery(
     async def processed_once() -> bool:
         return process_calls >= 1
 
+    async def no_active_workers() -> bool:
+        return manager.active_worker_documents() == []
+
     try:
         await manager.startup()
         manager.start_worker(doc_id)
@@ -2042,11 +2075,10 @@ async def test_normal_idle_worker_exit_does_not_schedule_recovery(
             processed_once,
             label="idle worker processed once",
         )
-        task = manager._workers[doc_id]
-        wake_event = manager._wake_events.pop(doc_id, None)
-        if wake_event is not None:
-            wake_event.set()
-        await asyncio.wait_for(task, timeout=1.0)
+        await _wait_for(
+            no_active_workers,
+            label="idle worker exited",
+        )
         calls_at_exit = process_calls
         await asyncio.sleep(0.05)
         assert process_calls == calls_at_exit
@@ -2103,3 +2135,425 @@ async def test_worker_failure_after_claim_recovers_processing_row(
         assert len(await _versions_for_utterance(sm, utterance_id)) == 1
     finally:
         await manager.shutdown()
+
+async def test_worker_cap_fifo_and_idle_exit(
+    engine: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sm = _sessions()
+    doc_ids: list[int] = []
+    utterance_ids: list[int] = []
+    for index in range(MAX_ACTIVE_DOCUMENT_WORKERS + 1):
+        doc_id, _ = await _create_document(sm)
+        doc_ids.append(doc_id)
+        utterance_ids.append(await _enqueue(sm, doc_id, f"doc-{index}"))
+
+    editor = StubEditor(
+        lambda _blocks, _replica, _recent, _settings: _outcome([NoopOp()])
+    )
+    manager = WorkerManager(
+        sessionmaker=sm,
+        hub=Hub(),
+        editor=editor,
+        lease_poll_interval=0.005,
+    )
+    real_process_next = manager.process_next
+    real_start_worker_now = manager._start_worker_now
+    promotion_order: list[int] = []
+    processing_entries = 0
+    cap_started = asyncio.Event()
+    process_release = asyncio.Event()
+
+    def recording_start_worker_now(doc_id_arg: int) -> None:
+        promotion_order.append(doc_id_arg)
+        real_start_worker_now(doc_id_arg)
+
+    async def gated_process(doc_id_arg: int) -> bool:
+        nonlocal processing_entries
+        processing_entries += 1
+        if processing_entries == MAX_ACTIVE_DOCUMENT_WORKERS:
+            cap_started.set()
+        await process_release.wait()
+        return await real_process_next(doc_id_arg)
+
+    async def no_active_workers() -> bool:
+        return manager.active_worker_documents() == []
+
+    monkeypatch.setattr(manager, "_start_worker_now", recording_start_worker_now)
+    monkeypatch.setattr(manager, "process_next", gated_process)
+    try:
+        assert await manager.startup() == doc_ids
+        await asyncio.wait_for(cap_started.wait(), timeout=3.0)
+        assert len(manager.active_worker_documents()) == MAX_ACTIVE_DOCUMENT_WORKERS
+        assert len(manager._queued_documents) == 1
+        assert promotion_order == doc_ids[:MAX_ACTIVE_DOCUMENT_WORKERS]
+        assert doc_ids[MAX_ACTIVE_DOCUMENT_WORKERS] not in promotion_order
+
+        process_release.set()
+        for utterance_id in utterance_ids:
+            await _wait_status(sm, utterance_id, "noop")
+        assert promotion_order == doc_ids
+        await _wait_for(no_active_workers, label="workers idle exit")
+        assert len(manager._queued_documents) == 0
+    finally:
+        process_release.set()
+        await manager.shutdown()
+
+
+async def test_wake_race_at_idle_exit_is_not_lost(
+    engine: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sm = _sessions()
+    doc_id, _ = await _create_document(sm)
+    editor = StubEditor(
+        lambda _blocks, _replica, _recent, _settings: _outcome([NoopOp()])
+    )
+    manager = WorkerManager(
+        sessionmaker=sm,
+        hub=Hub(),
+        editor=editor,
+        lease_poll_interval=0.005,
+    )
+    real_process_next = manager.process_next
+    enqueued_ids: list[int] = []
+    injected = False
+
+    async def process_with_idle_wake(doc_id_arg: int) -> bool:
+        nonlocal injected
+        processed = await real_process_next(doc_id_arg)
+        if not processed and not injected:
+            injected = True
+            enqueued_ids.append(await _enqueue(sm, doc_id_arg, "late wake"))
+            manager.wake(doc_id_arg)
+        return processed
+
+    async def row_enqueued() -> bool:
+        return bool(enqueued_ids)
+
+    async def no_active_workers() -> bool:
+        return manager.active_worker_documents() == []
+
+    monkeypatch.setattr(manager, "process_next", process_with_idle_wake)
+    try:
+        assert await manager.startup() == []
+        manager.start_worker(doc_id)
+        await _wait_for(row_enqueued, label="injected late row")
+        await _wait_status(sm, enqueued_ids[0], "noop")
+        assert len(editor.calls) == 1
+        await _wait_for(no_active_workers, label="worker idle exit")
+    finally:
+        await manager.shutdown()
+
+
+async def test_llm_concurrency_cap_limits_overlapping_editor_operations(
+    engine: Any,
+) -> None:
+    sm = _sessions()
+    utterance_ids: list[int] = []
+    for index in range(MAX_CONCURRENT_LLM_OPERATIONS + 1):
+        doc_id, _ = await _create_document(sm)
+        utterance_ids.append(await _enqueue(sm, doc_id, f"llm-{index}"))
+
+    limiter = CostLimiter()
+    started: list[str] = []
+    active = 0
+    peak = 0
+    cap_started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def handler(
+        _blocks: Sequence[Block],
+        replica: str,
+        _recent: Sequence[str],
+        _settings: LlmSettings,
+    ) -> EditorOutcome:
+        nonlocal active, peak
+        started.append(replica)
+        active += 1
+        peak = max(peak, active)
+        if len(started) == MAX_CONCURRENT_LLM_OPERATIONS:
+            cap_started.set()
+        try:
+            await release.wait()
+        finally:
+            active -= 1
+        return _outcome([NoopOp()])
+
+    editor = StubEditor(handler)
+    manager = WorkerManager(
+        sessionmaker=sm,
+        hub=Hub(),
+        editor=editor,
+        lease_poll_interval=0.005,
+        cost_limiter=limiter,
+    )
+    try:
+        await manager.startup()
+        await asyncio.wait_for(cap_started.wait(), timeout=3.0)
+        await asyncio.sleep(0.05)
+        assert len(started) == MAX_CONCURRENT_LLM_OPERATIONS
+        assert peak == MAX_CONCURRENT_LLM_OPERATIONS
+
+        release.set()
+        for utterance_id in utterance_ids:
+            await _wait_status(sm, utterance_id, "noop")
+        assert len(started) == MAX_CONCURRENT_LLM_OPERATIONS + 1
+        assert peak == MAX_CONCURRENT_LLM_OPERATIONS
+    finally:
+        release.set()
+        await manager.shutdown()
+
+
+@pytest.mark.parametrize("method_name", ["_run_transfer", "_run_propagation"])
+async def test_manual_llm_concurrency_cap_limits_transfer_and_propagation(
+    engine: Any, method_name: str
+) -> None:
+    sm = _sessions()
+    active = 0
+    peak = 0
+    starts = 0
+    cap_started = asyncio.Event()
+    release = asyncio.Event()
+
+    class BlockingManual:
+        async def _run(self) -> EditorOutcome:
+            nonlocal active, peak, starts
+            starts += 1
+            active += 1
+            peak = max(peak, active)
+            if starts == MAX_CONCURRENT_LLM_OPERATIONS:
+                cap_started.set()
+            try:
+                await release.wait()
+            finally:
+                active -= 1
+            return _outcome([NoopOp()])
+
+        async def transfer(
+            self,
+            _blocks: Sequence[Block],
+            _hunks: Sequence[Any],
+            _settings: LlmSettings,
+            *,
+            title: str | None = None,
+        ) -> EditorOutcome:
+            return await self._run()
+
+        async def propagate(
+            self,
+            _blocks: Sequence[Block],
+            _hunks: Sequence[Any],
+            _settings: LlmSettings,
+            *,
+            title: str | None = None,
+        ) -> EditorOutcome:
+            return await self._run()
+
+    manual = BlockingManual()
+    manager = WorkerManager(
+        sessionmaker=sm,
+        hub=Hub(),
+        manual_transfer=manual,
+        manual_propagation=manual,
+        cost_limiter=CostLimiter(),
+    )
+    method = getattr(manager, method_name)
+    settings = LlmSettings()
+    tasks = [
+        asyncio.create_task(method([], [], settings, None))
+        for _ in range(MAX_CONCURRENT_LLM_OPERATIONS + 1)
+    ]
+    try:
+        await asyncio.wait_for(cap_started.wait(), timeout=3.0)
+        await asyncio.sleep(0.05)
+        assert starts == MAX_CONCURRENT_LLM_OPERATIONS
+        assert peak == MAX_CONCURRENT_LLM_OPERATIONS
+        release.set()
+        outcomes = await asyncio.gather(*tasks)
+        assert len(outcomes) == MAX_CONCURRENT_LLM_OPERATIONS + 1
+        assert starts == MAX_CONCURRENT_LLM_OPERATIONS + 1
+        assert peak == MAX_CONCURRENT_LLM_OPERATIONS
+    finally:
+        release.set()
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await manager.shutdown()
+
+
+# --- LLM admission quota (stage 073) -----------------------------------------
+
+
+async def _kind_count(
+    sm: async_sessionmaker[AsyncSession], doc_id: int, kind: str
+) -> int:
+    async with sm() as session:
+        count = await session.scalar(
+            select(func.count())
+            .select_from(Utterance)
+            .where(Utterance.document_id == doc_id, Utterance.kind == kind)
+        )
+        return int(count or 0)
+
+
+def _quota_manager(
+    sm: async_sessionmaker[AsyncSession], limiter: CostLimiter
+) -> WorkerManager:
+    return WorkerManager(
+        sessionmaker=sm,
+        hub=Hub(),
+        editor=StubEditor(
+            lambda _blocks, _replica, _recent, _settings: _outcome([NoopOp()])
+        ),
+        lease_poll_interval=0.005,
+        cost_limiter=limiter,
+    )
+
+
+async def test_quota_text_enqueue_rejection_before_row_or_wake(engine: Any) -> None:
+    sm = _sessions()
+    doc_id, _ = await _create_document(sm)
+    limiter = CostLimiter()
+    manager = _quota_manager(sm, limiter)
+    limiter.admit_llm(7, LLM_QUOTA_UNITS_PER_USER_PER_HOUR)
+
+    async with sm() as session:
+        with pytest.raises(QuotaExceededError):
+            await enqueue_text_utterance(
+                session,
+                doc_id,
+                "typed replica",
+                manager=manager,
+                wake=False,
+                actor_user_id=7,
+            )
+
+    assert await _document_utterance_statuses(sm, doc_id) == []
+    assert manager.active_worker_documents() == []
+    assert len(manager._queued_documents) == 0
+
+
+async def test_quota_proofread_rejection_before_row_or_wake(engine: Any) -> None:
+    sm = _sessions()
+    doc_id, _ = await _import_document(sm, "Alpha\n\nBeta\n")
+    limiter = CostLimiter()
+    manager = _quota_manager(sm, limiter)
+    limiter.admit_llm(7, LLM_QUOTA_UNITS_PER_USER_PER_HOUR)
+
+    async with sm() as session:
+        with pytest.raises(QuotaExceededError):
+            await enqueue_proofread(
+                session,
+                doc_id,
+                manager=manager,
+                wake=False,
+                actor_user_id=7,
+            )
+
+    assert await _kind_count(sm, doc_id, "proofread") == 0
+    assert manager.active_worker_documents() == []
+    assert len(manager._queued_documents) == 0
+
+
+async def test_quota_reprocess_charges_replayable_count(engine: Any) -> None:
+    sm = _sessions()
+    doc_id, _ = await _import_document(sm, "Alpha\n\nBeta\n")
+    await _enqueue(sm, doc_id, "first replica", status="applied", kind="speech")
+    await _enqueue(sm, doc_id, "second replica", status="applied", kind="speech")
+    limiter = CostLimiter()
+    manager = _quota_manager(sm, limiter)
+    # 238 prefilled + 2 replayable rows exactly reaches the 240 cap.
+    limiter.admit_llm(7, LLM_QUOTA_UNITS_PER_USER_PER_HOUR - 2)
+
+    async with sm() as session:
+        row = await enqueue_reprocess(
+            session,
+            doc_id,
+            manager=manager,
+            wake=False,
+            actor_user_id=7,
+        )
+
+    assert row.kind == "reprocess"
+    # The reprocess admission consumed 2 units, not merely 1.
+    assert not limiter.try_admit_llm(7)
+    assert limiter.try_admit_llm(8)
+
+
+async def test_quota_reprocess_rejection_before_row(engine: Any) -> None:
+    sm = _sessions()
+    doc_id, _ = await _import_document(sm, "Alpha\n\nBeta\n")
+    await _enqueue(sm, doc_id, "first replica", status="applied", kind="speech")
+    await _enqueue(sm, doc_id, "second replica", status="applied", kind="speech")
+    limiter = CostLimiter()
+    manager = _quota_manager(sm, limiter)
+    # 239 prefilled leaves only 1 unit; the reprocess needs 2.
+    limiter.admit_llm(7, LLM_QUOTA_UNITS_PER_USER_PER_HOUR - 1)
+
+    async with sm() as session:
+        with pytest.raises(QuotaExceededError):
+            await enqueue_reprocess(
+                session,
+                doc_id,
+                manager=manager,
+                wake=False,
+                actor_user_id=7,
+            )
+
+    assert await _kind_count(sm, doc_id, "reprocess") == 0
+    assert manager.active_worker_documents() == []
+    assert len(manager._queued_documents) == 0
+
+
+async def test_quota_retry_rejection_before_mutation(engine: Any) -> None:
+    sm = _sessions()
+    doc_id, _ = await _create_document(sm)
+    failed_id = await _enqueue(
+        sm,
+        doc_id,
+        "retry quota",
+        status="failed",
+        error_code="conflict",
+        error_detail="old failure",
+    )
+    limiter = CostLimiter()
+    manager = _quota_manager(sm, limiter)
+    limiter.admit_llm(7, LLM_QUOTA_UNITS_PER_USER_PER_HOUR)
+
+    async with sm() as session:
+        with pytest.raises(QuotaExceededError):
+            await retry_failed_utterance(
+                session,
+                doc_id,
+                failed_id,
+                manager=manager,
+                wake=False,
+                actor_user_id=7,
+            )
+
+    row = await _utterance(sm, failed_id)
+    assert row is not None
+    assert row["status"] == "failed"
+    assert row["error_code"] == "conflict"
+    assert row["error_detail"] == "old failure"
+    assert manager.active_worker_documents() == []
+    assert len(manager._queued_documents) == 0
+
+
+async def test_auto_proofread_quota_exceeded_is_log_only_skip(
+    engine: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sm = _sessions()
+    owner_id = await seed_auth_user(sm)
+    doc_id, _ = await _import_document(sm, "Alpha\n\nBeta\n")
+    async with sm() as session:
+        await set_llm_key(session, "sk-auto-proofread-quota-key")
+    limiter = CostLimiter()
+    monkeypatch.setattr(worker_service.worker_manager, "_cost_limiter", limiter)
+    limiter.admit_llm(owner_id, LLM_QUOTA_UNITS_PER_USER_PER_HOUR)
+
+    async with sm() as session:
+        result = await enqueue_auto_proofread(session, doc_id)
+
+    assert result == "quota_exceeded"
+    assert await _kind_count(sm, doc_id, "proofread") == 0

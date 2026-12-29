@@ -1,5 +1,6 @@
 import json
 import logging
+import socket
 from collections.abc import AsyncIterator, Callable
 from typing import Any
 
@@ -1382,3 +1383,151 @@ async def test_capability_cache_eviction_is_bounded_and_rediscovers() -> None:
         (f"endpoint-{evicted_index}.example.com", "json_schema"),
     ]
     assert len(cache) == MAX_CAPABILITY_CACHE_ENTRIES
+
+
+async def test_llm_egress_idna_trailing_dot_canonical_target_zero_transport(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The exact httpx canonical host is resolved and blocked before transport."""
+    transport_calls = 0
+    resolver_inputs: list[tuple[str, int]] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal transport_calls
+        transport_calls += 1
+        raise AssertionError("transport should not be called")
+
+    async def fake_resolve(host: str, port: int) -> list[tuple[object, ...]]:
+        resolver_inputs.append((host, port))
+        answer = "192.168.2.10" if host == "xn--fa-hia.de." else "9.9.9.9"
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (answer, port))]
+
+    monkeypatch.setattr("scribe.egress._resolve_host", fake_resolve)
+    client, sleep = _client(handler, base_url="http://faß.de./v1")
+    with pytest.raises(LlmError) as exc_info:
+        await client.chat_json([{"role": "user", "content": "x"}])
+
+    assert exc_info.value.code == "base_url_egress_blocked"
+    assert exc_info.value.retryable is False
+    assert resolver_inputs == [("xn--fa-hia.de.", 80)]
+    assert transport_calls == 0
+    assert sleep.calls == []
+
+
+async def test_llm_egress_private_literal_zero_transport() -> None:
+    """Private non-approved literal IP is blocked before any transport call."""
+    calls = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        raise AssertionError("transport should not be called")
+
+    client, sleep = _client(handler, base_url="http://192.168.2.1/v1")
+    with pytest.raises(LlmError) as exc_info:
+        await client.chat_json([{"role": "user", "content": "x"}])
+
+    error = exc_info.value
+    assert error.code == "base_url_egress_blocked"
+    assert error.retryable is False
+    assert calls == 0
+    assert sleep.calls == []
+
+
+async def test_llm_egress_validates_each_retry_attempt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Egress validation is per outbound attempt, not constructor-only."""
+    validation_calls = 0
+    transport_calls = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal transport_calls
+        transport_calls += 1
+        raise httpx.ConnectError("boom", request=request)
+
+    original_assert = client_module.assert_egress_allowed
+
+    async def spy_assert(url: str) -> None:
+        nonlocal validation_calls
+        validation_calls += 1
+        await original_assert(url)
+
+    monkeypatch.setattr(client_module, "assert_egress_allowed", spy_assert)
+
+    client, sleep = _client(handler)
+    with pytest.raises(LlmError) as exc_info:
+        await client.chat_json([{"role": "user", "content": "x"}])
+
+    error = exc_info.value
+    assert error.code == "llm_unavailable"
+    assert error.retryable is True
+    assert validation_calls == 3
+    assert transport_calls == 3
+    assert sleep.calls == [1.0, 4.0]
+
+
+async def test_llm_redirect_not_followed() -> None:
+    """Redirect responses are not followed; exactly one request is made."""
+    requests: list[httpx.Request] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(
+            302,
+            headers={"Location": "http://192.168.1.100/v1/chat/completions"},
+        )
+
+    client, sleep = _client(handler, base_url="http://127.0.0.1/v1")
+    with pytest.raises(LlmError) as exc_info:
+        await client.chat_json([{"role": "user", "content": "x"}])
+
+    error = exc_info.value
+    assert error.code == "llm_http_302"
+    assert error.retryable is False
+    assert len(requests) == 1
+    assert sleep.calls == []
+
+
+async def test_llm_egress_loopback_allowed_preserves_auth_classification() -> None:
+    """Approved loopback URL preserves auth error classification, not egress."""
+    requests: list[httpx.Request] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(401)
+
+    client, sleep = _client(handler, base_url="http://127.0.0.1/v1")
+    with pytest.raises(LlmError) as exc_info:
+        await client.chat_json([{"role": "user", "content": "x"}])
+
+    error = exc_info.value
+    assert error.code == "llm_auth"
+    assert error.retryable is False
+    assert len(requests) == 1
+    assert sleep.calls == []
+
+
+async def test_llm_egress_resolver_failure_zero_transport(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Hostname resolution failure blocks before any transport call."""
+    calls = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        raise AssertionError("transport should not be called")
+
+    async def fail_resolve(host: str, port: int) -> list[tuple[object, ...]]:
+        raise OSError("resolution failed")
+
+    monkeypatch.setattr("scribe.egress._resolve_host", fail_resolve)
+    client, sleep = _client(handler, base_url="http://blocked-resolver.test/v1")
+    with pytest.raises(LlmError) as exc_info:
+        await client.chat_json([{"role": "user", "content": "x"}])
+
+    assert exc_info.value.code == "base_url_egress_blocked"
+    assert exc_info.value.retryable is False
+    assert calls == 0
+    assert sleep.calls == []

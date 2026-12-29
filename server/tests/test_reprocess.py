@@ -34,6 +34,7 @@ from scribe.llm.manual_transfer import (
 from scribe.models import Utterance, Version
 from scribe.services import documents as documents_service
 from scribe.services import worker as worker_service
+from scribe.services.costs import LLM_QUOTA_UNITS_PER_USER_PER_HOUR, CostLimiter
 from scribe.services.documents import (
     ManualOpRequest,
     edit_leases,
@@ -1119,6 +1120,73 @@ async def test_endpoint_valid_post_returns_row(client: AsyncClient) -> None:
     assert len(rows) == 1
     assert rows[0]["status"] == "pending"
     assert rows[0]["text"] == REPROCESS_TEXT
+
+
+# --- LLM admission quota (stage 073) ------------------------------------------
+
+
+async def _acting_user_id(sm: async_sessionmaker[AsyncSession]) -> int:
+    user_id = await seeded_user_id(sm, TEST_ADMIN_USERNAME)
+    assert user_id is not None
+    return user_id
+
+
+async def _reprocess_row_count(
+    sm: async_sessionmaker[AsyncSession], doc_id: int
+) -> int:
+    async with sm() as session:
+        count = await session.scalar(
+            select(func.count())
+            .select_from(Utterance)
+            .where(Utterance.document_id == doc_id, Utterance.kind == "reprocess")
+        )
+        return int(count or 0)
+
+
+async def test_reprocess_quota_charges_replayable_row_count(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sm = _sessions()
+    doc_id, _ = await _import_document(sm)
+    await _apply_speech(sm, doc_id, "first replica", "M1")
+    await _apply_speech(sm, doc_id, "second replica", "M2")
+    limiter = CostLimiter()
+    monkeypatch.setattr(worker_service.worker_manager, "_cost_limiter", limiter)
+    user_id = await _acting_user_id(sm)
+    # 238 prefilled + exactly 2 replayable rows reaches the 240 cap exactly.
+    limiter.admit_llm(user_id, LLM_QUOTA_UNITS_PER_USER_PER_HOUR - 2)
+
+    response = await client.post(
+        f"/api/documents/{doc_id}/reprocess", headers=JSON_HEADERS
+    )
+
+    assert response.status_code == 200, response.text
+    # The admission consumed 2 units (the replayable row count), not merely 1.
+    assert not limiter.try_admit_llm(user_id)
+    assert limiter.try_admit_llm(user_id + 1)
+
+
+async def test_reprocess_quota_rejection_before_row_or_wake(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sm = _sessions()
+    doc_id, _ = await _import_document(sm)
+    await _apply_speech(sm, doc_id, "first replica", "M1")
+    await _apply_speech(sm, doc_id, "second replica", "M2")
+    limiter = CostLimiter()
+    monkeypatch.setattr(worker_service.worker_manager, "_cost_limiter", limiter)
+    user_id = await _acting_user_id(sm)
+    # 239 prefilled leaves only 1 unit; the reprocess needs 2.
+    limiter.admit_llm(user_id, LLM_QUOTA_UNITS_PER_USER_PER_HOUR - 1)
+
+    response = await client.post(
+        f"/api/documents/{doc_id}/reprocess", headers=JSON_HEADERS
+    )
+
+    assert response.status_code == 429
+    assert response.json()["detail"] == {"code": "quota_exceeded"}
+    assert await _reprocess_row_count(sm, doc_id) == 0
+    assert worker_service.worker_manager.active_worker_documents() == []
 
 
 # --- manual_transfer module --------------------------------------------------

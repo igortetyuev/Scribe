@@ -313,6 +313,7 @@ describe('folder and copy error mapping', () => {
     [422, 'folder_name_too_long'],
     [422, 'invalid_folder_name'],
     [404, 'document_not_found'],
+    [429, 'quota_exceeded'],
   ])('maps %i %s to a Russian message without leaking the raw body', async (status, code) => {
     const rawBody = 'internal backend detail that must not leak'
     const fetchMock = vi.fn().mockResolvedValue(

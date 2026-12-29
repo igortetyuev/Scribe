@@ -14,6 +14,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
+from scribe.egress import EGRESS_BLOCKED_CODE, EgressBlockedError, assert_egress_allowed
 from scribe.text import contains_surrogate
 
 logger = logging.getLogger(__name__)
@@ -65,9 +66,13 @@ class SttStreamError(SttError):
         *,
         status_code: int | None = None,
         fallback: bool = True,
+        code_override: str | None = None,
     ) -> None:
         is_auth = status_code in {401, 403}
-        super().__init__("stt_auth" if is_auth else "stt_stream_failed", detail)
+        code = code_override if code_override is not None else (
+            "stt_auth" if is_auth else "stt_stream_failed"
+        )
+        super().__init__(code, detail)
         self.status_code = status_code
         self.fallback = fallback and not is_auth
 
@@ -310,8 +315,18 @@ class SttStream:
         )
         url = f"{self._base_url}{STREAM_PATH}"
         try:
+            await assert_egress_allowed(url)
+        except EgressBlockedError as exc:
+            raise SttStreamError(
+                EGRESS_BLOCKED_CODE, fallback=False, code_override=EGRESS_BLOCKED_CODE
+            ) from exc
+        try:
             async with (
-                httpx.AsyncClient(timeout=self._timeout, transport=self._transport) as client,
+                httpx.AsyncClient(
+                    timeout=self._timeout,
+                    transport=self._transport,
+                    follow_redirects=False,
+                ) as client,
                 client.stream(
                     "POST", url, params=params, headers=headers, content=body()
                 ) as response,
@@ -373,10 +388,15 @@ class SttClient:
         url = f"{self._base_url}{STREAM_PATH}"
         headers = _headers(self._api_key)
         try:
+            await assert_egress_allowed(url)
+        except EgressBlockedError:
+            return False
+        try:
             async with (
                 httpx.AsyncClient(
                     timeout=STREAM_PROBE_TIMEOUT,
                     transport=self._transport,
+                    follow_redirects=False,
                 ) as client,
                 client.stream("GET", url, headers=headers) as response,
             ):
@@ -417,8 +437,16 @@ class SttClient:
         headers = _headers(self._api_key)
         url = f"{self._base_url}{BATCH_PATH}"
         try:
+            await assert_egress_allowed(url)
+        except EgressBlockedError as exc:
+            raise SttError(EGRESS_BLOCKED_CODE) from exc
+        try:
             async with (
-                httpx.AsyncClient(timeout=self._timeout, transport=self._transport) as client,
+                httpx.AsyncClient(
+                    timeout=self._timeout,
+                    transport=self._transport,
+                    follow_redirects=False,
+                ) as client,
                 client.stream(
                     "POST",
                     url,
@@ -463,6 +491,8 @@ class SttClient:
             raise
         except SttStreamError as exc:
             await stream.abort()
+            if exc.code == EGRESS_BLOCKED_CODE:
+                raise SttError(EGRESS_BLOCKED_CODE) from exc
             if exc.status_code in {401, 403} or not exc.fallback:
                 raise SttAuthError(exc.detail) from exc
         except asyncio.CancelledError:

@@ -1,12 +1,12 @@
+import asyncio
 import logging
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 
 from fastapi import Depends, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
-from sqlalchemy import text
 
 from scribe.api.auth import (
     require_admin,
@@ -38,6 +38,8 @@ from scribe.services.auth import (
     AuthValidationError,
     LoginThrottle,
     canonicalize_username,
+    cleanup_expired_login_failures,
+    cleanup_expired_sessions,
 )
 
 logger = logging.getLogger(__name__)
@@ -60,14 +62,40 @@ async def _validation_exception_handler(_request: Request, exc: Exception) -> JS
     return JSONResponse(status_code=422, content={"detail": sanitized})
 
 
+async def _session_cleanup_loop() -> None:
+    """Periodically delete expired/idle-expired auth sessions and old throttle rows."""
+    while True:
+        await asyncio.sleep(3600)  # Run every hour.
+        try:
+            async with get_sessionmaker()() as session:
+                deleted = await cleanup_expired_sessions(session)
+                if deleted > 0:
+                    logger.info("session_cleanup deleted=%s", deleted)
+                failures_deleted = await cleanup_expired_login_failures(session)
+                if failures_deleted > 0:
+                    logger.info("login_failure_cleanup deleted=%s", failures_deleted)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning("session_cleanup_error")
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     lock_connection = await acquire_advisory_lock(get_engine())
+    cleanup_task: asyncio.Task[None] | None = None
     try:
         await worker_service.worker_manager.startup()
         semantic_indexer.start()
+        cleanup_task = asyncio.create_task(
+            _session_cleanup_loop(), name="session-cleanup"
+        )
         yield
     finally:
+        if cleanup_task is not None:
+            cleanup_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await cleanup_task
         try:
             await scribing_service.shutdown()
         finally:
@@ -113,13 +141,9 @@ def create_app() -> FastAPI:
 
     @app.get("/api/healthz")
     async def healthz() -> JSONResponse:
-        try:
-            async with get_sessionmaker()() as session:
-                await session.execute(text("SELECT 1"))
-        except Exception:
-            logger.warning("healthz_db_error")
-            return JSONResponse(status_code=503, content={"db": "error"})
-        return JSONResponse(content={"db": "ok"})
+        # Static public liveness oracle only: no database query, so the
+        # endpoint never exposes DB status/topology, even when the DB is down.
+        return JSONResponse(content={"status": "ok"})
 
     web_dist = settings.web_dist
     if web_dist.is_dir():

@@ -1,6 +1,8 @@
 import hashlib
 import json
+import socket
 from pathlib import Path
+from typing import Any
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -527,10 +529,10 @@ async def test_put_without_x_scribe_header_is_forbidden(client: AsyncClient) -> 
     assert response.status_code == 403
 
 
-async def test_healthz_reports_db_ok(client: AsyncClient) -> None:
+async def test_healthz_static_status_ok(client: AsyncClient) -> None:
     response = await client.get("/api/healthz")
     assert response.status_code == 200
-    assert response.json() == {"db": "ok"}
+    assert response.json() == {"status": "ok"}
 
 
 async def test_schema_metadata_creates_all_tables(engine: AsyncEngine) -> None:
@@ -550,6 +552,7 @@ async def test_schema_metadata_creates_all_tables(engine: AsyncEngine) -> None:
         "auth_sessions",
         "document_shares",
         "document_share_blocks",
+        "auth_login_failures",
     }
 
 
@@ -572,3 +575,313 @@ async def test_static_web_dist_served_when_present(
         api = await http.get("/api/settings")
         assert api.status_code == 401
         assert api.json() == {"detail": {"code": "authentication_required"}}
+
+
+# ---------------------------------------------------------------------------
+# Egress validation tests (stage 070 subtask B)
+# ---------------------------------------------------------------------------
+
+
+async def test_egress_blocked_llm_base_url_returns_422_fixed_code(
+    client: AsyncClient,
+) -> None:
+    """Literal blocked IP in LLM base_url returns 422 with fixed code, no IP leak."""
+    response = await client.put(
+        "/api/settings",
+        headers=JSON_HEADERS,
+        json={"llm": {"base_url": "http://192.168.2.1"}},
+    )
+    assert response.status_code == 422
+    assert response.json() == {"detail": {"code": "base_url_egress_blocked"}}
+    assert "192.168.2.1" not in response.text
+
+
+async def test_egress_blocked_stt_base_url_returns_422_fixed_code(
+    client: AsyncClient,
+) -> None:
+    """Literal blocked IP in STT base_url returns 422 with fixed code, no IP leak."""
+    response = await client.put(
+        "/api/settings",
+        headers=JSON_HEADERS,
+        json={"stt": {"base_url": "http://10.0.0.1"}},
+    )
+    assert response.status_code == 422
+    assert response.json() == {"detail": {"code": "base_url_egress_blocked"}}
+    assert "10.0.0.1" not in response.text
+
+
+async def test_egress_blocked_semantic_qdrant_url_returns_422_fixed_code(
+    client: AsyncClient,
+) -> None:
+    """Literal blocked IP in semantic qdrant_url returns 422 with fixed code."""
+    response = await client.put(
+        "/api/settings",
+        headers=JSON_HEADERS,
+        json={"semantic": {"qdrant_url": "http://192.168.2.1:6333"}},
+    )
+    assert response.status_code == 422
+    assert response.json() == {"detail": {"code": "base_url_egress_blocked"}}
+    assert "192.168.2.1" not in response.text
+
+
+async def test_egress_blocked_semantic_embedding_url_returns_422_fixed_code(
+    client: AsyncClient,
+) -> None:
+    """Literal blocked IP in semantic embedding_base_url returns 422 with fixed code."""
+    response = await client.put(
+        "/api/settings",
+        headers=JSON_HEADERS,
+        json={"semantic": {"embedding_base_url": "http://10.0.0.1:11434"}},
+    )
+    assert response.status_code == 422
+    assert response.json() == {"detail": {"code": "base_url_egress_blocked"}}
+    assert "10.0.0.1" not in response.text
+
+
+async def test_egress_approved_urls_accepted(
+    client: AsyncClient,
+) -> None:
+    """Approved private CIDR (192.168.1.0/24) and loopback are accepted."""
+    # 192.168.1.10 is in the approved 192.168.1.0/24 range.
+    response = await client.put(
+        "/api/settings",
+        headers=JSON_HEADERS,
+        json={"llm": {"base_url": "http://192.168.1.10:8080"}},
+    )
+    assert response.status_code == 200
+    assert response.json()["llm"]["base_url"] == "http://192.168.1.10:8080"
+
+    # Loopback is approved by default.
+    response = await client.put(
+        "/api/settings",
+        headers=JSON_HEADERS,
+        json={"stt": {"base_url": "http://127.0.0.1:9000"}},
+    )
+    assert response.status_code == 200
+    assert response.json()["stt"]["base_url"] == "http://127.0.0.1:9000"
+
+
+async def test_egress_hostname_resolving_private_blocked(
+    client: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Hostname resolving to private IP is rejected at settings write."""
+
+    async def fake_resolve(host: str, port: int) -> list[tuple[Any, ...]]:
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.168.2.10", port))]
+
+    monkeypatch.setattr("scribe.egress._resolve_host", fake_resolve)
+
+    response = await client.put(
+        "/api/settings",
+        headers=JSON_HEADERS,
+        json={"llm": {"base_url": "http://private-backend.example"}},
+    )
+    assert response.status_code == 422
+    assert response.json() == {"detail": {"code": "base_url_egress_blocked"}}
+    assert "192.168.2.10" not in response.text
+    assert "private-backend.example" not in response.text
+
+
+async def test_egress_hostname_resolution_failure_fails_closed(
+    client: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """DNS resolution failure (gaierror) rejects the settings write."""
+
+    async def fake_resolve(host: str, port: int) -> list[tuple[Any, ...]]:
+        raise socket.gaierror("DNS failure")
+
+    monkeypatch.setattr("scribe.egress._resolve_host", fake_resolve)
+
+    response = await client.put(
+        "/api/settings",
+        headers=JSON_HEADERS,
+        json={"llm": {"base_url": "http://unresolvable.example"}},
+    )
+    assert response.status_code == 422
+    assert response.json() == {"detail": {"code": "base_url_egress_blocked"}}
+
+
+async def test_egress_mixed_multi_section_no_partial_write(
+    client: AsyncClient,
+    session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Valid semantic change + blocked LLM URL in one payload: 422, no partial write.
+
+    Proves egress validation happens before the first upsert.  Semantic is
+    ordered before LLM in the upsert sequence, so if validation did not precede
+    the first upsert, the semantic top_k would have been written.
+    """
+    from scribe.services import settings as settings_service
+
+    # Seed semantic top_k=6.
+    seed = await client.put(
+        "/api/settings",
+        headers=JSON_HEADERS,
+        json={"semantic": {"top_k": 6}},
+    )
+    assert seed.status_code == 200
+    assert seed.json()["semantic"]["top_k"] == 6
+
+    # Spy on _upsert to detect any calls during the blocked request.
+    recorded_keys: list[str] = []
+    original_upsert = settings_service._upsert
+
+    async def spy_upsert(session: AsyncSession, key: str, value: Any) -> None:
+        recorded_keys.append(key)
+        await original_upsert(session, key, value)
+
+    monkeypatch.setattr(settings_service, "_upsert", spy_upsert)
+
+    # Send one payload with valid semantic change + blocked LLM URL.
+    response = await client.put(
+        "/api/settings",
+        headers=JSON_HEADERS,
+        json={
+            "semantic": {"top_k": 8},
+            "llm": {"base_url": "http://192.168.2.1"},
+        },
+    )
+    assert response.status_code == 422
+    assert response.json() == {"detail": {"code": "base_url_egress_blocked"}}
+
+    # Assert zero _upsert calls for the blocked request.
+    assert recorded_keys == [], f"Expected no _upsert calls, got {recorded_keys}"
+
+    # Verify semantic top_k is unchanged (no partial write).
+    got = await client.get("/api/settings")
+    assert got.status_code == 200
+    assert got.json()["semantic"]["top_k"] == 6
+
+
+async def test_egress_legacy_stored_forbidden_url_readable(
+    client: AsyncClient,
+    session: AsyncSession,
+) -> None:
+    """Legacy stored forbidden URL remains readable via GET (operator inspection)."""
+    # Directly insert a row with a forbidden URL (bypassing validation).
+    session.add(
+        AppSetting(
+            key="llm",
+            value={
+                "base_url": "http://192.168.2.1",
+                "model": "deepseek-v4-pro",
+                "temperature": 0.2,
+                "max_tokens": 8192,
+                "timeout_s": 60,
+                "system_prompt": DEFAULT_SYSTEM_PROMPT,
+                "context_replicas": 3,
+            },
+        )
+    )
+    await session.commit()
+
+    # GET should still return the stored value (no read-time rejection).
+    response = await client.get("/api/settings")
+    assert response.status_code == 200
+    assert response.json()["llm"]["base_url"] == "http://192.168.2.1"
+
+
+async def test_egress_legacy_stored_forbidden_stt_url_readable(
+    client: AsyncClient,
+    session: AsyncSession,
+) -> None:
+    """Legacy stored forbidden STT URL remains readable via GET."""
+    session.add(
+        AppSetting(
+            key="stt",
+            value={
+                "base_url": "http://10.0.0.1:8300",
+                "model": "gigaam-v4",
+                "language": "ru",
+                "chunk_ms": 320,
+                "streaming": "auto",
+            },
+        )
+    )
+    await session.commit()
+
+    response = await client.get("/api/settings")
+    assert response.status_code == 200
+    assert response.json()["stt"]["base_url"] == "http://10.0.0.1:8300"
+
+
+async def test_egress_legacy_stored_forbidden_semantic_url_readable(
+    client: AsyncClient,
+    session: AsyncSession,
+) -> None:
+    """Legacy stored forbidden semantic URL remains readable via GET."""
+    session.add(
+        AppSetting(
+            key="semantic",
+            value={
+                "enabled": False,
+                "retrieval_enabled": False,
+                "indexing_enabled": False,
+                "qdrant_url": "http://192.168.2.1:6333",
+                "embedding_api": "ollama",
+                "embedding_base_url": "http://10.0.0.1:11434",
+                "embedding_model": "bge-m3",
+                "embedding_timeout_s": 10,
+                "search_collections": [],
+                "index_collection": "scribe_documents__bgem3",
+                "index_vector_name": "ollama-bge-m3",
+                "top_k": 5,
+                "max_context_chars": 4000,
+                "index_debounce_s": 10,
+            },
+        )
+    )
+    await session.commit()
+
+    response = await client.get("/api/settings")
+    assert response.status_code == 200
+    assert response.json()["semantic"]["qdrant_url"] == "http://192.168.2.1:6333"
+    assert response.json()["semantic"]["embedding_base_url"] == "http://10.0.0.1:11434"
+
+
+async def test_egress_fully_merged_candidate_rejects_legacy_forbidden_url(
+    client: AsyncClient,
+    session: AsyncSession,
+) -> None:
+    """PUT with only model change still validates merged existing forbidden URL.
+
+    Proves that validation uses the fully merged candidate (existing + new),
+    not just the fields present in the PUT payload.
+    """
+    # Directly insert a legacy row with a forbidden LLM base_url.
+    session.add(
+        AppSetting(
+            key="llm",
+            value={
+                "base_url": "http://192.168.2.1",
+                "model": "deepseek-v4-pro",
+                "temperature": 0.2,
+                "max_tokens": 8192,
+                "timeout_s": 60,
+                "system_prompt": DEFAULT_SYSTEM_PROMPT,
+                "context_replicas": 3,
+            },
+        )
+    )
+    await session.commit()
+
+    # PUT only a model change — the merged candidate still has the forbidden URL.
+    response = await client.put(
+        "/api/settings",
+        headers=JSON_HEADERS,
+        json={"llm": {"model": "different-model"}},
+    )
+    assert response.status_code == 422
+    assert response.json() == {"detail": {"code": "base_url_egress_blocked"}}
+
+    # Now PUT a valid approved base_url to repair the row.
+    repair = await client.put(
+        "/api/settings",
+        headers=JSON_HEADERS,
+        json={"llm": {"base_url": "http://192.168.1.10"}},
+    )
+    assert repair.status_code == 200
+    assert repair.json()["llm"]["base_url"] == "http://192.168.1.10"

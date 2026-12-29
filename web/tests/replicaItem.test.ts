@@ -150,4 +150,21 @@ describe('ReplicaItem conflict and failure rendering', () => {
     expect(knownMarkup).not.toContain('unexpected detail')
     expect(knownMarkup).toContain('replica-item__retry')
   })
+
+  it('renders a localized quota failure without backend detail', () => {
+    const markup = renderItem(
+      makeUtterance({
+        kind: 'speech',
+        error_code: 'quota_exceeded',
+        error_detail: 'backend detail must stay hidden',
+        version_id: null,
+      }),
+      { onRetry: () => undefined },
+    )
+
+    expect(markup).toContain('Превышен лимит LLM. Попробуйте позже.')
+    expect(markup).not.toContain('quota_exceeded')
+    expect(markup).not.toContain('backend detail must stay hidden')
+    expect(markup).toContain('replica-item__retry')
+  })
 })

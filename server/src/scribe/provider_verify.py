@@ -291,7 +291,7 @@ class VerifyApiClient:
         timeout_s: float = 30.0,
     ) -> None:
         self._client = httpx.AsyncClient(
-            base_url=base_url, transport=transport, timeout=timeout_s
+            base_url=base_url, transport=transport, timeout=timeout_s, follow_redirects=False
         )
 
     async def aclose(self) -> None:

@@ -18,6 +18,7 @@ from httpx import ASGITransport, AsyncClient
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
 from scribe.cli import run_server
+from scribe.config import get_settings
 from scribe.db import get_sessionmaker
 
 JSON_HEADERS = {"X-Scribe": "1", "Content-Type": "application/json"}
@@ -96,6 +97,8 @@ async def test_direct_non_loopback_client_cannot_spoof_transport_or_throttle(
     monkeypatch: pytest.MonkeyPatch,
     engine: Any,
 ) -> None:
+    monkeypatch.setenv("SCRIBE_PROXY_TOKEN", "test-proxy-token")
+    get_settings.cache_clear()
     app, kwargs = _capture_run_server_kwargs(monkeypatch)
     loaded_app = _load_config(app, kwargs).loaded_app
 
@@ -129,8 +132,7 @@ async def test_direct_non_loopback_client_cannot_spoof_transport_or_throttle(
         assert "scribe_session=" in set_cookie
         assert "secure" not in set_cookie.lower()
 
-        # Control: a loopback direct peer with the same header must honor it,
-        # proving headers are ignored only for non-loopback peers.
+        # Loopback without proxy token: forwarding headers must be ignored.
         loopback_transport = ASGITransport(app=loaded_app, client=LOOPBACK_PEER)
         async with AsyncClient(
             transport=loopback_transport, base_url="http://127.0.0.1"
@@ -139,6 +141,22 @@ async def test_direct_non_loopback_client_cannot_spoof_transport_or_throttle(
                 "/api/auth/login",
                 json={"username": SECURE_USER, "password": TEST_PASSWORD},
                 headers={**JSON_HEADERS, "X-Forwarded-Proto": "https"},
+            )
+            assert response.status_code == 200
+            assert "secure" not in response.headers["set-cookie"].lower()
+
+        # Loopback with correct proxy token: forwarding headers honored.
+        async with AsyncClient(
+            transport=loopback_transport, base_url="http://127.0.0.1"
+        ) as loopback_client:
+            response = await loopback_client.post(
+                "/api/auth/login",
+                json={"username": SECURE_USER, "password": TEST_PASSWORD},
+                headers={
+                    **JSON_HEADERS,
+                    "X-Scribe-Proxy-Token": "test-proxy-token",
+                    "X-Forwarded-Proto": "https",
+                },
             )
             assert response.status_code == 200
             assert "secure" in response.headers["set-cookie"].lower()
@@ -164,5 +182,17 @@ async def test_direct_non_loopback_client_cannot_spoof_transport_or_throttle(
         assert response.status_code == 429
 
         # The throttle recorded failures only under the raw direct peer IP.
-        pair_failures = loaded_app.state.login_throttle._pair_failures
-        assert set(pair_failures) == {(DIRECT_PEER[0], THROTTLE_USER)}
+        from sqlalchemy import select
+
+        from scribe.models import AuthLoginFailure
+
+        async with sessionmaker() as session:
+            failures = (
+                await session.execute(
+                    select(AuthLoginFailure.ip).where(
+                        AuthLoginFailure.username == THROTTLE_USER
+                    )
+                )
+            ).all()
+            assert len(failures) == 5
+            assert all(row[0] == DIRECT_PEER[0] for row in failures)

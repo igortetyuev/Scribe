@@ -4,6 +4,7 @@ import json
 from typing import Any
 
 import pytest
+from conftest import TEST_ADMIN_USERNAME, seeded_user_id
 from httpx import AsyncClient
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncEngine
@@ -17,6 +18,8 @@ from scribe.models import (
     Version,
 )
 from scribe.services import documents as documents_service
+from scribe.services import worker as worker_service
+from scribe.services.costs import LLM_QUOTA_UNITS_PER_USER_PER_HOUR, CostLimiter
 from scribe.services.documents import (
     HeadMovedError,
     ManualOpRequest,
@@ -1558,3 +1561,194 @@ async def test_document_folder_move_does_not_dirty_semantic_index(
         ).scalar_one()
         assert row.dirty_seq == 3
         assert row.indexed_seq == 3
+
+
+# --- LLM admission quota (stage 073) -----------------------------------------
+
+
+async def _fresh_quota_limiter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[CostLimiter, int]:
+    """Install one fresh limiter into both charging paths.
+
+    Returns the limiter and the current admin user id so tests can prefill
+    exactly the acting user's quota without cross-test contamination.
+    """
+    limiter = CostLimiter()
+    monkeypatch.setattr(worker_service.worker_manager, "_cost_limiter", limiter)
+    monkeypatch.setattr(documents_service, "_default_cost_limiter", limiter)
+    user_id = await seeded_user_id(db.get_sessionmaker(), TEST_ADMIN_USERNAME)
+    assert user_id is not None
+    return limiter, user_id
+
+
+def _fill_quota(limiter: CostLimiter, user_id: int) -> None:
+    """Fill the user's rolling window exactly to the cap."""
+    while limiter.try_admit_llm(user_id):
+        pass
+
+
+async def _manual_trigger_count() -> int:
+    async with db.get_sessionmaker()() as session:
+        count = await session.scalar(
+            select(func.count())
+            .select_from(Utterance)
+            .where(Utterance.kind == "manual_trigger")
+        )
+        return int(count or 0)
+
+
+async def test_quota_text_utterance_rejected_before_row(
+    client: AsyncClient, engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    imported = await _import_document(client, "quota.md", "Alpha\n\nBeta\n")
+    doc_id = imported["id"]
+    limiter, user_id = await _fresh_quota_limiter(monkeypatch)
+    _fill_quota(limiter, user_id)
+    before = await _counts(engine)
+
+    response = await client.post(
+        f"/api/documents/{doc_id}/utterances",
+        headers=JSON_HEADERS,
+        json={"text": "typed replica"},
+    )
+
+    assert response.status_code == 429
+    assert response.json()["detail"] == {"code": "quota_exceeded"}
+    assert await _counts(engine) == before
+
+
+async def test_quota_proofread_rejected_before_row(
+    client: AsyncClient, engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    imported = await _import_document(client, "quota.md", "Alpha\n\nBeta\n")
+    doc_id = imported["id"]
+    limiter, user_id = await _fresh_quota_limiter(monkeypatch)
+    _fill_quota(limiter, user_id)
+    before = await _counts(engine)
+
+    response = await client.post(
+        f"/api/documents/{doc_id}/proofread",
+        headers=JSON_HEADERS,
+    )
+
+    assert response.status_code == 429
+    assert response.json()["detail"] == {"code": "quota_exceeded"}
+    assert await _counts(engine) == before
+
+
+async def test_quota_manual_content_update_rejected_before_rows(
+    client: AsyncClient, engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    imported = await _import_document(client, "quota.md", "Alpha\n\nBeta\n")
+    doc_id = imported["id"]
+    v0 = imported["head_version_id"]
+    limiter, user_id = await _fresh_quota_limiter(monkeypatch)
+    _fill_quota(limiter, user_id)
+    before = await _counts(engine)
+
+    response = await client.put(
+        f"/api/documents/{doc_id}/content",
+        headers=JSON_HEADERS,
+        json={"markdown": "Alpha changed\n\nBeta\n", "base_version_id": v0},
+    )
+
+    assert response.status_code == 429
+    assert response.json()["detail"] == {"code": "quota_exceeded"}
+    assert await _counts(engine) == before
+    detail = await client.get(f"/api/documents/{doc_id}")
+    assert detail.json()["head_version_id"] == v0
+
+
+async def test_quota_manual_content_update_no_diff_consumes_no_quota(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    imported = await _import_document(client, "quota.md", "Alpha\n\nBeta\n")
+    doc_id = imported["id"]
+    v0 = imported["head_version_id"]
+    limiter, user_id = await _fresh_quota_limiter(monkeypatch)
+    # Exactly one unit short of the cap: a no-diff save must not consume it.
+    limiter.admit_llm(user_id, LLM_QUOTA_UNITS_PER_USER_PER_HOUR - 1)
+
+    response = await client.put(
+        f"/api/documents/{doc_id}/content",
+        headers=JSON_HEADERS,
+        json={"markdown": "Alpha\n\nBeta\n", "base_version_id": v0},
+    )
+
+    assert response.status_code == 200, response.text
+    assert await _manual_trigger_count() == 0
+    # If the no-diff save had consumed the 240th unit, this admission would fail.
+    assert limiter.try_admit_llm(user_id, 1) is True
+
+
+async def test_quota_restore_rejected_before_rows(
+    client: AsyncClient, engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    imported = await _import_document(client, "quota.md", "Original\n\nSecond\n")
+    doc_id = imported["id"]
+    v0 = imported["head_version_id"]
+    limiter, user_id = await _fresh_quota_limiter(monkeypatch)
+
+    # One changed version created before the quota is exhausted.
+    edited = await client.put(
+        f"/api/documents/{doc_id}/content",
+        headers=JSON_HEADERS,
+        json={"markdown": "Changed\n\nSecond\n", "base_version_id": v0},
+    )
+    assert edited.status_code == 200, edited.text
+    v1 = edited.json()["head_version_id"]
+
+    _fill_quota(limiter, user_id)
+    before = await _counts(engine)
+
+    response = await client.post(
+        f"/api/documents/{doc_id}/restore/{v0}",
+        headers=JSON_HEADERS,
+        json={"base_version_id": v1},
+    )
+
+    assert response.status_code == 429
+    assert response.json()["detail"] == {"code": "quota_exceeded"}
+    assert await _counts(engine) == before
+    detail = await client.get(f"/api/documents/{doc_id}")
+    assert detail.json()["head_version_id"] == v1
+
+
+async def test_quota_retry_rejected_before_mutation(
+    client: AsyncClient, engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    imported = await _import_document(client, "quota.md", "Alpha\n")
+    doc_id = imported["id"]
+    async with db.get_sessionmaker()() as session:
+        seq = await documents_service.allocate_utterance_seq(session, doc_id)
+        failed = Utterance(
+            document_id=doc_id,
+            seq=seq,
+            kind="speech",
+            status="failed",
+            text="failed replica",
+            error_code="llm_invalid_output",
+            error_detail="bad reply",
+        )
+        session.add(failed)
+        await session.commit()
+        failed_id = failed.id
+
+    limiter, user_id = await _fresh_quota_limiter(monkeypatch)
+    _fill_quota(limiter, user_id)
+    before = await _counts(engine)
+
+    response = await client.post(
+        f"/api/documents/{doc_id}/utterances/{failed_id}/retry",
+        headers=JSON_HEADERS,
+    )
+
+    assert response.status_code == 429
+    assert response.json()["detail"] == {"code": "quota_exceeded"}
+    assert await _counts(engine) == before
+    async with db.get_sessionmaker()() as session:
+        row = await session.get(Utterance, failed_id)
+        assert row is not None
+        assert row.status == "failed"
+        assert row.error_code == "llm_invalid_output"

@@ -2191,6 +2191,35 @@ describe('scribeSocket reducer and protocol manager', () => {
     harness.manager.dispose()
   })
 
+  it('maps new session-cap and STT quota errors and releases pending starts', async () => {
+    const cases: Array<[string, string]> = [
+      ['recording_user_session_limit_reached', 'записей пользователя'],
+      ['recording_global_session_limit_reached', 'общий лимит'],
+      ['stt_quota_exceeded', 'распознавания речи'],
+    ]
+    for (const [code, expectedMessage] of cases) {
+      const harness = createHarness()
+      const socket = harness.connectReady()
+      await harness.manager.start()
+      expect(harness.capture.stopCalls()).toBe(0)
+
+      socket.json({
+        type: 'error',
+        code,
+        detail: 'backend detail must stay hidden',
+      })
+
+      const snapshot = harness.manager.getSnapshot()
+      expect(snapshot.desiredRecording).toBe(false)
+      expect(snapshot.starting).toBe(false)
+      expect(snapshot.error).toContain(expectedMessage)
+      expect(snapshot.error).not.toContain('backend detail must stay hidden')
+      expect(snapshot.errorCode).toBe(code)
+      expect(harness.capture.stopCalls()).toBe(1)
+      harness.manager.dispose()
+    }
+  })
+
   it('terminates locally on unsolicited server state recording=false while paused', async () => {
     const harness = createHarness()
     const socket = harness.connectReady()

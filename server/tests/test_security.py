@@ -210,3 +210,86 @@ async def test_chunked_body_limit_boundaries(
     assert status_code == expected
     if expected == 413:
         assert b"body_too_large" in body
+
+
+# --- Origin validation tests (stage 069 subtask A) ---
+
+
+async def test_cross_origin_non_get_rejected(client: AsyncClient) -> None:
+    """Cross-origin non-GET with valid X-Scribe => 403 origin_rejected."""
+    response = await client.put(
+        "/api/settings",
+        headers={
+            "X-Scribe": "1",
+            "Content-Type": "application/json",
+            "Origin": "http://evil.com",
+        },
+        content=b"{}",
+    )
+    assert response.status_code == 403
+    assert response.json()["detail"]["code"] == "origin_rejected"
+
+
+async def test_matching_origin_non_get_passes(client: AsyncClient) -> None:
+    """Matching Origin/Host non-GET with valid X-Scribe passes origin check."""
+    response = await client.put(
+        "/api/settings",
+        headers={
+            "X-Scribe": "1",
+            "Content-Type": "application/json",
+            "Origin": "http://127.0.0.1",
+        },
+        content=b"{}",
+    )
+    assert response.status_code == 200
+
+
+async def test_missing_origin_non_get_accepted(client: AsyncClient) -> None:
+    """Missing Origin + valid X-Scribe remains accepted."""
+    response = await client.put(
+        "/api/settings",
+        headers={
+            "X-Scribe": "1",
+            "Content-Type": "application/json",
+        },
+        content=b"{}",
+    )
+    assert response.status_code == 200
+
+
+async def test_malformed_origin_rejected(client: AsyncClient) -> None:
+    """Malformed Origin rejected."""
+    response = await client.put(
+        "/api/settings",
+        headers={
+            "X-Scribe": "1",
+            "Content-Type": "application/json",
+            "Origin": "not-a-valid-url",
+        },
+        content=b"{}",
+    )
+    assert response.status_code == 403
+    assert response.json()["detail"]["code"] == "origin_rejected"
+
+
+async def test_loopback_vite_origin_accepted(client: AsyncClient) -> None:
+    """Loopback Vite Origin http://127.0.0.1:5173 accepted as existing policy allows."""
+    response = await client.put(
+        "/api/settings",
+        headers={
+            "X-Scribe": "1",
+            "Content-Type": "application/json",
+            "Origin": "http://127.0.0.1:5173",
+        },
+        content=b"{}",
+    )
+    assert response.status_code == 200
+
+
+async def test_get_cross_origin_unaffected(client: AsyncClient) -> None:
+    """GET with cross-origin remains unaffected."""
+    response = await client.get(
+        "/api/settings",
+        headers={"Origin": "http://evil.com"},
+    )
+    assert response.status_code == 200

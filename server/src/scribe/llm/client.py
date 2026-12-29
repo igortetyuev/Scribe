@@ -15,6 +15,7 @@ from typing import Any
 
 import httpx
 
+from scribe.egress import EGRESS_BLOCKED_CODE, EgressBlockedError, assert_egress_allowed
 from scribe.services.settings import LLM_SUFFIXES, normalize_base_url
 
 logger = logging.getLogger(__name__)
@@ -463,10 +464,15 @@ class LlmClient:
             "Content-Type": "application/json",
         }
         try:
+            await assert_egress_allowed(url)
+        except EgressBlockedError as exc:
+            raise LlmError(EGRESS_BLOCKED_CODE, retryable=False) from exc
+        try:
             async with (
                 httpx.AsyncClient(
                     timeout=self._timeout(timeout_s),
                     transport=self._transport,
+                    follow_redirects=False,
                 ) as http,
                 http.stream("POST", url, json=payload, headers=headers) as response,
             ):

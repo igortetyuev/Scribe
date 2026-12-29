@@ -7,7 +7,7 @@ Scribe is a self-hosted web app that turns speech into a structured Markdown doc
 The UI is currently available in Russian only. Speech recognition defaults to Russian; STT and LLM endpoints and models are configurable.
 
 > [!WARNING]
-> Scribe is designed to run on a single machine or inside a trusted local network. It has password login, per-user documents, and document sharing, but it has not been security-audited for internet exposure. Do not expose it to untrusted networks without your own hardening. See [docs/operations.md](docs/operations.md) for details.
+> Scribe is designed to run on a single machine or inside a trusted local network. It has password login, per-user documents, and document sharing, and it has been security-audited; however, internet exposure remains outside the documented trust model. Do not expose it to untrusted networks without your own hardening. See [docs/operations.md](docs/operations.md) for details.
 
 ## Features
 
@@ -110,6 +110,7 @@ The backend is configured through `SCRIBE_`-prefixed environment variables (`ser
 | `SCRIBE_ALLOWED_HOSTS` | loopback | Allowed `Host` header values, comma-separated |
 | `SCRIBE_ADMIN_USERNAME` | — | Admin user; without it, settings are unavailable to everyone |
 | `SCRIBE_COOKIE_SECURE` | `auto` | `Secure` flag on the session cookie: `auto` / `always` / `never` |
+| `SCRIBE_EGRESS_ALLOWED_PRIVATE_CIDRS` | `127.0.0.0/8,::1/128,192.168.1.0/24` | Private CIDRs provider URLs may resolve to |
 | `SCRIBE_STT_BASE_URL` | `http://127.0.0.1:8300` | STT endpoint |
 | `SCRIBE_STT_MODEL` | `gigaam-v4` | STT model |
 | `SCRIBE_LLM_BASE_URL` | `https://api.deepseek.com` | LLM endpoint |
@@ -169,9 +170,9 @@ Additional checks outside the standard suite:
 
 [`deploy/`](deploy) contains `provision.sh` and `deploy.sh` for deploying to a Linux server:
 
-- a dedicated unprivileged `scribe` user and a systemd service;
-- PostgreSQL;
-- secrets in `/etc/scribe/.env` with mode `0600`;
+- a dedicated unprivileged `scribe` user and a sandboxed systemd service (`NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`, restricted address families);
+- PostgreSQL (with `ProtectSystem=strict` it is the supported deployment database; SQLite needs a deliberate writable-path setup — see [docs/operations.md](docs/operations.md));
+- secrets in `/etc/scribe/.env` with mode `0600`, including the generated proxy token that authenticates Caddy's forwarding to the backend — never printed or committed;
 - Caddy as an HTTPS reverse proxy on `/scribe`, restricted to configured subnets;
 - migrations, health checks, and rollback of the Caddy configuration on failure.
 
@@ -180,6 +181,7 @@ Copy `deploy/.env.example` to `deploy/.env` (not tracked by git) and fill it in.
 ## Limitations
 
 - Only a single backend instance is supported: recording state, WebSocket connections, and edit locks live in process memory. With PostgreSQL, a second instance refuses to start.
+- LLM/STT usage quotas and concurrency caps are process-local and reset on backend restart.
 - After a backend restart, an active recording has to be started again.
 - Real-time events are delivered best-effort; after a disconnect, the client reconnects and reloads the document.
 - The document list and the sharing center refresh on open and on user actions, not in real time.
@@ -188,9 +190,12 @@ Copy `deploy/.env.example` to `deploy/.env` (not tracked by git) and fill it in.
 
 ## Security
 
-- Keep the backend bound to `127.0.0.1` and expose it only through a proxy you control.
+- Keep the backend bound to `127.0.0.1` and expose it only through a proxy you control. In the reference deployment, the backend trusts forwarding headers only from the proxy presenting a shared token; login throttling is durable in the database.
+- New passwords must be at least 12 characters spanning 2 of 4 character classes (Argon2id hashing; older hashes are transparently rehashed on login). Sessions expire after 12 hours of inactivity and 7 days at most.
+- LLM/STT usage is limited per user, and outbound provider requests are validated: redirects are never followed and private-network egress is restricted to loopback plus explicitly approved CIDRs.
+- The UI's Content-Security-Policy allows images only from the app itself and `data:`/`blob:` sources, so externally embedded images in documents intentionally do not render.
 - Use HTTPS in production: browsers do not grant microphone access without it. If the certificate is issued by an internal CA, install its root certificate on client devices.
-- Never commit `.env` files, `SCRIBE_SECRET_KEY`, database dumps, or API keys.
+- Never commit `.env` files, `SCRIBE_SECRET_KEY`, `SCRIBE_PROXY_TOKEN`, database dumps, or API keys.
 - Audio and text are sent to the STT and LLM providers you choose and are processed under their terms. For full privacy, use local models.
 
 ## License

@@ -39,6 +39,7 @@ APP_TABLES = frozenset(
         "folders",
         "users",
         "auth_sessions",
+        "auth_login_failures",
         "document_shares",
         "document_share_blocks",
     }

@@ -306,7 +306,8 @@ sudo -n install -d -m 2750 -o "$DEPLOY_USER" -g scribe \
     "$DEST/server" "$DEST/web" "$DEST/web/dist" "$DEST/deploy"
 sudo -n install -d -m 0755 -o root -g root /etc/caddy/Caddyfile.d
 
-# /etc/scribe/.env: create only if absent; preserve an existing file byte-for-byte.
+# /etc/scribe/.env: create only if absent; preserve an existing file
+# byte-for-byte except for the exactly-once SCRIBE_PROXY_TOKEN migration below.
 ENV_FILE=/etc/scribe/.env
 ENV_CREATED=0
 DBPASS=""
@@ -332,6 +333,57 @@ fi
 sudo -n chown scribe:scribe "$ENV_FILE"
 sudo -n chmod 0600 "$ENV_FILE"
 sudo -n chmod 0700 /etc/scribe
+
+# SCRIBE_PROXY_TOKEN: generate exactly once, on creation or for legacy env
+# files missing a non-empty value. Existing non-empty tokens are preserved
+# byte-for-byte and the token is never printed or passed in argv.
+sudo -n "$PYTHON_BIN" - "$ENV_FILE" <<'PROXY_TOKEN_PY'
+import secrets
+import sys
+from pathlib import Path
+
+KEY = "SCRIBE_PROXY_TOKEN"
+
+
+def unquote(raw: str) -> str:
+    if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in "\"'":
+        return raw[1:-1]
+    return raw
+
+
+def effective_token(text: str) -> str:
+    # The last assignment wins, matching shell/systemd env semantics —
+    # including an empty last assignment, which means effectively no token.
+    value = ""
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith(KEY + "="):
+            value = unquote(stripped[len(KEY) + 1:].strip())
+    return value
+
+
+env_path = Path(sys.argv[1])
+text = env_path.read_text()
+if effective_token(text):
+    print("proxy token: present (not shown)")
+else:
+    token = secrets.token_hex(32)
+    out = []
+    saw_key = False
+    for line in text.splitlines(keepends=True):
+        stripped = line.strip()
+        if stripped.startswith(KEY + "="):
+            saw_key = True
+            out.append(f"{KEY}={token}\n")
+        else:
+            out.append(line)
+    if not saw_key:
+        if text and not text.endswith("\n"):
+            out.append("\n")
+        out.append(f"{KEY}={token}\n")
+    env_path.write_text("".join(out))
+    print("proxy token: generated once in /etc/scribe/.env (not shown)")
+PROXY_TOKEN_PY
 
 # PostgreSQL role and databases (idempotent). Password is generated only when
 # /etc/scribe/.env is newly created; existing passwords are never rotated/printed.

@@ -17,16 +17,15 @@ from conftest import (
     seed_auth_user,
 )
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 
 from scribe import db
 from scribe.app import create_app
 from scribe.config import get_settings
-from scribe.models import AuthSession, User
+from scribe.models import AuthLoginFailure, AuthSession, User
 from scribe.security import MAX_BODY_BYTES
 from scribe.services import auth as auth_module
 from scribe.services.auth import (
-    LoginThrottle,
     create_session,
     forwarded_context,
     token_digest,
@@ -61,9 +60,57 @@ def _scope(
 # --- forwarded_context -------------------------------------------------------
 
 
-def test_forwarded_context_loopback_rightmost_valid_ip() -> None:
+def test_forwarded_context_no_token_ignored() -> None:
+    """Without a proxy token, forwarding headers are ignored entirely."""
     scope = _scope(
         headers={
+            "X-Forwarded-For": "203.0.113.9, 198.51.100.7",
+            "X-Forwarded-Proto": "https",
+        }
+    )
+    assert forwarded_context(scope) == ("127.0.0.1", False)
+
+
+def test_forwarded_context_wrong_token_ignored(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Wrong proxy token means forwarding headers are ignored."""
+    monkeypatch.setenv("SCRIBE_PROXY_TOKEN", "correct-token")
+    get_settings.cache_clear()
+    scope = _scope(
+        headers={
+            "X-Scribe-Proxy-Token": "wrong-token",
+            "X-Forwarded-For": "203.0.113.9, 198.51.100.7",
+            "X-Forwarded-Proto": "https",
+        }
+    )
+    assert forwarded_context(scope) == ("127.0.0.1", False)
+
+
+def test_forwarded_context_untrusted_peer_ignored_even_with_correct_token(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Non-trusted peer with correct token still ignores forwarding."""
+    monkeypatch.setenv("SCRIBE_PROXY_TOKEN", "test-proxy-token")
+    get_settings.cache_clear()
+    scope = _scope(
+        client=("203.0.113.5", 999),
+        headers={
+            "X-Scribe-Proxy-Token": "test-proxy-token",
+            "X-Forwarded-For": "198.51.100.7",
+            "X-Forwarded-Proto": "https",
+        },
+    )
+    assert forwarded_context(scope) == ("203.0.113.5", False)
+
+
+def test_forwarded_context_trusted_peer_with_correct_token_honored(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Trusted peer + correct token: rightmost valid XFF and XFP honored."""
+    monkeypatch.setenv("SCRIBE_PROXY_TOKEN", "test-proxy-token")
+    get_settings.cache_clear()
+    scope = _scope(
+        headers={
+            "X-Scribe-Proxy-Token": "test-proxy-token",
             "X-Forwarded-For": "203.0.113.9, 198.51.100.7",
             "X-Forwarded-Proto": "https",
         }
@@ -71,25 +118,51 @@ def test_forwarded_context_loopback_rightmost_valid_ip() -> None:
     assert forwarded_context(scope) == ("198.51.100.7", True)
 
 
-def test_forwarded_context_skips_invalid_entries_right_to_left() -> None:
-    scope = _scope(headers={"X-Forwarded-For": "garbage, 10.0.0.1, not-an-ip"})
+def test_forwarded_context_malformed_xff_skipped_right_to_left(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Malformed XFF entries are skipped; direct peer used if none valid."""
+    monkeypatch.setenv("SCRIBE_PROXY_TOKEN", "test-proxy-token")
+    get_settings.cache_clear()
+    scope = _scope(
+        headers={
+            "X-Scribe-Proxy-Token": "test-proxy-token",
+            "X-Forwarded-For": "garbage, 10.0.0.1, not-an-ip",
+        }
+    )
     assert forwarded_context(scope) == ("10.0.0.1", False)
 
 
-def test_forwarded_context_no_valid_entry_uses_peer() -> None:
-    scope = _scope(headers={"X-Forwarded-For": "garbage, ???"})
+def test_forwarded_context_malformed_xff_only_uses_direct_peer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When XFF contains only malformed entries, direct peer IP is used."""
+    monkeypatch.setenv("SCRIBE_PROXY_TOKEN", "test-proxy-token")
+    get_settings.cache_clear()
+    scope = _scope(
+        headers={
+            "X-Scribe-Proxy-Token": "test-proxy-token",
+            "X-Forwarded-For": "garbage, not-an-ip, also-bad",
+        }
+    )
     assert forwarded_context(scope) == ("127.0.0.1", False)
 
 
-def test_forwarded_context_non_loopback_ignores_forwarding_headers() -> None:
+def test_forwarded_context_canonicalizes_accepted_ip(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Accepted IPs are canonicalized via ipaddress."""
+    monkeypatch.setenv("SCRIBE_PROXY_TOKEN", "test-proxy-token")
+    get_settings.cache_clear()
     scope = _scope(
-        client=("203.0.113.5", 999),
         headers={
-            "X-Forwarded-For": "198.51.100.7",
-            "X-Forwarded-Proto": "https",
-        },
+            "X-Scribe-Proxy-Token": "test-proxy-token",
+            "X-Forwarded-For": "2001:db8:0:0:0:0:0:1",
+        }
     )
-    assert forwarded_context(scope) == ("203.0.113.5", False)
+    # ipaddress canonicalizes 2001:db8:0:0:0:0:0:1 to 2001:db8::1
+    result_ip, _ = forwarded_context(scope)
+    assert result_ip == "2001:db8::1"
 
 
 def test_forwarded_context_missing_peer_uses_unknown_key() -> None:
@@ -100,47 +173,6 @@ def test_forwarded_context_auto_scheme_follows_scope() -> None:
     assert forwarded_context(_scope(scheme="https"))[1] is True
     scope = _scope(headers={"X-Forwarded-Proto": "http"})
     assert forwarded_context(scope)[1] is False
-
-
-# --- LoginThrottle -----------------------------------------------------------
-
-
-def test_throttle_pair_blocks_sixth_failure() -> None:
-    throttle = LoginThrottle()
-    for _ in range(LoginThrottle.MAX_PAIR_FAILURES):
-        throttle.record_failure("1.2.3.4", "alice", now=100.0)
-    assert throttle.is_blocked("1.2.3.4", "alice", now=100.0)
-    assert not throttle.is_blocked("1.2.3.4", "bob", now=100.0)
-
-
-def test_throttle_window_slides() -> None:
-    throttle = LoginThrottle()
-    for _ in range(LoginThrottle.MAX_PAIR_FAILURES):
-        throttle.record_failure("1.2.3.4", "alice", now=100.0)
-    assert throttle.is_blocked("1.2.3.4", "alice", now=100.0 + 299.0)
-    assert not throttle.is_blocked("1.2.3.4", "alice", now=100.0 + 301.0)
-
-
-def test_throttle_ip_window_across_usernames() -> None:
-    throttle = LoginThrottle()
-    for index in range(LoginThrottle.MAX_IP_FAILURES):
-        throttle.record_failure("1.2.3.4", f"user{index}", now=100.0)
-    assert throttle.is_blocked("1.2.3.4", "fresh", now=100.0)
-    assert not throttle.is_blocked("5.6.7.8", "fresh", now=100.0)
-
-
-def test_throttle_success_clears_only_exact_pair() -> None:
-    throttle = LoginThrottle()
-    for _ in range(LoginThrottle.MAX_PAIR_FAILURES):
-        throttle.record_failure("1.2.3.4", "alice", now=100.0)
-    for _ in range(LoginThrottle.MAX_PAIR_FAILURES):
-        throttle.record_failure("1.2.3.4", "bob", now=100.0)
-    throttle.clear_pair("1.2.3.4", "alice")
-    # alice's pair counter is gone; bob's pair counter is untouched.
-    assert not throttle.is_blocked("1.2.3.4", "alice", now=100.0)
-    assert throttle.is_blocked("1.2.3.4", "bob", now=100.0)
-    # the shared IP counter still holds all 10 failures.
-    assert len(throttle._ip_failures["1.2.3.4"]) == 10
 
 
 # --- anonymous access --------------------------------------------------------
@@ -175,6 +207,24 @@ async def test_anonymous_semantic_check_401(anonymous_client: AsyncClient) -> No
 async def test_healthz_public(anonymous_client: AsyncClient) -> None:
     response = await anonymous_client.get("/api/healthz")
     assert response.status_code == 200
+    assert response.json() == {"status": "ok"}
+
+
+async def test_healthz_static_no_database_access(
+    engine: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Health is a static public liveness oracle: it must not open a database
+    session or expose DB status, so it stays 200 even if the DB layer fails."""
+    def _exploding_sessionmaker() -> Any:
+        raise AssertionError("healthz must not open a database session")
+
+    monkeypatch.setattr("scribe.app.get_sessionmaker", _exploding_sessionmaker)
+    app = create_app()
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
+        response = await client.get("/api/healthz")
+    assert response.status_code == 200
+    assert response.json() == {"status": "ok"}
 
 
 async def test_logout_public_without_session(anonymous_client: AsyncClient) -> None:
@@ -218,12 +268,94 @@ async def test_login_happy_path_sets_cookie(
     assert "Secure" not in set_cookie
 
 
+async def test_argon2_rehash_on_login_endpoint(
+    engine: Any, session: Any
+) -> None:
+    """Real POST /api/auth/login with low-cost TEST_PASSWORD_HASH rehashes to current parameters."""
+    from scribe.services.auth import needs_rehash
+
+    # Seed user with the low-cost test hash (t=1, m=8192).
+    await seed_auth_user(
+        db.get_sessionmaker(),
+        username=TEST_ADMIN_USERNAME,
+        password_hash=TEST_PASSWORD_HASH,
+        token="unused-login-token",
+    )
+
+    # Verify the test hash needs rehash.
+    assert needs_rehash(TEST_PASSWORD_HASH)
+
+    app = create_app()
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
+        response = await client.post(
+            "/api/auth/login",
+            headers=JSON_HEADERS,
+            json={"username": TEST_ADMIN_USERNAME, "password": TEST_PASSWORD},
+        )
+    assert response.status_code == 200
+
+    # Verify the persisted hash changed and no longer needs rehash.
+    user = await session.scalar(
+        select(User).where(User.username == TEST_ADMIN_USERNAME)
+    )
+    assert user is not None
+    assert user.password_hash != TEST_PASSWORD_HASH
+    assert not needs_rehash(user.password_hash)
+
+
+async def test_legacy_weak_password_rehash_on_login(
+    engine: Any, session: Any
+) -> None:
+    """Legacy weak password (valid under old rules, invalid under new) still logs in;
+    transparent rehash does not retroactively enforce new policy."""
+    from scribe.services.auth import ARGON2_HASHER, needs_rehash, verify_password
+
+    # Legacy weak password: 8 chars, one class (lowercase only).
+    # Valid under old rules, invalid under new rules (requires 12+ chars, 2+ classes).
+    legacy_weak_password = "abcd1234"
+
+    # Create old-parameter hash (t=2, m=19456) of the weak password.
+    old_hasher = ARGON2_HASHER.__class__(time_cost=2, memory_cost=19456, parallelism=1)
+    old_hash = old_hasher.hash(legacy_weak_password)
+
+    # Seed user with old-parameter hash of weak password.
+    await seed_auth_user(
+        db.get_sessionmaker(),
+        username=TEST_ADMIN_USERNAME,
+        password_hash=old_hash,
+        token="unused-login-token",
+    )
+
+    # Verify the old hash needs rehash.
+    assert needs_rehash(old_hash)
+
+    app = create_app()
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
+        response = await client.post(
+            "/api/auth/login",
+            headers=JSON_HEADERS,
+            json={"username": TEST_ADMIN_USERNAME, "password": legacy_weak_password},
+        )
+    assert response.status_code == 200
+
+    # Verify the persisted hash changed, no longer needs rehash, and still verifies.
+    user = await session.scalar(
+        select(User).where(User.username == TEST_ADMIN_USERNAME)
+    )
+    assert user is not None
+    assert user.password_hash != old_hash
+    assert not needs_rehash(user.password_hash)
+    assert verify_password(user.password_hash, legacy_weak_password)
+
+
 @pytest.mark.parametrize(
     ("mode", "base_url", "forwarded", "expect_secure"),
     [
         ("auto", "http://127.0.0.1", None, False),
         ("auto", "https://127.0.0.1", None, True),
-        ("auto", "http://127.0.0.1", "https", True),
+        ("auto", "http://127.0.0.1", "https", False),  # no token: XFP ignored
         ("always", "http://127.0.0.1", None, True),
         ("never", "http://127.0.0.1", None, False),
         ("never", "https://127.0.0.1", None, False),
@@ -258,6 +390,47 @@ async def test_cookie_secure_matrix(
             json={"username": TEST_ADMIN_USERNAME, "password": TEST_PASSWORD},
         )
     assert response.status_code == 200
+    set_cookie = response.headers["set-cookie"]
+    assert ("Secure" in set_cookie) is expect_secure
+
+
+@pytest.mark.parametrize(
+    ("mode", "base_url", "forwarded", "expect_secure"),
+    [
+        ("auto", "http://127.0.0.1", None, False),
+        ("auto", "https://127.0.0.1", None, True),
+        ("always", "http://127.0.0.1", None, True),
+        ("never", "http://127.0.0.1", None, False),
+    ],
+)
+async def test_cookie_deletion_secure_matrix(
+    engine: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    base_url: str,
+    forwarded: str | None,
+    expect_secure: bool,
+) -> None:
+    """Logout cookie deletion mirrors the computed secure attribute."""
+    monkeypatch.setenv("SCRIBE_COOKIE_SECURE", mode)
+    get_settings.cache_clear()
+    await seed_auth_user(
+        db.get_sessionmaker(),
+        username=TEST_ADMIN_USERNAME,
+        password_hash=TEST_PASSWORD_HASH,
+        token=TEST_SESSION_TOKEN,
+    )
+    app = create_app()
+    transport = ASGITransport(app=app)
+    headers = dict(JSON_HEADERS)
+    if forwarded is not None:
+        headers["X-Forwarded-Proto"] = forwarded
+    cookie_header = {"Cookie": f"{AUTH_COOKIE_NAME}={TEST_SESSION_TOKEN}"}
+    async with AsyncClient(
+        transport=transport, base_url=base_url, headers=cookie_header
+    ) as client:
+        response = await client.post("/api/auth/logout", headers=headers)
+    assert response.status_code == 204
     set_cookie = response.headers["set-cookie"]
     assert ("Secure" in set_cookie) is expect_secure
 
@@ -361,8 +534,6 @@ async def test_login_always_runs_one_verification_attempt(
         b'{"username": 1, "password": "y"}',
         b'{"username": "x", "password": 2}',
         b'{"username": "x"}',
-        b'{"username": "short7", "password": "abc1234"}',
-        b'{"username": "ctrl", "password": "bad\\u0001password"}',
     ],
 )
 async def test_login_invalid_payloads_sanitized_422(
@@ -446,10 +617,16 @@ async def test_logout_revokes_presented_session(client: AsyncClient) -> None:
 async def test_login_throttle_pair_and_ip_windows(
     engine: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    await seed_auth_user(
+        db.get_sessionmaker(),
+        username="alice",
+        password_hash=TEST_PASSWORD_HASH,
+        token="unused-login-token",
+    )
     app = create_app()
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
-        # 5 failures for one pair, 6th blocked even for unknown user.
+        # 5 failures for one pair, 6th blocked before verification.
         for _ in range(5):
             response = await client.post(
                 "/api/auth/login",
@@ -457,6 +634,7 @@ async def test_login_throttle_pair_and_ip_windows(
                 json={"username": "alice", "password": "wrong-password"},
             )
             assert response.status_code == 401
+        # 6th attempt with CORRECT password is blocked, proving throttle before verify.
         blocked = await client.post(
             "/api/auth/login",
             headers=JSON_HEADERS,
@@ -525,28 +703,128 @@ async def test_login_success_clears_exact_pair(
 async def test_login_throttle_uses_rightmost_xff(
     engine: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setenv("SCRIBE_PROXY_TOKEN", "test-proxy-token")
+    get_settings.cache_clear()
     app = create_app()
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
         for _ in range(5):
             await client.post(
                 "/api/auth/login",
-                headers={**JSON_HEADERS, "X-Forwarded-For": "203.0.113.9, 198.51.100.7"},
+                headers={
+                    **JSON_HEADERS,
+                    "X-Scribe-Proxy-Token": "test-proxy-token",
+                    "X-Forwarded-For": "203.0.113.9, 198.51.100.7",
+                },
                 json={"username": "alice", "password": "wrong-password"},
             )
         blocked = await client.post(
             "/api/auth/login",
-            headers={**JSON_HEADERS, "X-Forwarded-For": "203.0.113.9, 198.51.100.7"},
+            headers={
+                **JSON_HEADERS,
+                "X-Scribe-Proxy-Token": "test-proxy-token",
+                "X-Forwarded-For": "203.0.113.9, 198.51.100.7",
+            },
             json={"username": "alice", "password": "wrong-password"},
         )
         assert blocked.status_code == 429
         # different rightmost IP is a different bucket.
         other = await client.post(
             "/api/auth/login",
-            headers={**JSON_HEADERS, "X-Forwarded-For": "203.0.113.9, 198.51.100.8"},
+            headers={
+                **JSON_HEADERS,
+                "X-Scribe-Proxy-Token": "test-proxy-token",
+                "X-Forwarded-For": "203.0.113.9, 198.51.100.8",
+            },
             json={"username": "alice", "password": "wrong-password"},
         )
         assert other.status_code == 401
+
+
+async def test_login_throttle_persistence_across_app_recreation(
+    engine: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """After 5 same-pair failures through one app/client, a NEW create_app()
+    against the same engine/DB must still block the next same-pair attempt."""
+    app1 = create_app()
+    transport1 = ASGITransport(app=app1)
+    async with AsyncClient(transport=transport1, base_url="http://127.0.0.1") as client1:
+        for _ in range(5):
+            response = await client1.post(
+                "/api/auth/login",
+                headers=JSON_HEADERS,
+                json={"username": "alice", "password": "wrong-password"},
+            )
+            assert response.status_code == 401
+
+    # New app instance against the same engine/DB.
+    app2 = create_app()
+    transport2 = ASGITransport(app=app2)
+    async with AsyncClient(transport=transport2, base_url="http://127.0.0.1") as client2:
+        blocked = await client2.post(
+            "/api/auth/login",
+            headers=JSON_HEADERS,
+            json={"username": "alice", "password": "wrong-password"},
+        )
+        assert blocked.status_code == 429
+        assert blocked.json() == {"detail": {"code": "too_many_attempts"}}
+
+
+async def test_login_success_clears_pair_rows_not_deleted(
+    engine: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """After failures then success, exact pair rows still exist but have
+    pair_cleared_at non-null. Then another failure for the pair is 401."""
+    await seed_auth_user(
+        db.get_sessionmaker(),
+        username=TEST_ADMIN_USERNAME,
+        password_hash=TEST_PASSWORD_HASH,
+        token="unused-login-token",
+    )
+    app = create_app()
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
+        for _ in range(4):
+            await client.post(
+                "/api/auth/login",
+                headers=JSON_HEADERS,
+                json={"username": TEST_ADMIN_USERNAME, "password": "wrong-password"},
+            )
+        success = await client.post(
+            "/api/auth/login",
+            headers=JSON_HEADERS,
+            json={"username": TEST_ADMIN_USERNAME, "password": TEST_PASSWORD},
+        )
+        assert success.status_code == 200
+
+    # Direct DB query: exact pair rows still exist but pair_cleared_at is non-null.
+    async with db.get_sessionmaker()() as session:
+        rows = (
+            await session.execute(
+                select(AuthLoginFailure).where(
+                    AuthLoginFailure.ip == "127.0.0.1",
+                    AuthLoginFailure.username == TEST_ADMIN_USERNAME,
+                )
+            )
+        ).scalars().all()
+        assert len(rows) == 4
+        assert all(row.pair_cleared_at is not None for row in rows)
+
+    # Two subsequent failures for the pair are both 401 (not 429), proving logical clear.
+    # Without logical clear, the second subsequent attempt would be blocked 429.
+    async with AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
+        after1 = await client.post(
+            "/api/auth/login",
+            headers=JSON_HEADERS,
+            json={"username": TEST_ADMIN_USERNAME, "password": "wrong-password"},
+        )
+        assert after1.status_code == 401
+        after2 = await client.post(
+            "/api/auth/login",
+            headers=JSON_HEADERS,
+            json={"username": TEST_ADMIN_USERNAME, "password": "wrong-password"},
+        )
+        assert after2.status_code == 401
 
 
 # --- password change ---------------------------------------------------------
@@ -611,7 +889,7 @@ async def test_password_change_wrong_current_no_write(
 
 @pytest.mark.parametrize(
     "new_password",
-    ["short7", "bad\u0001password", "x" * 257],
+    ["short7", "bad\u0001password", "x" * 257, "abcd1234"],
 )
 async def test_password_change_invalid_new_password_422(
     client: AsyncClient, new_password: str
@@ -633,6 +911,120 @@ async def test_password_change_requires_auth(anonymous_client: AsyncClient) -> N
         json={"current_password": TEST_PASSWORD, "new_password": "new-password-456"},
     )
     assert response.status_code == 401
+
+
+async def test_password_change_unauthenticated_no_failure_row(
+    anonymous_client: AsyncClient, session: Any
+) -> None:
+    """Unauthenticated /api/auth/password does not create an auth_login_failures row."""
+    await anonymous_client.post(
+        "/api/auth/password",
+        headers=JSON_HEADERS,
+        json={"current_password": TEST_PASSWORD, "new_password": "new-password-456"},
+    )
+    count = await session.scalar(
+        select(func.count()).select_from(AuthLoginFailure)
+    )
+    assert count == 0
+
+
+async def test_password_change_invalid_new_no_failure_row(
+    client: AsyncClient, session: Any
+) -> None:
+    """Invalid NEW password response is 422 and does not create a failure row."""
+    response = await client.post(
+        "/api/auth/password",
+        headers=JSON_HEADERS,
+        json={"current_password": TEST_PASSWORD, "new_password": "short"},
+    )
+    assert response.status_code == 422
+    count = await session.scalar(
+        select(func.count()).select_from(AuthLoginFailure)
+    )
+    assert count == 0
+
+
+async def test_password_change_wrong_current_creates_durable_row(
+    client: AsyncClient, session: Any
+) -> None:
+    """Each wrong CURRENT password creates a durable row and returns fixed 401."""
+    response = await client.post(
+        "/api/auth/password",
+        headers=JSON_HEADERS,
+        json={"current_password": "wrong-current", "new_password": "new-password-456"},
+    )
+    assert response.status_code == 401
+    assert response.json() == {"detail": {"code": "invalid_current_password"}}
+    count = await session.scalar(
+        select(func.count()).select_from(AuthLoginFailure)
+    )
+    assert count == 1
+
+
+async def test_password_change_throttle_blocks_sixth(
+    client: AsyncClient, session: Any
+) -> None:
+    """After 5 wrong-current rows, the 6th attempt is fixed 429 before verification.
+    The 6th attempt uses the CORRECT current password; a 429 proves throttling
+    happens before password verification."""
+    for _ in range(5):
+        response = await client.post(
+            "/api/auth/password",
+            headers=JSON_HEADERS,
+            json={"current_password": "wrong-current", "new_password": "new-password-456"},
+        )
+        assert response.status_code == 401
+    # 6th attempt with CORRECT current password is blocked.
+    blocked = await client.post(
+        "/api/auth/password",
+        headers=JSON_HEADERS,
+        json={"current_password": TEST_PASSWORD, "new_password": "new-password-456"},
+    )
+    assert blocked.status_code == 429
+    assert blocked.json() == {"detail": {"code": "too_many_attempts"}}
+    # Password hash did not change and no success occurred.
+    admin = await session.scalar(
+        select(User).where(User.username == TEST_ADMIN_USERNAME)
+    )
+    assert admin is not None
+    assert admin.password_hash == TEST_PASSWORD_HASH
+
+
+async def test_password_change_success_clears_pair_allows_one_more(
+    client: AsyncClient, session: Any
+) -> None:
+    """After 4 wrong-current failures, a successful password change logically
+    clears exact pair rows, so two subsequent wrong-current attempts are both
+    401 rather than 429. Without logical clear, the second attempt starts at
+    count 5 and would be blocked 429."""
+    # 4 wrong-current failures.
+    for _ in range(4):
+        await client.post(
+            "/api/auth/password",
+            headers=JSON_HEADERS,
+            json={"current_password": "wrong-current", "new_password": "new-password-456"},
+        )
+    # Successful change.
+    success = await client.post(
+        "/api/auth/password",
+        headers=JSON_HEADERS,
+        json={"current_password": TEST_PASSWORD, "new_password": "new-password-789"},
+    )
+    assert success.status_code == 204
+    # Two subsequent wrong-current attempts are both 401, not 429.
+    # Without logical clear, the second would hit count 5 and be blocked 429.
+    after1 = await client.post(
+        "/api/auth/password",
+        headers=JSON_HEADERS,
+        json={"current_password": "wrong-current", "new_password": "new-password-456"},
+    )
+    assert after1.status_code == 401
+    after2 = await client.post(
+        "/api/auth/password",
+        headers=JSON_HEADERS,
+        json={"current_password": "wrong-current", "new_password": "new-password-456"},
+    )
+    assert after2.status_code == 401
 
 
 # --- admin policy ------------------------------------------------------------
@@ -832,3 +1224,38 @@ async def test_admin_parseable_schema_violation_422(client: AsyncClient) -> None
         json={"vad": {"pause_s": "abc"}},
     )
     assert response.status_code == 422
+
+
+async def test_cookie_deletion_mirrors_creation_attributes(
+    engine: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Logout deletion Set-Cookie mirrors path/httponly/samesite and secure semantics."""
+    await seed_auth_user(
+        db.get_sessionmaker(),
+        username=TEST_ADMIN_USERNAME,
+        password_hash=TEST_PASSWORD_HASH,
+        token="unused-login-token",
+    )
+    app = create_app()
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
+        # Login to get a session cookie.
+        login_response = await client.post(
+            "/api/auth/login",
+            headers=JSON_HEADERS,
+            json={"username": TEST_ADMIN_USERNAME, "password": TEST_PASSWORD},
+        )
+        assert login_response.status_code == 200
+        login_set_cookie = login_response.headers["set-cookie"]
+
+        # Logout to get deletion cookie.
+        logout_response = await client.post("/api/auth/logout", headers=JSON_HEADERS)
+        assert logout_response.status_code == 204
+        logout_set_cookie = logout_response.headers["set-cookie"]
+
+    # Verify deletion cookie mirrors creation attributes.
+    assert "Path=/" in logout_set_cookie
+    assert "HttpOnly" in logout_set_cookie
+    assert "SameSite=lax" in logout_set_cookie
+    # Secure attribute should match (both should have it or neither).
+    assert ("Secure" in login_set_cookie) == ("Secure" in logout_set_cookie)

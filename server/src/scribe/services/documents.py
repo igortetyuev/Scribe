@@ -46,6 +46,8 @@ from scribe.models import (
 from scribe.semantic import notify as semantic_notify
 from scribe.semantic.outbox import mark_document_dirty
 from scribe.services import folders as folders_service
+from scribe.services.costs import CostLimiter
+from scribe.services.costs import cost_limiter as _default_cost_limiter
 from scribe.text import contains_surrogate
 
 logger = logging.getLogger(__name__)
@@ -1039,6 +1041,8 @@ async def apply_manual_op(
     payload: ManualOpRequest,
     *,
     enqueue_trigger: bool = False,
+    actor_user_id: int | None = None,
+    cost_limiter: CostLimiter | None = None,
 ) -> Version:
     request = payload.root
     doc = await get_document(session, doc_id)
@@ -1052,6 +1056,13 @@ async def apply_manual_op(
     else:
         operation = DeleteOp(id=request.id)
     new_blocks = apply_ops(old_blocks, [operation])
+
+    trigger_needed = enqueue_trigger and export_markdown(old_blocks) != export_markdown(new_blocks)
+    if trigger_needed:
+        effective_user_id = actor_user_id if actor_user_id is not None else (doc.owner_id or 0)
+        active_limiter = cost_limiter if cost_limiter is not None else _default_cost_limiter
+        active_limiter.admit_llm(effective_user_id, units=1)
+
     summary = summarize_manual_ops([operation])
     utterance = await _create_utterance(
         session,
@@ -1060,7 +1071,7 @@ async def apply_manual_op(
         status="pending",
         text=summary,
     )
-    if enqueue_trigger and export_markdown(old_blocks) != export_markdown(new_blocks):
+    if trigger_needed:
         await _create_manual_trigger(session, doc_id, utterance)
     return await commit_version(
         session,
@@ -1079,6 +1090,8 @@ async def update_document_content(
     base_version_id: int,
     *,
     enqueue_trigger: bool = False,
+    actor_user_id: int | None = None,
+    cost_limiter: CostLimiter | None = None,
 ) -> Version:
     doc = await get_document(session, doc_id)
     head = await _get_head_version(session, doc)
@@ -1093,6 +1106,12 @@ async def update_document_content(
             raise
         raise _text_validation_error(exc) from exc
 
+    trigger_needed = enqueue_trigger and export_markdown(old_blocks) != export_markdown(new_blocks)
+    if trigger_needed:
+        effective_user_id = actor_user_id if actor_user_id is not None else (doc.owner_id or 0)
+        active_limiter = cost_limiter if cost_limiter is not None else _default_cost_limiter
+        active_limiter.admit_llm(effective_user_id, units=1)
+
     summary = summarize_manual_ops(derived_ops)
     utterance = await _create_utterance(
         session,
@@ -1101,7 +1120,7 @@ async def update_document_content(
         status="pending",
         text=summary,
     )
-    if enqueue_trigger and export_markdown(old_blocks) != export_markdown(new_blocks):
+    if trigger_needed:
         await _create_manual_trigger(session, doc_id, utterance)
     return await commit_version(
         session,
@@ -1133,12 +1152,19 @@ async def restore_document_version(
     doc_id: int,
     version_id: int,
     base_version_id: int | None,
+    *,
+    actor_user_id: int | None = None,
+    cost_limiter: CostLimiter | None = None,
 ) -> Version:
     doc = await get_document(session, doc_id)
     selected = await get_document_version(session, doc_id, version_id)
     expected_head = base_version_id if base_version_id is not None else doc.head_version_id
     if base_version_id is not None and doc.head_version_id != base_version_id:
         raise HeadMovedError
+
+    effective_user_id = actor_user_id if actor_user_id is not None else (doc.owner_id or 0)
+    active_limiter = cost_limiter if cost_limiter is not None else _default_cost_limiter
+    active_limiter.admit_llm(effective_user_id, units=1)
 
     content = version_out(selected).content
     utterance = await _create_utterance(

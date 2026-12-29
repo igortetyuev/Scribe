@@ -9,6 +9,7 @@ from typing import Any, Literal
 
 import httpx
 
+from scribe.egress import EGRESS_BLOCKED_CODE, EgressBlockedError, assert_egress_allowed
 from scribe.semantic.errors import SemanticError
 from scribe.services.settings import (
     SEMANTIC_EMBEDDING_SUFFIXES,
@@ -154,12 +155,17 @@ class EmbeddingClient:
         return headers
 
     async def _post_json(self, path: str, body: dict[str, Any]) -> Any:
+        try:
+            await assert_egress_allowed(self._base_url)
+        except EgressBlockedError:
+            raise SemanticError(EGRESS_BLOCKED_CODE) from None
         url = f"{self._base_url}{path}"
         try:
             async with (
                 httpx.AsyncClient(
                     timeout=self._timeout(),
                     transport=self._transport,
+                    follow_redirects=False,
                 ) as http,
                 http.stream(
                     "POST",

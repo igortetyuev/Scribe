@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections import deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol, cast
@@ -34,6 +35,8 @@ from scribe.semantic.errors import SemanticError
 from scribe.semantic.retrieval import retrieve_reference_context
 from scribe.services import documents as documents_service
 from scribe.services import settings as settings_service
+from scribe.services.costs import CostLimiter, QuotaExceededError
+from scribe.services.costs import cost_limiter as _default_cost_limiter
 from scribe.services.events import (
     Event,
     Hub,
@@ -56,6 +59,7 @@ from scribe.services.settings import (
 logger = logging.getLogger(__name__)
 
 MAX_ERROR_DETAIL_CHARS = 500
+MAX_ACTIVE_DOCUMENT_WORKERS = 4
 
 
 class UtteranceStateError(ValueError):
@@ -297,6 +301,7 @@ class WorkerManager:
         lease_poll_interval: float = 0.1,
         failure_backoff_initial: float = 0.5,
         failure_backoff_max: float = 30.0,
+        cost_limiter: CostLimiter | None = None,
     ) -> None:
         self._sessionmaker = sessionmaker
         self.hub = hub if hub is not None else default_hub
@@ -317,10 +322,13 @@ class WorkerManager:
         self.failure_backoff_max = max(
             self.failure_backoff_initial, failure_backoff_max
         )
+        self._cost_limiter = cost_limiter if cost_limiter is not None else _default_cost_limiter
         self._workers: dict[int, asyncio.Task[None]] = {}
         self._wake_events: dict[int, asyncio.Event] = {}
         self._recovery_tasks: dict[int, asyncio.Task[None]] = {}
         self._failure_counts: dict[int, int] = {}
+        self._queued_documents: deque[int] = deque()
+        self._queued_document_set: set[int] = set()
         self._started = False
         self._stopping = False
 
@@ -347,6 +355,33 @@ class WorkerManager:
         self._recovery_tasks.pop(doc_id, None)
         task.cancel()
 
+    def _enqueue_document(self, doc_id: int) -> None:
+        if doc_id not in self._queued_document_set:
+            self._queued_documents.append(doc_id)
+            self._queued_document_set.add(doc_id)
+
+    def _start_worker_now(self, doc_id: int) -> None:
+        event = self._wake_events.setdefault(doc_id, asyncio.Event())
+        event.clear()
+        task = asyncio.create_task(
+            self._worker_loop(doc_id), name=f"scribe-worker-{doc_id}"
+        )
+        self._workers[doc_id] = task
+        logger.info("worker_started doc_id=%s", doc_id)
+
+    def _promote_workers(self) -> None:
+        if self._stopping or not self._started:
+            return
+        while (
+            self._queued_documents
+            and len(self.active_worker_documents()) < MAX_ACTIVE_DOCUMENT_WORKERS
+        ):
+            doc_id = self._queued_documents.popleft()
+            self._queued_document_set.discard(doc_id)
+            existing = self._workers.get(doc_id)
+            if existing is None or existing.done():
+                self._start_worker_now(doc_id)
+
     def start_worker(self, doc_id: int) -> None:
         if self._stopping:
             return
@@ -356,13 +391,8 @@ class WorkerManager:
             self.wake(doc_id)
             return
         self._started = True
-        event = self._wake_events.setdefault(doc_id, asyncio.Event())
-        event.clear()
-        task = asyncio.create_task(
-            self._worker_loop(doc_id), name=f"scribe-worker-{doc_id}"
-        )
-        self._workers[doc_id] = task
-        logger.info("worker_started doc_id=%s", doc_id)
+        self._enqueue_document(doc_id)
+        self._promote_workers()
 
     def wake(self, doc_id: int) -> None:
         if self._stopping:
@@ -372,7 +402,9 @@ class WorkerManager:
             event.set()
             return
         if self._started:
-            self.start_worker(doc_id)
+            self._cancel_pending_recovery(doc_id)
+            self._enqueue_document(doc_id)
+            self._promote_workers()
 
     async def startup(self) -> list[int]:
         self._stopping = False
@@ -400,6 +432,8 @@ class WorkerManager:
         self._wake_events.clear()
         self._recovery_tasks.clear()
         self._failure_counts.clear()
+        self._queued_documents.clear()
+        self._queued_document_set.clear()
         logger.info(
             "workers_shutdown count=%s restarts=%s",
             len(tasks),
@@ -542,7 +576,9 @@ class WorkerManager:
                 event = self._wake_events.get(doc_id)
                 if event is None:
                     return
-                await event.wait()
+                if event.is_set():
+                    continue
+                return
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -556,6 +592,7 @@ class WorkerManager:
                 self._wake_events.pop(doc_id, None)
             if failed and not self._stopping:
                 self._schedule_recovery(doc_id)
+            self._promote_workers()
 
     async def process_next(self, doc_id: int) -> bool:
         sessions = self._sessions()
@@ -658,21 +695,22 @@ class WorkerManager:
         settings: LlmSettings,
         title: str | None,
     ) -> EditorOutcome:
-        if self._manual_transfer is not None:
-            return await self._manual_transfer.transfer(
-                blocks, hunks, settings, title=title
-            )
-        sessions = self._sessions()
-        snapshot_base_url = settings.base_url
-
-        async def _resolve_credentials() -> LlmCredentials:
-            async with sessions() as session:
-                return await settings_service.resolve_llm_credentials(
-                    session, expected_base_url=snapshot_base_url
+        async with self._cost_limiter.llm_operation():
+            if self._manual_transfer is not None:
+                return await self._manual_transfer.transfer(
+                    blocks, hunks, settings, title=title
                 )
+            sessions = self._sessions()
+            snapshot_base_url = settings.base_url
 
-        transfer = ManualEditTransfer(credentials_resolver=_resolve_credentials)
-        return await transfer.transfer(blocks, hunks, settings, title=title)
+            async def _resolve_credentials() -> LlmCredentials:
+                async with sessions() as session:
+                    return await settings_service.resolve_llm_credentials(
+                        session, expected_base_url=snapshot_base_url
+                    )
+
+            transfer = ManualEditTransfer(credentials_resolver=_resolve_credentials)
+            return await transfer.transfer(blocks, hunks, settings, title=title)
 
     async def _run_propagation(
         self,
@@ -681,35 +719,37 @@ class WorkerManager:
         settings: LlmSettings,
         title: str | None,
     ) -> EditorOutcome:
-        if self._manual_propagation is not None:
-            return await self._manual_propagation.propagate(
-                blocks, hunks, settings, title=title
-            )
-        sessions = self._sessions()
-        snapshot_base_url = settings.base_url
-
-        async def _resolve_credentials() -> LlmCredentials:
-            async with sessions() as session:
-                return await settings_service.resolve_llm_credentials(
-                    session, expected_base_url=snapshot_base_url
+        async with self._cost_limiter.llm_operation():
+            if self._manual_propagation is not None:
+                return await self._manual_propagation.propagate(
+                    blocks, hunks, settings, title=title
                 )
+            sessions = self._sessions()
+            snapshot_base_url = settings.base_url
 
-        propagator = ManualEditPropagator(credentials_resolver=_resolve_credentials)
-        return await propagator.propagate(blocks, hunks, settings, title=title)
+            async def _resolve_credentials() -> LlmCredentials:
+                async with sessions() as session:
+                    return await settings_service.resolve_llm_credentials(
+                        session, expected_base_url=snapshot_base_url
+                    )
+
+            propagator = ManualEditPropagator(credentials_resolver=_resolve_credentials)
+            return await propagator.propagate(blocks, hunks, settings, title=title)
 
     async def _run_llm(
         self, blocks: Sequence[Block], context: _WorkerContext
     ) -> EditorOutcome:
-        if context.kind == "proofread":
-            return await self._run_proofreader(blocks, context)
-        return await self._run_editor(
-            blocks,
-            context.replica,
-            context.recent,
-            context.settings,
-            title=context.title,
-            reference_context=context.reference_context,
-        )
+        async with self._cost_limiter.llm_operation():
+            if context.kind == "proofread":
+                return await self._run_proofreader(blocks, context)
+            return await self._run_editor(
+                blocks,
+                context.replica,
+                context.recent,
+                context.settings,
+                title=context.title,
+                reference_context=context.reference_context,
+            )
 
     @staticmethod
     def _retrieval_configured(semantic: SemanticSettings) -> bool:
@@ -2093,12 +2133,13 @@ async def retry_failed_utterance(
     *,
     manager: WorkerManager | None = None,
     wake: bool = True,
+    actor_user_id: int | None = None,
 ) -> Utterance:
     """Move one failed utterance back to pending, broadcast, and optionally wake."""
-    doc_exists = await session.scalar(
-        select(Document.id).where(Document.id == doc_id)
+    doc = await session.scalar(
+        select(Document).where(Document.id == doc_id)
     )
-    if doc_exists is None:
+    if doc is None:
         raise documents_service.DocumentNotFoundError(doc_id)
     utterance = await session.scalar(
         select(Utterance).where(
@@ -2113,6 +2154,42 @@ async def retry_failed_utterance(
     if utterance.status != "failed":
         raise UtteranceStateError("utterance_not_failed")
 
+    # Charge quota before mutating the failed row back to pending.
+    active_manager = manager if manager is not None else worker_manager
+    limiter = active_manager._cost_limiter
+    charged_user_id = _resolve_charged_user_id(actor_user_id, doc.owner_id)
+
+    if utterance.kind in ("speech", "proofread", "manual", "manual_trigger", "restore"):
+        limiter.admit_llm(charged_user_id, 1)
+    elif utterance.kind == "reprocess":
+        # Count replayable rows before this utterance's seq.
+        replayable_count = await session.scalar(
+            select(func.count())
+            .select_from(Utterance)
+            .where(
+                Utterance.document_id == doc_id,
+                Utterance.seq < utterance.seq,
+                or_(
+                    and_(
+                        Utterance.kind == "speech",
+                        Utterance.text != "",
+                        Utterance.status.in_(("applied", "noop", "failed")),
+                    ),
+                    and_(
+                        Utterance.kind.in_(("manual", "restore")),
+                        Utterance.status == "applied",
+                    ),
+                    and_(
+                        Utterance.kind == "manual_trigger",
+                        Utterance.status.in_(("applied", "noop", "failed")),
+                    ),
+                ),
+            )
+        )
+        if replayable_count and replayable_count > 0:
+            limiter.admit_llm(charged_user_id, int(replayable_count))
+    # Other kinds: charge nothing.
+
     utterance.status = "pending"
     utterance.error_code = None
     utterance.error_detail = None
@@ -2123,7 +2200,6 @@ async def retry_failed_utterance(
     event = utterance_event(utterance, edits)
     await session.commit()
 
-    active_manager = manager if manager is not None else worker_manager
     active_manager.hub.publish(doc_id, event)
     logger.info(
         "utterance_retried doc_id=%s utterance_id=%s", doc_id, utterance_id
@@ -2135,7 +2211,7 @@ async def retry_failed_utterance(
 
 async def _prepare_proofread(
     session: AsyncSession, doc_id: int
-) -> tuple[int, list[Block], EffectiveSettings]:
+) -> tuple[int, list[Block], EffectiveSettings, int | None]:
     """Allocate a sequence, read the head and effective settings in one transaction."""
     seq = await documents_service.allocate_utterance_seq(session, doc_id)
     doc = await documents_service.get_document(session, doc_id)
@@ -2145,7 +2221,7 @@ async def _prepare_proofread(
         if head is not None and head.document_id == doc_id:
             blocks = documents_service.parse_blocks(head.content)
     effective = await settings_service.get_effective_settings(session)
-    return seq, blocks, effective
+    return seq, blocks, effective, doc.owner_id
 
 
 def _proofread_document_error(
@@ -2220,14 +2296,22 @@ async def enqueue_text_utterance(
     manager: WorkerManager | None = None,
     hub: Hub | None = None,
     wake: bool = True,
+    actor_user_id: int | None = None,
 ) -> Utterance:
     """Create one pending typed utterance, broadcast, and optionally wake."""
-    doc_exists = await session.scalar(
-        select(Document.id).where(Document.id == doc_id)
+    doc = await session.scalar(
+        select(Document).where(Document.id == doc_id)
     )
-    if doc_exists is None:
+    if doc is None:
         raise documents_service.DocumentNotFoundError(doc_id)
     clean_text = documents_service.validate_utterance_text(text)
+
+    # Charge quota before allocating/creating the utterance row.
+    active_manager = manager if manager is not None else worker_manager
+    limiter = active_manager._cost_limiter
+    charged_user_id = _resolve_charged_user_id(actor_user_id, doc.owner_id)
+    limiter.admit_llm(charged_user_id, 1)
+
     seq = await documents_service.allocate_utterance_seq(session, doc_id)
     now = utcnow()
     utterance = Utterance(
@@ -2246,7 +2330,6 @@ async def enqueue_text_utterance(
         await session.rollback()
         raise
     event = utterance_event(utterance, [])
-    active_manager = manager if manager is not None else worker_manager
     active_hub = hub if hub is not None else active_manager.hub
     active_hub.publish(doc_id, event)
     logger.info(
@@ -2267,10 +2350,11 @@ async def enqueue_proofread(
     manager: WorkerManager | None = None,
     hub: Hub | None = None,
     wake: bool = True,
+    actor_user_id: int | None = None,
 ) -> Utterance:
     """Create one pending manual proofread utterance, broadcast, and optionally wake."""
     try:
-        seq, blocks, effective = await _prepare_proofread(session, doc_id)
+        seq, blocks, effective, owner_id = await _prepare_proofread(session, doc_id)
     except Exception:
         await session.rollback()
         raise
@@ -2283,6 +2367,17 @@ async def enqueue_proofread(
     if await _has_in_flight_proofread(session, doc_id):
         await session.rollback()
         raise UtteranceStateError("proofread_in_progress")
+
+    # Charge quota after validation passes but before adding the utterance row.
+    active_manager = manager if manager is not None else worker_manager
+    limiter = active_manager._cost_limiter
+    charged_user_id = _resolve_charged_user_id(actor_user_id, owner_id)
+    try:
+        limiter.admit_llm(charged_user_id, 1)
+    except QuotaExceededError:
+        await session.rollback()
+        raise
+
     utterance = Utterance(
         document_id=doc_id,
         seq=seq,
@@ -2298,7 +2393,6 @@ async def enqueue_proofread(
         await session.rollback()
         raise
     event = utterance_event(utterance, [])
-    active_manager = manager if manager is not None else worker_manager
     active_hub = hub if hub is not None else active_manager.hub
     active_hub.publish(doc_id, event)
     logger.info(
@@ -2320,7 +2414,7 @@ async def enqueue_auto_proofread(
 ) -> str:
     """Create an automatic proofread row or return a log-only skip reason."""
     try:
-        seq, blocks, effective = await _prepare_proofread(session, doc_id)
+        seq, blocks, effective, owner_id = await _prepare_proofread(session, doc_id)
     except documents_service.DocumentNotFoundError:
         return await _auto_proofread_skip(
             session, doc_id, "document_not_found"
@@ -2341,6 +2435,14 @@ async def enqueue_auto_proofread(
         return await _auto_proofread_skip(session, doc_id, validation)
     if not effective.llm_key.configured or not effective.llm_key.origin_matches:
         return await _auto_proofread_skip(session, doc_id, "llm_key_missing")
+
+    # Charge quota to document owner fallback only after all skip checks pass.
+    active_manager = worker_manager
+    limiter = active_manager._cost_limiter
+    charged_user_id = _resolve_charged_user_id(None, owner_id)
+    if not limiter.try_admit_llm(charged_user_id, 1):
+        return await _auto_proofread_skip(session, doc_id, "quota_exceeded")
+
     utterance = Utterance(
         document_id=doc_id,
         seq=seq,
@@ -2356,7 +2458,6 @@ async def enqueue_auto_proofread(
         await session.rollback()
         raise
     event = utterance_event(utterance, [])
-    active_manager = worker_manager
     active_hub = hub if hub is not None else active_manager.hub
     active_hub.publish(doc_id, event)
     logger.info(
@@ -2376,12 +2477,13 @@ async def enqueue_reprocess(
     manager: WorkerManager | None = None,
     hub: Hub | None = None,
     wake: bool = True,
+    actor_user_id: int | None = None,
 ) -> Utterance:
     """Create one pending reprocess utterance, broadcast, and optionally wake."""
-    doc_exists = await session.scalar(
-        select(Document.id).where(Document.id == doc_id)
+    doc = await session.scalar(
+        select(Document).where(Document.id == doc_id)
     )
-    if doc_exists is None:
+    if doc is None:
         raise documents_service.DocumentNotFoundError(doc_id)
     busy = await session.scalar(
         select(Utterance.id)
@@ -2394,10 +2496,19 @@ async def enqueue_reprocess(
     if busy is not None:
         await session.rollback()
         raise UtteranceStateError("document_busy")
-    replayable = await session.scalar(
-        select(Utterance.id)
+
+    # Allocate the reprocess seq before counting so the document row update
+    # serializes admission in the same transaction.
+    seq = await documents_service.allocate_utterance_seq(session, doc_id)
+
+    # Count replayable rows with Utterance.seq < allocated_seq using the same
+    # predicate as _load_reprocess_rows.
+    replayable_count = await session.scalar(
+        select(func.count())
+        .select_from(Utterance)
         .where(
             Utterance.document_id == doc_id,
+            Utterance.seq < seq,
             or_(
                 and_(
                     Utterance.kind == "speech",
@@ -2414,14 +2525,23 @@ async def enqueue_reprocess(
                 ),
             ),
         )
-        .limit(1)
     )
-    if replayable is None:
+    if not replayable_count or replayable_count == 0:
         await session.rollback()
         raise documents_service.DocumentValidationError(
             "nothing_to_reprocess"
         )
-    seq = await documents_service.allocate_utterance_seq(session, doc_id)
+
+    # Charge count units (not merely 1) before creating the reprocess row.
+    active_manager = manager if manager is not None else worker_manager
+    limiter = active_manager._cost_limiter
+    charged_user_id = _resolve_charged_user_id(actor_user_id, doc.owner_id)
+    try:
+        limiter.admit_llm(charged_user_id, int(replayable_count))
+    except QuotaExceededError:
+        await session.rollback()
+        raise
+
     utterance = Utterance(
         document_id=doc_id,
         seq=seq,
@@ -2437,7 +2557,6 @@ async def enqueue_reprocess(
         await session.rollback()
         raise
     event = utterance_event(utterance, [])
-    active_manager = manager if manager is not None else worker_manager
     active_hub = hub if hub is not None else active_manager.hub
     active_hub.publish(doc_id, event)
     logger.info(
@@ -2455,7 +2574,21 @@ def wake_document(doc_id: int, *, manager: WorkerManager | None = None) -> None:
     active_manager.wake(doc_id)
 
 
+def _resolve_charged_user_id(actor_user_id: int | None, owner_id: int | None) -> int:
+    """Resolve the effective charged user id for quota admission.
+
+    Returns actor_user_id when provided, otherwise owner_id, otherwise 0 for
+    legacy ownerless rows. Never leaks user ids in errors/logs.
+    """
+    if actor_user_id is not None:
+        return actor_user_id
+    if owner_id is not None:
+        return owner_id
+    return 0
+
+
 __all__ = [
+    "MAX_ACTIVE_DOCUMENT_WORKERS",
     "MAX_ERROR_DETAIL_CHARS",
     "EditorProtocol",
     "ManualPropagationProtocol",

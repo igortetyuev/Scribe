@@ -230,7 +230,10 @@ trap cleanup_local EXIT
 
 sed -e "s|__TRUSTED_SUBNETS__|${TRUSTED_SUBNETS}|g" \
     "$DEPLOY_DIR/scribe.caddy" > "$TMP_DIR/scribe.caddy"
-if grep -Eq '__[A-Z0-9_]+__' "$TMP_DIR/scribe.caddy"; then
+# __SCRIBE_PROXY_TOKEN__ is substituted server-side only; every other
+# placeholder must already be resolved here.
+if grep -Eo '__[A-Z0-9_]+__' "$TMP_DIR/scribe.caddy" \
+    | grep -vx '__SCRIBE_PROXY_TOKEN__' | grep -q .; then
     fail "unreplaced placeholder in rendered scribe.caddy"
 fi
 sed -e "s|__SCRIBE_DEST__|${DEST}|g" \
@@ -410,6 +413,121 @@ fi
 # install the route fragment, and optionally remove a configured legacy snippet.
 # Validation failure restores all mutated files.
 sudo -n test -f "$CADDYFILE" || fail "/etc/caddy/Caddyfile is missing"
+
+# Determine the strictest group ownership compatible with the Caddy service
+# for the secret-bearing route file before mutating any Caddy files: the
+# service group when set, the service user's primary group otherwise, and
+# root when the service runs as root or unspecified.
+CADDY_SVC_USER="$(systemctl show caddy.service -p User --value 2>/dev/null || true)"
+CADDY_SVC_GROUP="$(systemctl show caddy.service -p Group --value 2>/dev/null || true)"
+if [ -z "$CADDY_SVC_USER" ] || [ "$CADDY_SVC_USER" = "root" ]; then
+    ROUTE_GROUP="root"
+elif [ -n "$CADDY_SVC_GROUP" ]; then
+    ROUTE_GROUP="$CADDY_SVC_GROUP"
+else
+    ROUTE_GROUP="$(id -gn "$CADDY_SVC_USER" 2>/dev/null || true)"
+fi
+[ -n "$ROUTE_GROUP" ] \
+    || fail "cannot determine the Caddy service group for the secret-bearing route file"
+case "$ROUTE_GROUP" in
+    *[!A-Za-z0-9._-]*)
+        fail "Caddy service group name has unsupported characters; refusing to install the secret-bearing route file"
+        ;;
+esac
+getent group "$ROUTE_GROUP" >/dev/null 2>&1 \
+    || fail "Caddy service group does not exist; cannot install the secret-bearing route file"
+
+# Generate/migrate SCRIBE_PROXY_TOKEN in /etc/scribe/.env exactly once,
+# validate its format, and substitute it into the staged route. The token is
+# never printed, never passed in argv, and never written to logs.
+sudo -n "$PYTHON_BIN" - /etc/scribe/.env "$STAGE_DIR/scribe.caddy" <<'PROXY_TOKEN_PY'
+import os
+import re
+import secrets
+import sys
+from pathlib import Path
+
+KEY = "SCRIBE_PROXY_TOKEN"
+TOKEN_RE = re.compile(r"[A-Za-z0-9._~-]{32,128}")
+PLACEHOLDER_RE = re.compile(r"__[A-Z0-9_]+__")
+PROXY_PLACEHOLDER = "__SCRIBE_PROXY_TOKEN__"
+
+
+def fail(message: str) -> None:
+    print(f"ERROR: {message}", file=sys.stderr)
+    raise SystemExit(1)
+
+
+def unquote(raw: str) -> str:
+    if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in "\"'":
+        return raw[1:-1]
+    return raw
+
+
+def effective_token(text: str) -> str:
+    # The last assignment wins, matching shell/systemd env semantics —
+    # including an empty last assignment, which means effectively no token.
+    value = ""
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith(KEY + "="):
+            value = unquote(stripped[len(KEY) + 1:].strip())
+    return value
+
+
+env_path = Path(sys.argv[1])
+route_path = Path(sys.argv[2])
+
+text = env_path.read_text()
+token = effective_token(text)
+if not token:
+    # Exactly-once migration for legacy env files: generate one token and
+    # normalize all assignment lines to it (or append the key), so duplicate
+    # assignments cannot diverge between backend and Caddy; every other line
+    # is preserved byte-for-byte.
+    token = secrets.token_hex(32)
+    out = []
+    saw_key = False
+    for line in text.splitlines(keepends=True):
+        stripped = line.strip()
+        if stripped.startswith(KEY + "="):
+            saw_key = True
+            out.append(f"{KEY}={token}\n")
+        else:
+            out.append(line)
+    if not saw_key:
+        if text and not text.endswith("\n"):
+            out.append("\n")
+        out.append(f"{KEY}={token}\n")
+    env_path.write_text("".join(out))
+    print("proxy token: generated once in /etc/scribe/.env (not shown)")
+
+if not TOKEN_RE.fullmatch(token):
+    fail(
+        "SCRIBE_PROXY_TOKEN in /etc/scribe/.env has an unsupported format; "
+        "use 32-128 characters from the set [A-Za-z0-9._~-]. "
+        "Fix the file as root; the token is never printed."
+    )
+
+content = route_path.read_text()
+others = [m for m in PLACEHOLDER_RE.findall(content) if m != PROXY_PLACEHOLDER]
+if others:
+    fail("unreplaced placeholder in rendered scribe.caddy before proxy token substitution")
+if PROXY_PLACEHOLDER not in content:
+    fail("proxy token placeholder missing in rendered scribe.caddy")
+content = content.replace(PROXY_PLACEHOLDER, token)
+# No template placeholder may survive substitution; excise the token itself
+# first so a token containing uppercase/underscore runs is not misfound.
+survivors = PLACEHOLDER_RE.findall(content.replace(token, ""))
+if survivors:
+    fail("unreplaced placeholder survived proxy token substitution in rendered scribe.caddy")
+# Tighten permissions before writing the secret so the token never exists in
+# a world-readable file.
+os.chmod(route_path, 0o600)
+route_path.write_text(content)
+print("proxy token: injected into the staged Caddy route (not shown)")
+PROXY_TOKEN_PY
+
 sudo -n cat "$CADDYFILE" > "$STAGE_DIR/Caddyfile.bak"
 if sudo -n test -f "$ROUTE_FILE"; then
     ROUTE_FILE_EXISTED=1
@@ -589,14 +707,37 @@ CADDY_DIRTY=1
 if ! cmp -s "$STAGE_DIR/Caddyfile.orig" "$STAGE_DIR/Caddyfile.new"; then
     sudo -n tee "$CADDYFILE" < "$STAGE_DIR/Caddyfile.new" >/dev/null
 fi
-sudo -n install -m 644 "$STAGE_DIR/scribe.caddy" "$ROUTE_FILE"
+# The route file carries the proxy token: install it not world-readable,
+# owned root:<effective-caddy-group> so only root and the Caddy service can read it.
+sudo -n install -m 0640 -o root -g "$ROUTE_GROUP" "$STAGE_DIR/scribe.caddy" "$ROUTE_FILE"
 if [ -n "$LEGACY_SNIPPET" ]; then
     sudo -n rm -f "$LEGACY_SNIPPET"
 fi
 
 if ! sudo -n "$CADDY_BIN" validate --config "$CADDYFILE" --adapter caddyfile >"$STAGE_DIR/caddy-validate.log" 2>&1; then
     echo "ERROR: Caddy configuration validation failed; restoring previous configuration" >&2
-    cat "$STAGE_DIR/caddy-validate.log" >&2 || true
+    # Print the validation log only after redacting the exact proxy token;
+    # raw validation output may otherwise echo the secret-bearing route.
+    sudo -n "$PYTHON_BIN" - /etc/scribe/.env "$STAGE_DIR/caddy-validate.log" <<'REDACT_PY' || true
+import sys
+from pathlib import Path
+
+KEY = "SCRIBE_PROXY_TOKEN"
+env_text = Path(sys.argv[1]).read_text()
+token = ""
+for line in env_text.splitlines():
+    stripped = line.strip()
+    if stripped.startswith(KEY + "="):
+        # The last assignment wins — the same token view the backend sees.
+        raw = stripped[len(KEY) + 1:].strip()
+        if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in "\"'":
+            raw = raw[1:-1]
+        token = raw
+log_text = Path(sys.argv[2]).read_text(errors="replace")
+if token:
+    log_text = log_text.replace(token, "[redacted]")
+sys.stderr.write(log_text)
+REDACT_PY
     rollback_caddy
     exit 1
 fi
@@ -618,7 +759,7 @@ health_ok=0
 attempt=0
 while [ "$attempt" -lt 30 ]; do
     if HEALTH_BODY="$(curl -fsS --max-time 2 http://127.0.0.1:8765/api/healthz 2>/dev/null)"; then
-        if printf '%s' "$HEALTH_BODY" | grep -Eq '"db"[[:space:]]*:[[:space:]]*"ok"'; then
+        if printf '%s' "$HEALTH_BODY" | grep -Eq '"status"[[:space:]]*:[[:space:]]*"ok"'; then
             health_ok=1
             break
         fi
@@ -627,7 +768,7 @@ while [ "$attempt" -lt 30 ]; do
     sleep 1
 done
 if [ "$health_ok" -ne 1 ]; then
-    fail "local backend health check did not return db ok"
+    fail "local backend health check did not return status ok"
 fi
 echo "scribe.service: active"
 echo "health: ok"

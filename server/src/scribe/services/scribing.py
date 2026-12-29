@@ -18,7 +18,6 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from functools import partial
 from typing import Any, Protocol, cast
-from urllib.parse import urlsplit
 
 from sqlalchemy import CursorResult, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -26,12 +25,15 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from scribe.config import get_settings
 from scribe.db import get_sessionmaker, utcnow
 from scribe.models import Document, User, Utterance
+from scribe.origin import origin_allowed
 from scribe.services import auth as auth_service
 from scribe.services import documents as documents_service
 from scribe.services import events as events_service
 from scribe.services import settings as settings_service
 from scribe.services import sharing as sharing_service
 from scribe.services import worker as worker_service
+from scribe.services.costs import CostLimiter
+from scribe.services.costs import cost_limiter as _default_cost_limiter
 from scribe.services.documents import DocumentNotFoundError
 from scribe.services.events import (
     Event,
@@ -59,6 +61,8 @@ MAX_UTTERANCE_CHARS = documents_service.MAX_UTTERANCE_CHARS
 MAX_BINARY_FRAME_BYTES = 32 * 1024
 MAX_TEXT_FRAME_BYTES = 4 * 1024
 MAX_RECORDING_SESSIONS_PER_DOC = 8
+MAX_RECORDING_SESSIONS_PER_USER = 8
+MAX_RECORDING_SESSIONS_GLOBAL = 12
 RATE_LIMIT_FACTOR = 1.5
 RATE_LIMIT_GRACE_S = 5.0
 UPLOAD_RATE_LIMIT_FACTOR = 8.0
@@ -66,10 +70,6 @@ UPLOAD_RATE_LIMIT_GRACE_S = 10.0
 MAX_UPLOAD_AUDIO_BYTES = PCM_BYTES_PER_SECOND * 2 * 60 * 60
 BACKSTOP_EXTRA_S = 2.0
 _RECORDING_MUTATION_TYPES = frozenset({"start", "pause", "resume", "stop"})
-LOOPBACK_VITE_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
-LOOPBACK_VITE_PORT = 5173
-
-
 class SocketLike(Protocol):
     async def send_json(self, data: Any) -> None: ...
 
@@ -125,50 +125,6 @@ def _state_event(recording: bool, paused: bool, session_id: int) -> Event:
 
 
 _MISSING = object()
-
-
-def origin_allowed(origin: str | None, host_header: str | None) -> bool:
-    """Validate a WebSocket Origin against Host or loopback Vite dev origins."""
-    if origin is None or not origin.strip():
-        return True
-    try:
-        parts = urlsplit(origin.strip())
-        scheme = parts.scheme.lower()
-        if scheme not in {"http", "https"} or not parts.hostname:
-            return False
-        if parts.username is not None or parts.password is not None:
-            return False
-        if parts.path not in {"", "/"} or parts.query or parts.fragment:
-            return False
-        origin_host = parts.hostname.lower()
-        origin_port = parts.port
-        if origin_port is None:
-            origin_port = 443 if scheme == "https" else 80
-    except ValueError:
-        return False
-
-    if origin_host in LOOPBACK_VITE_HOSTS and origin_port == LOOPBACK_VITE_PORT:
-        return True
-
-    if not host_header or not host_header.strip():
-        return False
-    try:
-        host_parts = urlsplit("//" + host_header.strip())
-        if host_parts.username is not None or host_parts.password is not None:
-            return False
-        if host_parts.path not in {"", "/"} or host_parts.query or host_parts.fragment:
-            return False
-        host = host_parts.hostname
-        host_port = host_parts.port
-        if host is None:
-            return False
-    except ValueError:
-        return False
-    if host.lower() != origin_host:
-        return False
-    if host_port is None:
-        return origin_port in {80, 443}
-    return origin_port == host_port
 
 
 async def _asyncio_sleep(delay: float) -> None:
@@ -420,6 +376,7 @@ class ScribingService:
         monotonic_clock: Callable[[], float] | None = None,
         sleep: SleepFn | None = None,
         auto_proofread_sleep: SleepFn | None = None,
+        cost_limiter: CostLimiter | None = None,
         disconnect_drain_timeout: float = 70.0,
         session_revalidation_interval: float = 5.0,
     ) -> None:
@@ -439,6 +396,9 @@ class ScribingService:
             auto_proofread_sleep
             if auto_proofread_sleep is not None
             else _asyncio_sleep
+        )
+        self._cost_limiter = (
+            cost_limiter if cost_limiter is not None else _default_cost_limiter
         )
         self.disconnect_drain_timeout = disconnect_drain_timeout
         self._sessions: dict[int, _DocumentSessions] = {}
@@ -510,6 +470,36 @@ class ScribingService:
         active = self._active_sessions(doc_id)
         paused = sum(1 for session in active if session.paused)
         return len(active), paused
+
+    def _recording_start_limit_error(
+        self, doc_id: int, user_id: int
+    ) -> tuple[str, str] | None:
+        active_count, _ = self._session_counts(doc_id)
+        if active_count >= MAX_RECORDING_SESSIONS_PER_DOC:
+            return (
+                "recording_session_limit_reached",
+                "recording_session_limit_reached",
+            )
+        user_count = 0
+        global_count = 0
+        for document_sessions in self._sessions.values():
+            for session in document_sessions.values():
+                if not session.active or session.deleted:
+                    continue
+                global_count += 1
+                if session.owner.user_id == user_id:
+                    user_count += 1
+        if user_count >= MAX_RECORDING_SESSIONS_PER_USER:
+            return (
+                "recording_user_session_limit_reached",
+                "recording_user_session_limit_reached",
+            )
+        if global_count >= MAX_RECORDING_SESSIONS_GLOBAL:
+            return (
+                "recording_global_session_limit_reached",
+                "recording_global_session_limit_reached",
+            )
+        return None
 
     def _document_state_event(self, doc_id: int) -> Event:
         active_count, paused_count = self._session_counts(doc_id)
@@ -798,14 +788,12 @@ class ScribingService:
                 return
             if connection.session_id is not None:
                 connection.session_id = None
-            active_count, _ = self._session_counts(doc_id)
-            if active_count >= MAX_RECORDING_SESSIONS_PER_DOC:
-                await connection.send_event(
-                    _error_event(
-                        "recording_session_limit_reached",
-                        "recording_session_limit_reached",
-                    )
-                )
+            limit_error = self._recording_start_limit_error(
+                doc_id, connection.user_id
+            )
+            if limit_error is not None:
+                code, detail = limit_error
+                await connection.send_event(_error_event(code, detail))
                 return
         try:
             config = await self._load_config(doc_id)
@@ -854,14 +842,12 @@ class ScribingService:
                 return
             if connection.session_id is not None:
                 connection.session_id = None
-            active_count, _ = self._session_counts(doc_id)
-            if active_count >= MAX_RECORDING_SESSIONS_PER_DOC:
-                await connection.send_event(
-                    _error_event(
-                        "recording_session_limit_reached",
-                        "recording_session_limit_reached",
-                    )
-                )
+            limit_error = self._recording_start_limit_error(
+                doc_id, connection.user_id
+            )
+            if limit_error is not None:
+                code, detail = limit_error
+                await connection.send_event(_error_event(code, detail))
                 return
             now = self._monotonic()
             session_id = self._next_session_id
@@ -1083,6 +1069,13 @@ class ScribingService:
                     _error_event("not_recording", "recording_not_active")
                 )
                 return None
+            if data and not self._cost_limiter.try_admit_stt_bytes(
+                connection.user_id, len(data)
+            ):
+                await connection.send_event(
+                    _error_event("stt_quota_exceeded", "stt_quota_exceeded")
+                )
+                return 1008
             now = self._monotonic()
             is_file_upload = session.input_source == "file"
             if is_file_upload:
@@ -1883,6 +1876,14 @@ class ScribingService:
     ) -> bool:
         if session.deleted or self._shutting_down:
             return False
+        admitted = self._cost_limiter.try_admit_llm(session.owner.user_id, 1)
+        update_values: dict[str, Any] = {
+            "status": "pending" if admitted else "failed",
+            "ended_at": self._wall_clock(),
+        }
+        if not admitted:
+            update_values["error_code"] = "quota_exceeded"
+            update_values["error_detail"] = None
         sessions = self._sessions_factory()
         updated: Utterance | None = None
         try:
@@ -1894,7 +1895,7 @@ class ScribingService:
                         Utterance.document_id == session.doc_id,
                         Utterance.status == "collecting",
                     )
-                    .values(status="pending", ended_at=self._wall_clock())
+                    .values(**update_values)
                     .execution_options(synchronize_session=False)
                 )
                 rowcount = cast(CursorResult[Any], result).rowcount
@@ -1920,6 +1921,13 @@ class ScribingService:
             )
             return False
         self.hub.publish(session.doc_id, event)
+        if not admitted:
+            logger.info(
+                "utterance_flush_quota_exceeded doc_id=%s utterance_id=%s",
+                session.doc_id,
+                utterance_id,
+            )
+            return True
         self._wake_worker(session.doc_id)
         logger.info(
             "utterance_flushed doc_id=%s utterance_id=%s",

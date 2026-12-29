@@ -393,6 +393,12 @@ export function describeSocketError(code: string): string {
       return 'Запись уже запущена. Остановите её перед новым запуском.'
     case 'recording_session_limit_reached':
       return 'Достигнут лимит одновременных записей документа. Подождите или остановите другую запись.'
+    case 'recording_user_session_limit_reached':
+      return 'Достигнут лимит одновременных записей пользователя. Остановите другую запись.'
+    case 'recording_global_session_limit_reached':
+      return 'Достигнут общий лимит одновременных записей на сервере. Попробуйте позже.'
+    case 'stt_quota_exceeded':
+      return 'Лимит распознавания речи исчерпан. Попробуйте позже.'
     case 'invalid_session':
       return 'Сессия записи недействительна. Запустите запись заново.'
     case 'invalid_start':
@@ -1703,6 +1709,8 @@ export class ScribeSocket {
       'recording_unavailable',
       'document_not_found',
       'recording_session_limit_reached',
+      'recording_user_session_limit_reached',
+      'recording_global_session_limit_reached',
     ])
     const fatalUploadCodes = new Set(['upload_too_large', 'invalid_audio'])
     // edit_access_required is terminal even after the start handshake
@@ -1710,6 +1718,7 @@ export class ScribeSocket {
     const terminalCodes = new Set([
       'busy',
       'edit_access_required',
+      'stt_quota_exceeded',
       ...fatalUploadCodes,
     ])
     if (

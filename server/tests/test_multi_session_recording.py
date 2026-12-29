@@ -12,6 +12,7 @@ import asyncio
 import json
 from collections.abc import AsyncIterator
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -236,12 +237,24 @@ async def test_eight_sessions_accepted_and_ninth_rejected(
     assert ready["recording"] is True
     assert ready["active_sessions"] == 8
     assert ready["paused_sessions"] == 0
+    factory_calls_before = len(fake_stt.factory_calls)
     await ninth.send_json(
         {"type": "start", "encoding": "pcm_s16le", "sample_rate": 16000}
     )
     error = await ninth.receive_until(lambda ev: ev["type"] == "error")
-    assert error["code"] == "recording_session_limit_reached"
+    assert error == {
+        "type": "error",
+        "code": "recording_session_limit_reached",
+        "detail": "recording_session_limit_reached",
+    }
     assert len(service._sessions[doc_id]) == 8
+    ninth_connection = max(service._connections[doc_id], key=lambda conn: conn.id)
+    assert ninth_connection.session_id is None
+    assert len(fake_stt.factory_calls) == factory_calls_before
+    assert not any(
+        task.get_name() == f"scribe-backstop-{doc_id}-9"
+        for task in asyncio.all_tasks()
+    )
 
     await ninth.send_json({"type": "ping"})
     assert await ninth.receive_until(lambda ev: ev["type"] == "pong") == {
@@ -249,6 +262,68 @@ async def test_eight_sessions_accepted_and_ninth_rejected(
     }
     for client in [*clients, ninth]:
         await client.disconnect()
+
+
+async def test_recording_session_limit_error_precedence_table(
+    fake_stt: FakeSttServer,
+    make_service: Any,
+) -> None:
+    service = make_service(fake_stt)
+
+    def active_session(user_id: int) -> Any:
+        return SimpleNamespace(
+            active=True,
+            deleted=False,
+            paused=False,
+            owner=SimpleNamespace(user_id=user_id),
+        )
+
+    cases = [
+        (
+            "document before user and global",
+            {1: [1] * 8, 2: [2] * 4},
+            "recording_session_limit_reached",
+        ),
+        (
+            "user before global",
+            {1: [1], 2: [1] * 7, 3: [2] * 4},
+            "recording_user_session_limit_reached",
+        ),
+        (
+            "user alone",
+            {1: [1], 2: [1] * 7, 3: [2] * 3},
+            "recording_user_session_limit_reached",
+        ),
+        (
+            "global alone",
+            {1: [1], 2: [2] * 11},
+            "recording_global_session_limit_reached",
+        ),
+        (
+            "document can belong to other users",
+            {1: [2] * 8},
+            "recording_session_limit_reached",
+        ),
+    ]
+    for name, documents, expected_code in cases:
+        service._sessions.clear()
+        for doc_id, owner_ids in documents.items():
+            sessions = scribing._DocumentSessions()
+            for index, owner_id in enumerate(owner_ids, start=1):
+                sessions[index] = active_session(owner_id)
+            inactive = active_session(1)
+            inactive.active = False
+            sessions[900] = inactive
+            deleted = active_session(1)
+            deleted.deleted = True
+            sessions[901] = deleted
+            service._sessions[doc_id] = sessions
+
+        assert service._recording_start_limit_error(1, 1) == (
+            expected_code,
+            expected_code,
+        ), name
+    service._sessions.clear()
 
 
 async def test_pause_first_and_all_paused_aggregate_counts(
@@ -1210,3 +1285,127 @@ async def test_downgrade_during_config_load_prevents_session_creation(
         "type": "pong"
     }
     await editor.disconnect()
+
+
+async def test_user_session_limit_accepts_eight_across_documents_and_rejects_ninth(
+    fake_stt: FakeSttServer,
+    make_service: Any,
+) -> None:
+    service = make_service(fake_stt)
+    app = create_app()
+    owner_id = await ensure_ws_auth_user()
+    doc_ids = [
+        await create_document(title=f"user cap {index}", owner_id=owner_id)
+        for index in range(9)
+    ]
+    clients: list[WSClient] = []
+    for doc_id in doc_ids[:8]:
+        client, _ = await open_ws(app, doc_id)
+        state = await start_recording(client)
+        assert state["recording"] is True
+        clients.append(client)
+
+    ninth_doc_id = doc_ids[8]
+    ninth, _ = await open_ws(app, ninth_doc_id)
+    factory_calls_before = len(fake_stt.factory_calls)
+    await ninth.send_json(START_PAYLOAD)
+    error = await ninth.receive_until(lambda ev: ev["type"] == "error")
+    assert error == {
+        "type": "error",
+        "code": "recording_user_session_limit_reached",
+        "detail": "recording_user_session_limit_reached",
+    }
+
+    active_sessions = [
+        session
+        for document_sessions in service._sessions.values()
+        for session in document_sessions.values()
+        if session.active and not session.deleted
+    ]
+    assert len(active_sessions) == 8
+    assert all(session.owner.user_id == owner_id for session in active_sessions)
+    assert ninth_doc_id not in service._sessions
+    connection = next(iter(service._connections[ninth_doc_id]))
+    assert connection.session_id is None
+    assert len(fake_stt.factory_calls) == factory_calls_before
+    assert not any(
+        task.get_name().startswith(f"scribe-backstop-{ninth_doc_id}-")
+        for task in asyncio.all_tasks()
+    )
+
+    await ninth.send_json({"type": "ping"})
+    assert await ninth.receive_until(lambda ev: ev["type"] == "pong") == {
+        "type": "pong"
+    }
+    for client in [*clients, ninth]:
+        await client.disconnect()
+
+
+async def test_global_session_limit_accepts_twelve_across_users_and_rejects_thirteenth(
+    fake_stt: FakeSttServer,
+    make_service: Any,
+) -> None:
+    service = make_service(fake_stt)
+    app = create_app()
+    owner_a = await ensure_ws_auth_user()
+    owner_b = await seed_auth_user(
+        db.get_sessionmaker(),
+        username="global-user",
+        token="global-user-token",
+    )
+    docs_a = [
+        await create_document(title=f"global a {index}", owner_id=owner_a)
+        for index in range(6)
+    ]
+    docs_b = [
+        await create_document(title=f"global b {index}", owner_id=owner_b)
+        for index in range(6)
+    ]
+    extra_doc_id = await create_document(title="global extra", owner_id=owner_a)
+
+    clients: list[WSClient] = []
+    for doc_id in docs_a:
+        client, _ = await open_ws(app, doc_id)
+        state = await start_recording(client)
+        assert state["recording"] is True
+        clients.append(client)
+    for doc_id in docs_b:
+        client, _ = await open_ws(app, doc_id, cookie="global-user-token")
+        state = await start_recording(client)
+        assert state["recording"] is True
+        clients.append(client)
+
+    thirteenth, _ = await open_ws(app, extra_doc_id)
+    factory_calls_before = len(fake_stt.factory_calls)
+    await thirteenth.send_json(START_PAYLOAD)
+    error = await thirteenth.receive_until(lambda ev: ev["type"] == "error")
+    assert error == {
+        "type": "error",
+        "code": "recording_global_session_limit_reached",
+        "detail": "recording_global_session_limit_reached",
+    }
+
+    active_sessions = [
+        session
+        for document_sessions in service._sessions.values()
+        for session in document_sessions.values()
+        if session.active and not session.deleted
+    ]
+    assert len(active_sessions) == 12
+    assert sum(session.owner.user_id == owner_a for session in active_sessions) == 6
+    assert sum(session.owner.user_id == owner_b for session in active_sessions) == 6
+    assert extra_doc_id not in service._sessions
+    connection = next(iter(service._connections[extra_doc_id]))
+    assert connection.session_id is None
+    assert len(fake_stt.factory_calls) == factory_calls_before
+    assert not any(
+        task.get_name().startswith(f"scribe-backstop-{extra_doc_id}-")
+        for task in asyncio.all_tasks()
+    )
+
+    await thirteenth.send_json({"type": "ping"})
+    assert await thirteenth.receive_until(lambda ev: ev["type"] == "pong") == {
+        "type": "pong"
+    }
+    for client in [*clients, thirteenth]:
+        await client.disconnect()

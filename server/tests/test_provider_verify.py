@@ -1535,6 +1535,30 @@ async def test_api_client_sends_csrf_headers_on_non_get() -> None:
     assert seen[0].get("x-scribe") == "1"
     assert seen[0].get("content-type") == "application/json"
 
+
+async def test_verify_api_client_redirect_not_followed() -> None:
+    """Redirect responses are not followed; exactly one transport request."""
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(
+            302,
+            headers={"Location": "http://internal.example.com/api/settings"},
+            json={"detail": {"code": "redirect_not_followed"}},
+        )
+
+    from scribe.provider_verify import VerifyApiClient
+
+    client = VerifyApiClient("http://testserver", transport=httpx.MockTransport(handler))
+    # 302 is not >= 400, so no VerifyApiError is raised; the response is returned
+    response = await client._request("GET", "/api/settings")
+    await client.aclose()
+
+    assert response.status_code == 302
+    assert len(requests) == 1
+
+
 # --- stage 050: operator cookie authentication --------------------------------
 
 

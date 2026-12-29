@@ -26,6 +26,7 @@ from scribe.crypto import (
     unwrap_secret,
     wrap_secret,
 )
+from scribe.egress import assert_egress_allowed
 from scribe.models import AppSetting
 from scribe.text import contains_surrogate, reject_surrogates
 
@@ -616,34 +617,67 @@ async def _upsert(session: AsyncSession, key: str, value: Any) -> None:
 async def update_settings(session: AsyncSession, update: SettingsUpdate) -> EffectiveSettings:
     rows = await _load_rows(session)
 
+    # Phase 1: Build and validate all merged section models BEFORE any upsert.
+    validated_semantic: SemanticSettings | None = None
+    validated_stt: SttSettings | None = None
+    validated_llm: LlmSettings | None = None
+    validated_vad: VadSettings | None = None
+    validated_proofread: ProofreadSettings | None = None
+
     if "semantic" in update.model_fields_set and update.semantic is not None:
         merged_semantic = _build_semantic(rows).model_dump()
         merged_semantic.update(update.semantic.model_dump(exclude_unset=True))
         validated_semantic = SemanticSettings.model_validate(merged_semantic)
-        await _upsert(session, "semantic", validated_semantic.model_dump())
 
     if "stt" in update.model_fields_set and update.stt is not None:
         merged_stt = _build_stt(rows).model_dump()
         merged_stt.update(update.stt.model_dump(exclude_unset=True))
         validated_stt = SttSettings.model_validate(merged_stt)
-        await _upsert(session, "stt", validated_stt.model_dump())
 
     if "llm" in update.model_fields_set and update.llm is not None:
         merged_llm = _build_llm(rows).model_dump()
         merged_llm.update(update.llm.model_dump(exclude_unset=True))
         validated_llm = LlmSettings.model_validate(merged_llm)
-        await _upsert(session, "llm", validated_llm.model_dump())
 
     if "vad" in update.model_fields_set and update.vad is not None:
         merged_vad = _build_vad(rows).model_dump()
         merged_vad.update(update.vad.model_dump(exclude_unset=True))
         validated_vad = VadSettings.model_validate(merged_vad)
-        await _upsert(session, "vad", validated_vad.model_dump())
 
     if "proofread" in update.model_fields_set and update.proofread is not None:
         merged_proofread = _build_proofread(rows).model_dump()
         merged_proofread.update(update.proofread.model_dump(exclude_unset=True))
         validated_proofread = ProofreadSettings.model_validate(merged_proofread)
+
+    # Phase 2: Validate egress for all non-empty URLs in included sections.
+    # Only validate sections present in the update; skip empty URLs.
+    if validated_stt is not None and validated_stt.base_url:
+        await assert_egress_allowed(validated_stt.base_url)
+
+    if validated_llm is not None:
+        # LLM base_url is required, always validate.
+        await assert_egress_allowed(validated_llm.base_url)
+
+    if validated_semantic is not None:
+        if validated_semantic.qdrant_url:
+            await assert_egress_allowed(validated_semantic.qdrant_url)
+        if validated_semantic.embedding_base_url:
+            await assert_egress_allowed(validated_semantic.embedding_base_url)
+
+    # Phase 3: All validations passed — perform upserts and commit.
+    if validated_semantic is not None:
+        await _upsert(session, "semantic", validated_semantic.model_dump())
+
+    if validated_stt is not None:
+        await _upsert(session, "stt", validated_stt.model_dump())
+
+    if validated_llm is not None:
+        await _upsert(session, "llm", validated_llm.model_dump())
+
+    if validated_vad is not None:
+        await _upsert(session, "vad", validated_vad.model_dump())
+
+    if validated_proofread is not None:
         await _upsert(session, "proofread", validated_proofread.model_dump())
 
     await session.commit()

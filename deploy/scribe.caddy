@@ -24,12 +24,17 @@ handle_path /scribe/* {
 	}
 
 	header {
-		Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src * data: blob:; media-src 'self' blob:; connect-src 'self' ws: wss:; font-src 'self'; manifest-src 'self'; worker-src 'self' blob:"
+		Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' ws: wss:; font-src 'self'; manifest-src 'self'; worker-src 'self' blob:"
 		X-Content-Type-Options nosniff
 		X-Frame-Options DENY
 		Referrer-Policy same-origin
 		-Server
 	}
 
-	reverse_proxy 127.0.0.1:8765
+	# Authenticated forwarding: the backend trusts X-Forwarded-* only from a
+	# trusted proxy peer presenting this exact token. The placeholder is
+	# substituted server-side at deploy time; never commit a real token.
+	reverse_proxy 127.0.0.1:8765 {
+		header_up X-Scribe-Proxy-Token __SCRIBE_PROXY_TOKEN__
+	}
 }

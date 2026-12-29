@@ -754,8 +754,9 @@ def test_0008_creates_empty_users_and_sessions_with_cascade_and_downgrade(
         )
         conn.execute(
             "INSERT INTO auth_sessions "
-            "(id, user_id, token_digest, created_at, expires_at) "
-            "VALUES (10, 1, ?, '2026-01-01T00:00:00Z', '2027-01-01T00:00:00Z')",
+            "(id, user_id, token_digest, created_at, expires_at, last_seen_at) "
+            "VALUES (10, 1, ?, '2026-01-01T00:00:00Z', '2027-01-01T00:00:00Z', "
+            "'2026-01-01T00:00:00Z')",
             ("ab" * 32,),
         )
         conn.commit()
@@ -771,9 +772,9 @@ def test_0008_creates_empty_users_and_sessions_with_cascade_and_downgrade(
         with pytest.raises(sqlite3.IntegrityError):
             conn.execute(
                 "INSERT INTO auth_sessions "
-                "(id, user_id, token_digest, created_at, expires_at) "
+                "(id, user_id, token_digest, created_at, expires_at, last_seen_at) "
                 "VALUES (11, 1, ?, '2026-01-01T00:00:00Z', "
-                "'2027-01-01T00:00:00Z')",
+                "'2027-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
                 ("ab" * 32,),
             )
         conn.rollback()
@@ -920,5 +921,149 @@ def test_0009_ownership_columns_null_and_rows_settings_survive(
             is None
         )
         assert conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0
+    finally:
+        conn.close()
+
+
+def test_0011_adds_last_seen_at_and_backfills_from_created_at(
+    db_path: Path, db_url: str
+) -> None:
+    """Migration 0011 adds last_seen_at to auth_sessions and backfills from created_at."""
+    _run_alembic(db_url, "upgrade", "0010")
+
+    conn = _connect(db_path)
+    try:
+        # Insert a user and session before the migration.
+        conn.execute(
+            "INSERT INTO users (id, username, password_hash, created_at, updated_at) "
+            "VALUES (1, 'alice', NULL, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')"
+        )
+        conn.execute(
+            "INSERT INTO auth_sessions "
+            "(id, user_id, token_digest, created_at, expires_at) "
+            "VALUES (10, 1, ?, '2026-01-01T00:00:00Z', '2027-01-01T00:00:00Z')",
+            ("ab" * 32,),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    # Run the migration.
+    _run_alembic(db_url, "upgrade", "head")
+
+    conn = _connect(db_path)
+    try:
+        # Verify last_seen_at column exists.
+        columns = [row[1] for row in conn.execute("PRAGMA table_info(auth_sessions)")]
+        assert "last_seen_at" in columns
+
+        # Verify backfill from created_at.
+        row = conn.execute(
+            "SELECT created_at, last_seen_at FROM auth_sessions WHERE id = 10"
+        ).fetchone()
+        assert row[0] == row[1]  # last_seen_at should equal created_at
+
+        # Verify user and session rows survive.
+        assert conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM auth_sessions").fetchone()[0] == 1
+    finally:
+        conn.close()
+
+    # Test downgrade.
+    _run_alembic(db_url, "downgrade", "0010")
+
+    conn = _connect(db_path)
+    try:
+        # Verify last_seen_at column is removed.
+        columns = [row[1] for row in conn.execute("PRAGMA table_info(auth_sessions)")]
+        assert "last_seen_at" not in columns
+
+        # Verify user and session rows survive.
+        assert conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM auth_sessions").fetchone()[0] == 1
+    finally:
+        conn.close()
+
+    # Test re-upgrade.
+    _run_alembic(db_url, "upgrade", "head")
+
+    conn = _connect(db_path)
+    try:
+        # Verify last_seen_at column exists again.
+        columns = [row[1] for row in conn.execute("PRAGMA table_info(auth_sessions)")]
+        assert "last_seen_at" in columns
+
+        # Verify user and session rows survive.
+        assert conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM auth_sessions").fetchone()[0] == 1
+    finally:
+        conn.close()
+
+
+def test_0012_creates_auth_login_failures_table(
+    db_path: Path, db_url: str
+) -> None:
+    """Migration 0012 creates auth_login_failures table with indexes."""
+    _run_alembic(db_url, "upgrade", "0011")
+
+    # Run the migration.
+    _run_alembic(db_url, "upgrade", "head")
+
+    conn = _connect(db_path)
+    try:
+        # Verify table exists.
+        tables = [
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            )
+        ]
+        assert "auth_login_failures" in tables
+
+        # Verify columns.
+        columns = [row[1] for row in conn.execute("PRAGMA table_info(auth_login_failures)")]
+        assert "id" in columns
+        assert "ip" in columns
+        assert "username" in columns
+        assert "created_at" in columns
+        assert "pair_cleared_at" in columns
+
+        # Verify indexes.
+        indexes = [row[1] for row in conn.execute("PRAGMA index_list(auth_login_failures)")]
+        assert "ix_auth_login_failures_ip_created_at" in indexes
+        assert "ix_auth_login_failures_ip_username_created_at" in indexes
+        assert "ix_auth_login_failures_created_at" in indexes
+    finally:
+        conn.close()
+
+    # Test downgrade.
+    _run_alembic(db_url, "downgrade", "0011")
+
+    conn = _connect(db_path)
+    try:
+        # Verify table is removed.
+        tables = [
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            )
+        ]
+        assert "auth_login_failures" not in tables
+    finally:
+        conn.close()
+
+    # Test re-upgrade.
+    _run_alembic(db_url, "upgrade", "head")
+
+    conn = _connect(db_path)
+    try:
+        # Verify table exists again.
+        tables = [
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            )
+        ]
+        assert "auth_login_failures" in tables
     finally:
         conn.close()

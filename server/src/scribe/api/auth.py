@@ -17,11 +17,13 @@ from scribe.services import documents as documents_service
 from scribe.services.auth import (
     DEFAULT_SESSION_TTL,
     AuthValidationError,
+    _hash_password_raw,
     canonicalize_username,
     change_password,
     create_session,
     forwarded_context,
     get_user_by_username,
+    needs_rehash,
     revoke_session,
     validate_password,
     validate_session,
@@ -233,8 +235,14 @@ def _set_session_cookie(response: Response, token: str, request: Request) -> Non
     )
 
 
-def _clear_session_cookie(response: Response) -> None:
-    response.delete_cookie(COOKIE_NAME, path="/")
+def _clear_session_cookie(response: Response, request: Request) -> None:
+    response.delete_cookie(
+        COOKIE_NAME,
+        path="/",
+        httponly=True,
+        samesite="lax",
+        secure=_cookie_secure(request),
+    )
 
 
 @router.post("/login")
@@ -244,13 +252,6 @@ async def login(
     response: Response,
     session: SessionDep,
 ) -> UserOut:
-    try:
-        validate_password(payload.password)
-    except AuthValidationError:
-        raise HTTPException(
-            status_code=422, detail={"code": "invalid_password"}
-        ) from None
-
     throttle = request.app.state.login_throttle
     effective_ip, _ = forwarded_context(request.scope)
     try:
@@ -258,27 +259,33 @@ async def login(
     except AuthValidationError:
         canonical = payload.username.strip().lower()
 
-    if throttle.is_blocked(effective_ip, canonical):
-        raise HTTPException(status_code=429, detail={"code": "too_many_attempts"})
+    async with throttle.attempt_lock:
+        if await throttle.is_blocked(session, effective_ip, canonical):
+            raise HTTPException(status_code=429, detail={"code": "too_many_attempts"})
 
-    user: User | None = None
-    try:
-        user = await get_user_by_username(session, payload.username)
-    except AuthValidationError:
-        user = None
-    # Always run exactly one verification attempt: unknown users go through
-    # the dummy-hash path (None) so timing cannot enumerate usernames.
-    password_ok = verify_password(
-        user.password_hash if user is not None else None, payload.password
-    )
-    if user is None or not password_ok:
-        throttle.record_failure(effective_ip, canonical)
-        raise HTTPException(status_code=401, detail={"code": "invalid_credentials"})
+        user: User | None = None
+        try:
+            user = await get_user_by_username(session, payload.username)
+        except AuthValidationError:
+            user = None
+        # Always run exactly one verification attempt: unknown users go through
+        # the dummy-hash path (None) so timing cannot enumerate usernames.
+        password_ok = verify_password(
+            user.password_hash if user is not None else None, payload.password
+        )
+        if user is None or not password_ok:
+            await throttle.record_failure(session, effective_ip, canonical)
+            raise HTTPException(status_code=401, detail={"code": "invalid_credentials"})
 
-    throttle.clear_pair(effective_ip, canonical)
-    _, token = await create_session(session, user.id)
-    _set_session_cookie(response, token, request)
-    return UserOut(id=user.id, username=user.username, is_admin=is_admin_user(user))
+        await throttle.clear_pair(session, effective_ip, canonical)
+        # Transparently rehash when the stored hash uses weaker parameters.
+        # Use raw helper: password already verified, policy must not be retroactive.
+        if user.password_hash is not None and needs_rehash(user.password_hash):
+            user.password_hash = _hash_password_raw(payload.password)
+            await session.commit()
+        _, token = await create_session(session, user.id)
+        _set_session_cookie(response, token, request)
+        return UserOut(id=user.id, username=user.username, is_admin=is_admin_user(user))
 
 
 @router.post("/logout", status_code=204)
@@ -287,7 +294,7 @@ async def logout(request: Request, session: SessionDep) -> Response:
     if token:
         await revoke_session(session, token)
     response = Response(status_code=204)
-    _clear_session_cookie(response)
+    _clear_session_cookie(response, request)
     return response
 
 
@@ -309,16 +316,27 @@ async def change_user_password(
         raise HTTPException(
             status_code=422, detail={"code": "invalid_password"}
         ) from None
+
+    throttle = request.app.state.login_throttle
+    effective_ip, _ = forwarded_context(request.scope)
     current_token = request.cookies.get(COOKIE_NAME) or ""
-    changed = await change_password(
-        session,
-        user,
-        current_password=payload.current_password,
-        new_password=payload.new_password,
-        current_token=current_token,
-    )
-    if not changed:
-        raise HTTPException(
-            status_code=401, detail={"code": "invalid_current_password"}
+
+    async with throttle.attempt_lock:
+        if await throttle.is_blocked(session, effective_ip, user.username):
+            raise HTTPException(status_code=429, detail={"code": "too_many_attempts"})
+
+        changed = await change_password(
+            session,
+            user,
+            current_password=payload.current_password,
+            new_password=payload.new_password,
+            current_token=current_token,
         )
+        if not changed:
+            await throttle.record_failure(session, effective_ip, user.username)
+            raise HTTPException(
+                status_code=401, detail={"code": "invalid_current_password"}
+            )
+        await throttle.clear_pair(session, effective_ip, user.username)
+
     return Response(status_code=204)

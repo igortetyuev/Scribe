@@ -458,7 +458,7 @@ describe('password change validation', () => {
 
   it('rejects short passwords and identical passwords', () => {
     expect(validatePasswordChange('old-pass-123', 'short', 'short')).toMatch(
-      /8 до 256/,
+      /12 до 256/,
     )
     expect(
       validatePasswordChange('old-pass-123', 'old-pass-123', 'old-pass-123'),
@@ -472,6 +472,21 @@ describe('password change validation', () => {
     expect(
       validatePasswordChange('old-pass-123', 'new-pass-456', 'new-pass-456'),
     ).toBeNull()
+  })
+
+  it('accepts non-ASCII letters as valid character classes', () => {
+    // Cyrillic lowercase + digits = 2 classes, should be accepted.
+    expect(
+      validatePasswordChange('old-pass-123', 'пароль123ABC', 'пароль123ABC'),
+    ).toBeNull()
+    // Cyrillic uppercase + digits = 2 classes.
+    expect(
+      validatePasswordChange('old-pass-123', 'ПАРОЛЬ123abc', 'ПАРОЛЬ123abc'),
+    ).toBeNull()
+    // Only Cyrillic lowercase = 1 class, should be rejected.
+    expect(
+      validatePasswordChange('old-pass-123', 'парольпароль', 'парольпароль'),
+    ).toMatch(/2 из 4/)
   })
 
   it('maps backend wrong-current-password errors without leaking raw text', async () => {

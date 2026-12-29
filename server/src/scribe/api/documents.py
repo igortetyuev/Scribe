@@ -23,6 +23,7 @@ from scribe.services import documents as documents_service
 from scribe.services import scribing
 from scribe.services import sharing as sharing_service
 from scribe.services import worker as worker_service
+from scribe.services.costs import QuotaExceededError
 from scribe.services.documents import (
     EDIT_LEASE_TOKEN_HEADER,
     ContentUpdateRequest,
@@ -96,6 +97,10 @@ def _publish_document_changed(doc_id: int, reason: str) -> None:
 
 
 def _raise_http(exc: Exception) -> NoReturn:
+    if isinstance(exc, QuotaExceededError):
+        raise HTTPException(
+            status_code=429, detail={"code": "quota_exceeded"}
+        ) from exc
     if isinstance(exc, DocumentNotFoundError):
         raise HTTPException(
             status_code=404, detail={"code": "document_not_found"}
@@ -381,6 +386,7 @@ async def manual_op(
             doc_id,
             payload,
             enqueue_trigger=True,
+            actor_user_id=user.id,
         )
         committed = True
         trigger_enqueued = True
@@ -417,6 +423,7 @@ async def put_content(
             payload.markdown,
             payload.base_version_id,
             enqueue_trigger=True,
+            actor_user_id=user.id,
         )
         committed = True
         trigger_enqueued = True
@@ -449,7 +456,7 @@ async def restore_document(
     try:
         base_version_id = payload.base_version_id if payload is not None else None
         await documents_service.restore_document_version(
-            session, doc_id, version_id, base_version_id
+            session, doc_id, version_id, base_version_id, actor_user_id=user.id
         )
         committed = True
         return await documents_service.get_document_detail_response(
@@ -537,7 +544,9 @@ async def proofread_document(
     access = await require_document_edit(session, doc_id, user)
     enqueued = False
     try:
-        await worker_service.enqueue_proofread(session, doc_id, wake=False)
+        await worker_service.enqueue_proofread(
+            session, doc_id, wake=False, actor_user_id=user.id
+        )
         enqueued = True
         detail = await documents_service.get_document_detail_response(
             session, doc_id, meta=_access_meta(access)
@@ -559,7 +568,9 @@ async def reprocess_document(
     access = await require_document_edit(session, doc_id, user)
     enqueued = False
     try:
-        await worker_service.enqueue_reprocess(session, doc_id, wake=False)
+        await worker_service.enqueue_reprocess(
+            session, doc_id, wake=False, actor_user_id=user.id
+        )
         enqueued = True
         detail = await documents_service.get_document_detail_response(
             session, doc_id, meta=_access_meta(access)
@@ -587,6 +598,7 @@ async def create_text_utterance(
             doc_id,
             payload.text,
             wake=False,
+            actor_user_id=user.id,
         )
         enqueued = True
         detail = await documents_service.get_document_detail_response(
@@ -638,7 +650,7 @@ async def retry_utterance(
     access = await require_document_edit(session, doc_id, user)
     try:
         await worker_service.retry_failed_utterance(
-            session, doc_id, utterance_id, wake=False
+            session, doc_id, utterance_id, wake=False, actor_user_id=user.id
         )
         detail = await documents_service.get_document_detail_response(
             session, doc_id, meta=_access_meta(access)

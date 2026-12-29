@@ -11,6 +11,7 @@ from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
 from scribe.api.auth import COOKIE_NAME
 from scribe.services import scribing, sharing
+from scribe.services.auth import validate_session_no_touch
 from scribe.services.scribing import (
     MAX_BINARY_FRAME_BYTES,
     MAX_TEXT_FRAME_BYTES,
@@ -39,7 +40,8 @@ async def _revalidate_session(
             if connection.closed:
                 break
             try:
-                user = await service.validate_session_token(token)
+                async with service._sessions_factory()() as session:
+                    user = await validate_session_no_touch(session, token)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:

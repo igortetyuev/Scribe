@@ -11,6 +11,7 @@ from urllib.parse import quote
 
 import httpx
 
+from scribe.egress import EGRESS_BLOCKED_CODE, EgressBlockedError, assert_egress_allowed
 from scribe.semantic.errors import SemanticError
 from scribe.services.settings import normalize_base_url
 
@@ -123,12 +124,17 @@ class QdrantClient:
         *,
         not_found_code: str | None = None,
     ) -> Any:
+        try:
+            await assert_egress_allowed(self._base_url)
+        except EgressBlockedError:
+            raise SemanticError(EGRESS_BLOCKED_CODE) from None
         url = f"{self._base_url}{path}"
         try:
             async with (
                 httpx.AsyncClient(
                     timeout=self._timeout(),
                     transport=self._transport,
+                    follow_redirects=False,
                 ) as http,
                 http.stream(
                     method,

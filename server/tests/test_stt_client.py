@@ -16,6 +16,7 @@ from scribe.stt.client import (
     SAMPLE_RATE,
     SttAuthError,
     SttClient,
+    SttError,
     SttFailedError,
     SttStream,
     SttStreamError,
@@ -587,3 +588,178 @@ async def test_cancelled_stream_task_maps_to_stream_error_for_blocked_sender() -
     finally:
         transport.release.set()
         await stream.abort()
+
+
+async def test_stt_batch_egress_private_literal_zero_transport() -> None:
+    """Private non-approved literal IP is blocked before any transport call."""
+    sidecar = FakeSidecar()
+    client = _client(sidecar, base_url="http://192.168.2.1/v1", streaming="off")
+
+    with pytest.raises(SttError) as exc_info:
+        await client.transcribe_batch(b"dummy wav")
+
+    error = exc_info.value
+    assert error.code == "base_url_egress_blocked"
+    assert len(sidecar.requests) == 0
+
+
+async def test_stt_stream_egress_private_literal_zero_transport() -> None:
+    """Private non-approved literal IP is blocked before any transport call."""
+    sidecar = FakeSidecar()
+    client = _client(sidecar, base_url="http://192.168.2.1/v1", streaming="on")
+
+    stream = client.open_stream()
+    with pytest.raises(SttStreamError) as exc_info:
+        await stream.finish()
+
+    error = exc_info.value
+    assert error.code == "base_url_egress_blocked"
+    assert error.fallback is False
+    assert len(sidecar.requests) == 0
+
+
+async def test_stt_probe_egress_private_literal_zero_transport() -> None:
+    """Private non-approved literal IP is blocked before any transport call."""
+    sidecar = FakeSidecar()
+    client = _client(sidecar, base_url="http://192.168.2.1/v1")
+
+    result = await client.probe_stream()
+
+    assert result is False
+    assert len(sidecar.requests) == 0
+
+
+async def test_stt_transcribe_egress_not_misclassified_auth() -> None:
+    """Egress blocked error is not misclassified as auth error."""
+    sidecar = FakeSidecar()
+    client = _client(sidecar, base_url="http://192.168.2.1/v1", streaming="on")
+
+    with pytest.raises(SttError) as exc_info:
+        await client.transcribe(b"\x00" * 640)
+
+    error = exc_info.value
+    assert error.code == "base_url_egress_blocked"
+    assert not isinstance(error, SttAuthError)
+    assert len(sidecar.requests) == 0
+
+
+async def test_stt_batch_redirect_not_followed() -> None:
+    """Redirect responses are not followed; exactly one batch POST is made."""
+    requests: list[httpx.Request] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(302, headers={"Location": "http://192.168.1.100/v1/audio/transcriptions"})
+
+    client = SttClient(
+        "http://127.0.0.1/v1",
+        model="gigaam-v4",
+        language="ru",
+        chunk_ms=320,
+        streaming="off",  # type: ignore[arg-type]
+        transport=httpx.MockTransport(handler),
+    )
+
+    with pytest.raises(SttFailedError) as exc_info:
+        await client.transcribe_batch(b"dummy wav")
+
+    error = exc_info.value
+    assert error.code == "stt_failed"
+    assert error.detail == "http_302"
+    assert len(requests) == 1
+
+
+async def test_stt_stream_redirect_not_followed() -> None:
+    """Redirect responses are not followed; exactly one stream request is made."""
+    requests: list[httpx.Request] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(302, headers={"Location": "http://192.168.1.100/v1/audio/transcriptions/stream"})
+
+    client = SttClient(
+        "http://127.0.0.1/v1",
+        model="gigaam-v4",
+        language="ru",
+        chunk_ms=320,
+        streaming="on",  # type: ignore[arg-type]
+        transport=httpx.MockTransport(handler),
+    )
+
+    stream = client.open_stream()
+    with pytest.raises(SttStreamError) as exc_info:
+        await stream.finish()
+
+    error = exc_info.value
+    assert error.code == "stt_stream_failed"
+    assert error.status_code == 302
+    assert len(requests) == 1
+
+
+async def test_stt_egress_loopback_allowed_preserves_auth_classification() -> None:
+    """Approved loopback URL preserves auth error classification, not egress."""
+    sidecar = FakeSidecar()
+    sidecar.batch_status = 401
+    client = _client(
+        sidecar,
+        base_url="http://127.0.0.1/v1",
+        streaming="off",
+        api_key="super-secret-key",
+    )
+
+    with pytest.raises(SttAuthError) as exc_info:
+        await client.transcribe_batch(b"dummy wav")
+
+    error = exc_info.value
+    assert error.code == "stt_auth"
+    assert "super-secret-key" not in str(error)
+    batch_posts = _posts(sidecar, "/v1/audio/transcriptions")
+    assert len(batch_posts) == 1
+
+
+async def test_stt_batch_egress_resolver_failure_zero_transport(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Hostname resolution failure blocks batch STT before transport."""
+    calls = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        raise AssertionError("transport should not be called")
+
+    async def fail_resolve(host: str, port: int) -> list[tuple[object, ...]]:
+        raise OSError("resolution failed")
+
+    monkeypatch.setattr("scribe.egress._resolve_host", fail_resolve)
+    client = SttClient(
+        "http://blocked-resolver.test/v1",
+        transport=httpx.MockTransport(handler),
+    )
+    with pytest.raises(SttError) as exc_info:
+        await client.transcribe_batch(b"dummy wav")
+
+    assert exc_info.value.code == "base_url_egress_blocked"
+    assert calls == 0
+
+
+async def test_stt_probe_redirect_not_followed() -> None:
+    """Probe redirect responses are not followed; exactly one GET is made."""
+    requests: list[httpx.Request] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(
+            302,
+            headers={"Location": "http://192.168.1.100/v1/audio/transcriptions/stream"},
+        )
+
+    client = SttClient(
+        "http://127.0.0.1/v1",
+        transport=httpx.MockTransport(handler),
+    )
+    result = await client.probe_stream()
+
+    assert result is False
+    assert len(requests) == 1
+    assert requests[0].method == "GET"

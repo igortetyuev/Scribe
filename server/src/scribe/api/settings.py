@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from scribe.crypto import SecretKeyNotConfiguredError
 from scribe.db import get_session
+from scribe.egress import EGRESS_BLOCKED_CODE, EgressBlockedError
 from scribe.services.settings import (
     EffectiveSettings,
     KeyStatus,
@@ -35,6 +36,11 @@ async def write_settings(
 ) -> EffectiveSettings:
     try:
         return await update_settings(session, payload)
+    except EgressBlockedError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail={"code": EGRESS_BLOCKED_CODE},
+        ) from exc
     except ValidationError as exc:
         raise RequestValidationError(exc.errors()) from exc
 

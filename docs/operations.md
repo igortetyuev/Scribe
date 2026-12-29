@@ -9,6 +9,7 @@ This runbook covers repeatable deployment of Scribe on a LAN server behind an ex
 - Backend runs as system user `scribe` from `/srv/scribe/app/server` (configurable via `SCRIBE_DEST`), bound to `127.0.0.1:8765`.
 - Caddy serves `https://<server-host>/scribe` inside an existing `tls internal` HTTPS site. A `handle_path /scribe/*` route strips the `/scribe` prefix and proxies to `127.0.0.1:8765`. If another application on the same site installs a root-scoped service worker, that worker must keep `/scribe` in its `navigateFallbackDenylist`; otherwise it can intercept Scribe navigations and serve the other application shell from cache.
 - Caddy aborts `/scribe` requests from outside loopback plus `SCRIBE_TRUSTED_SUBNETS` (`<trusted-cidr>`), enforces security headers/CSP/body cap, and serves the internal-CA root certificate at `/scribe/root.crt` after deployment when the standard Caddy local CA file is present.
+- Caddy sends a random shared `X-Scribe-Proxy-Token` header to the backend. The backend trusts `X-Forwarded-For`/`X-Forwarded-Proto` only when the direct peer is a configured trusted proxy IP (`SCRIBE_TRUSTED_PROXY_IPS`, default loopback) **and** the request presents the exact token; an empty configured token fails closed. The token is generated exactly once in `/etc/scribe/.env` by provisioning/deployment, is never printed or rotated silently, and is substituted into the rendered route server-side only. The secret-bearing route file `/etc/caddy/scribe-route.caddy` is installed `root:<caddy-service-group>` mode `0640` (not world-readable). The tracked template keeps only the `__SCRIBE_PROXY_TOKEN__` placeholder; never commit a real token.
 - `/etc/scribe/.env` holds runtime configuration and secrets with mode `0600`, owned by `scribe:scribe`, inside `/etc/scribe` mode `0700`.
 - PostgreSQL role `scribe` owns databases `scribe` (production data) and `scribe_test` (scratch/integration tests only). The production backend uses `scribe`.
 - systemd unit `/etc/systemd/system/scribe.service` runs the backend with `EnvironmentFile=/etc/scribe/.env`. Scribe is designed for **exactly one backend instance**: the WebSocket hub, the per-document recording-session registry, and the edit-lease registry are process-local in-memory state and are not distributed. Horizontal scaling/multi-instance deployment is unsupported. PostgreSQL's session advisory lock prevents a second backend writer from running (and startup fails with `advisory_lock_unavailable`), but it does not make realtime state shared.
@@ -84,7 +85,9 @@ The script is idempotent and performs preflight checks (SSH/sudo, PostgreSQL, Ca
    - `SCRIBE_ALLOWED_HOSTS` derived from `SCRIBE_SITE_ADDRESSES` plus loopback, unless explicitly set
    - optional STT/LLM base URL/model values from `deploy/.env`
 
-   If `/etc/scribe/.env` already exists, it is preserved byte-for-byte; no password or secret is rotated or printed. The file is then enforced to mode `0600`, owner `scribe:scribe`.
+   Provisioning then ensures a random hex `SCRIBE_PROXY_TOKEN` exists: it is generated exactly once when missing or empty (both for newly created and for pre-existing legacy env files) and is never printed.
+
+   If `/etc/scribe/.env` already exists, it is preserved byte-for-byte except that provisioning/deployment may add a missing proxy token once; no password or secret is rotated or printed. The file is then enforced to mode `0600`, owner `scribe:scribe`.
 4. PostgreSQL role and databases, idempotently:
    - Creates role `scribe` with `LOGIN` and a SCRAM-SHA-256 password matching `/etc/scribe/.env` (the newly generated password on first run, or the password parsed from an existing env file if the role is missing). If the role already exists while a new env file was just created, the role password is updated to match.
    - Creates `scribe` and `scribe_test` databases owned by `scribe` if they do not exist.
@@ -114,8 +117,8 @@ The script is idempotent and performs preflight checks (SSH/sudo, PostgreSQL, Ca
 4. Runs `uv sync --frozen --no-dev`; reapplies group read/execute permissions and removes world permissions.
 5. Runs `alembic upgrade head` as the `scribe` user with `/etc/scribe/.env` loaded.
 6. Installs the rendered systemd unit and copies Caddy's internal-CA root from `/var/lib/caddy/.local/share/caddy/pki/authorities/local/root.crt` to `$SCRIBE_DEST/web/dist/root.crt` (served at `/scribe/root.crt` through the backend).
-7. Backs up `/etc/caddy/Caddyfile`, optionally makes a configured shared snippet CSP conditional so it does not cover HTTPS `/scribe`, inserts exactly one `import /etc/caddy/scribe-route.caddy` into the covering HTTPS site block (near the beginning by default, or before `SCRIBE_CADDY_IMPORT_ANCHOR` when configured), installs the rendered route fragment, optionally removes `SCRIBE_CADDY_LEGACY_SNIPPET` when configured, validates the full Caddy config, and reloads Caddy. On validation failure it restores all mutated Caddy files and does not reload a broken config. If another application sharing the same site is redeployed from its own template, ensure that template preserves any needed conditional-CSP shape.
-8. Enables/restarts `scribe.service`, verifies it is active, and polls `http://127.0.0.1:8765/api/healthz` until `{"db":"ok"}` (up to 30 seconds).
+7. Migrates/generates a missing `SCRIBE_PROXY_TOKEN` in `/etc/scribe/.env` exactly once (same behavior as provisioning; existing tokens are reused, never rotated), validates its format without printing it, and substitutes it server-side into the staged route as the `X-Scribe-Proxy-Token` upstream header. Then backs up `/etc/caddy/Caddyfile`, optionally makes a configured shared snippet CSP conditional so it does not cover HTTPS `/scribe`, inserts exactly one `import /etc/caddy/scribe-route.caddy` into the covering HTTPS site block (near the beginning by default, or before `SCRIBE_CADDY_IMPORT_ANCHOR` when configured), installs the rendered route fragment as `root:<caddy-service-group>` mode `0640` (not world-readable, because it carries the token), optionally removes `SCRIBE_CADDY_LEGACY_SNIPPET` when configured, validates the full Caddy config, and reloads Caddy. Validation output is printed only after exact-token redaction. On validation failure it restores all mutated Caddy files and does not reload a broken config. If another application sharing the same site is redeployed from its own template, ensure that template preserves any needed conditional-CSP shape.
+8. Enables/restarts `scribe.service`, verifies it is active, and polls `http://127.0.0.1:8765/api/healthz` until `{"status":"ok"}` (up to 30 seconds).
 9. If `SCRIBE_LLM_KEY_FILE` is set, pipes the key file over SSH stdin into `scribe set-llm-key`; otherwise prints how to install the key later.
 
 ### Mandatory authentication bootstrap after first deploy
@@ -156,7 +159,7 @@ Verify HTTPS and health with the root cert:
 
 ```bash
 curl --cacert root.crt https://<server-host>/scribe/api/healthz
-# => {"db":"ok"}
+# => {"status":"ok"}
 curl --cacert root.crt https://<server-host>/scribe/root.crt -o /dev/null
 ```
 
@@ -172,7 +175,7 @@ Users are managed only through the `scribe user ...` CLI on the server (as the `
 
 - Passwords are never accepted as command-line arguments; `scribe` rejects any `--password*` argument other than `--password-stdin` with `password_must_not_be_an_argument`.
 - The interactive prompt is the default password input (typed twice for confirmation).
-- `--password-stdin` reads at most 1027 raw bytes and rejects input of 1027 bytes or more, so at most 1026 raw bytes are accepted before exactly one trailing line ending (CRLF first, then a single LF or CR) is stripped; the remainder must decode as UTF-8 and satisfy the password policy (8–256 Unicode characters, at most 1024 UTF-8 bytes, no control characters).
+- `--password-stdin` reads at most 1027 raw bytes and rejects input of 1027 bytes or more, so at most 1026 raw bytes are accepted before exactly one trailing line ending (CRLF first, then a single LF or CR) is stripped; the remainder must decode as UTF-8 and satisfy the password policy (12–256 Unicode characters, at most 1024 UTF-8 bytes, no control characters, at least 2 of 4 character classes).
 - `scribe user delete` refuses while the user owns documents/folders (`user_owns_data`) unless `--purge` is given with explicit confirmation (`--yes` or a typed username). A bare auto-created empty «Общие» shared root is not treated as user data; inner shared folders, documents, or share placements inside it count as user data and block non-purge delete. Purge deletes owned documents/folders (shared roots are deleted with `force`) and is intentionally rerunnable rather than atomic: an interrupted purge can be repeated safely.
 - `scribe user edit` renames a user or resets its password; a password reset revokes all of that user's sessions.
 - `scribe user adopt-unowned <username>` assigns all currently NULL-owned documents/folders to an existing user (idempotent recovery path).
@@ -193,9 +196,11 @@ Env changes require a service restart. There is no admin bypass for document/fol
 ### Sessions and cookies
 
 - Login (`POST /api/auth/login`) verifies the password and creates an opaque server-side DB session; only its SHA-256 digest is stored.
-- The session is carried in the `scribe_session` cookie: `HttpOnly`, `SameSite=Lax`, `Path=/`, with a 7-day expiry. The `Secure` attribute is controlled by `SCRIBE_COOKIE_SECURE=auto|always|never` (`auto` follows the request transport; forwarding headers are trusted only from loopback peers).
+- The session is carried in the `scribe_session` cookie: `HttpOnly`, `SameSite=Lax`, `Path=/`, with a 7-day absolute expiry plus a 12-hour idle timeout, both enforced on every use; expired/idle-expired rows are cleaned up hourly. The `Secure` attribute is controlled by `SCRIBE_COOKIE_SECURE=auto|always|never` (`auto` follows the request transport; forwarding headers are trusted only from trusted-proxy peers presenting the proxy token).
 - Sessions are revoked on logout, on user deletion, and on password change: a web password change revokes every other session while retaining the current one, while a CLI password reset revokes all sessions for that user; expiry is enforced on every use.
-- Login throttling is in-memory per process (sliding window) and resets on backend restart; the single-instance advisory lock keeps the topology single-process.
+- Login/password failure throttling is durable in the database (it survives backend restarts): 5 failures per exact IP+username pair or 20 failures per IP within a 5-minute sliding window block further attempts. A successful login logically clears only the exact pair while IP-wide failure history remains countable until it ages out; rows older than the window are cleaned up hourly.
+- New and changed passwords must be at least 12 Unicode characters (at most 256 characters and 1024 UTF-8 bytes, no control characters) and span at least 2 of 4 character classes (lowercase/uppercase/digit/non-alphanumeric). Existing weaker passwords remain valid for login. Passwords are hashed with Argon2id `t=3`, `m=46 MiB`, `p=1`; a successful login transparently rehashes older hash parameters without retroactively applying the new password policy.
+- REST mutation protection is layered: non-GET requests require `X-Scribe: 1`, a present `Origin` header must match the request Host (403 `origin_rejected` otherwise), body-writing requests require `Content-Type: application/json`, and cookies are `SameSite=Lax`.
 
 ### WebSocket close semantics
 
@@ -240,7 +245,7 @@ Scribe supports several independent browser tabs/connections of the same authent
 
 - Multiple independent authenticated browser connections belonging to the owner and/or accepted `edit` recipients may record microphone audio or upload audio into the same document simultaneously; `view` recipients cannot. All resulting utterances enter the same shared durable per-document processing queue as before.
 - One WebSocket connection controls at most one active recording session; same-connection simultaneous microphone and file input is unsupported.
-- Cap: 8 active recording sessions per document; the 9th is rejected with `recording_session_limit_reached`.
+- Caps with distinct error codes: 8 active recording sessions per document (`recording_session_limit_reached`), 8 per user (`recording_user_session_limit_reached`), and 12 globally (`recording_global_session_limit_reached`).
 - The server assigns monotonically increasing integer session ids. Session ids are correlation ids only and never authorization. Pause/resume/stop control frames may carry `session_id`; without it they target the connection's own active session.
 - Protocol semantics: connection-scoped `state` events (sent to the controlling connection) carry `session_id`; broadcast `document_state` carries additive `active_sessions`/`paused_sessions` counts; legacy boolean `recording` means at least one active session document-wide, and legacy `paused` is true only when **all** active sessions are paused. `ready` carries the same counts; `upload_complete` and `vad` carry `session_id`.
 - Foreign document state never authorizes local audio capture. A disconnect finalizes only that connection's own session. Strict global causal ordering across concurrent independent sessions is not guaranteed; document-wide ordered finalization may serialize cross-session completion (accepted v1 tradeoff).
@@ -262,6 +267,23 @@ Covers both fresh installs and upgrades. Every first auth bootstrap requires a c
    - pre-existing documents are visible only to `admin`;
    - semantic owner payload is present after reconciliation without printing chunk text.
 7. If the user already exists or adoption was forgotten, `scribe user adopt-unowned admin` is the idempotent recovery.
+
+## Provider cost and admission limits
+
+All quotas and concurrency caps below are **process-local in-memory state and reset on backend restart**; they are neither durable nor distributed, so the single-instance topology remains mandatory.
+
+- **LLM quota:** 240 work units per user per rolling hour. Rejected admissions fail with `quota_exceeded` (HTTP 429 for explicit REST actions; utterances that cannot be admitted are marked `failed` with that code).
+- **LLM concurrency:** at most 2 simultaneous LLM operations globally (process-wide semaphore), and at most 4 active per-document workers globally.
+- **STT quota:** 12 audio-hours per user per rolling 24 hours, counting **all received PCM bytes including silence**; admission is all-or-nothing per audio frame and rejected frames consume no quota.
+- **Recording session caps:** 8 active sessions per document, 8 per user, 12 globally, each with a distinct error code (see "Simultaneous recording sessions").
+- **Charging:** explicit actions (proofread/reprocess/retry buttons and API calls) charge the acting user, automatic pause-triggered proofread charges the document owner, and speech utterances charge the recording user.
+
+## Provider egress validation and CSP
+
+- Every provider URL (STT/LLM/embedding/Qdrant) is resolved and validated before outbound use: only `http`/`https` without credentials/query/fragment is accepted, redirects are never followed, and destinations resolving to non-global (private/link-local/reserved) addresses are denied unless covered by explicit operator-approved CIDR exceptions.
+- The approved private egress exceptions default to loopback plus `192.168.1.0/24` (`SCRIBE_EGRESS_ALLOWED_PRIVATE_CIDRS=127.0.0.0/8,::1/128,192.168.1.0/24`). All other private/link-local/reserved/non-global destinations are denied. Operators may change the comma-separated CIDR list in `/etc/scribe/.env` and restart the service; narrowing it can break local STT/Qdrant/embedding providers that live on those networks.
+- DNS rebinding between validation and connect remains a documented residual risk because true DNS pinning is not implemented.
+- The Content-Security-Policy permits images only from `'self'`, `data:`, and `blob:` (`img-src 'self' data: blob:`). Externally embedded images in existing Markdown intentionally stop rendering; there is no image proxy.
 
 ## Document sharing
 
@@ -358,7 +380,10 @@ Important keys:
 - `SCRIBE_DATABASE_URL` — `postgresql+asyncpg://scribe:<pw>@127.0.0.1:5432/scribe`. Generated on the server; keep in sync with the PostgreSQL role password. Do not change only the URL without updating the role, or vice versa.
 - `SCRIBE_SECRET_KEY` — Fernet key generated on the server. Required to encrypt/decrypt the LLM key stored in `app_settings`. If lost or changed, the stored LLM key becomes unreadable (`llm_key_unreadable`) and must be installed again; back it up with the env file and protect it.
 - `SCRIBE_HOST=127.0.0.1`, `SCRIBE_PORT=8765` — keep the backend loopback-only; public access is only through Caddy at `/scribe` on the existing HTTPS site.
-- `SCRIBE_ALLOWED_HOSTS` — comma-separated exact hostnames/IPs accepted by the backend `Host` middleware; provision derives it from `SCRIBE_SITE_ADDRESSES` plus loopback on first env creation. Provision preserves an existing env byte-for-byte, so if site addresses change later, update `SCRIBE_ALLOWED_HOSTS` in `/etc/scribe/.env` (as root, preserving mode `0600`) and restart `scribe.service`; also update `deploy/.env` and redeploy for Caddy.
+- `SCRIBE_PROXY_TOKEN` — shared secret for authenticated proxy forwarding, generated in this file exactly once by provisioning/deployment. Caddy sends it as `X-Scribe-Proxy-Token`; the backend honors forwarding headers only when it matches exactly. Never copy it into `deploy/.env`, tracked files, logs, or shell arguments.
+- `SCRIBE_TRUSTED_PROXY_IPS` — optional comma-separated exact IP literals of trusted proxies (default `127.0.0.1,::1`); forwarding headers are ignored from any other peer even with a correct token. Change only for an advanced topology and restart the service.
+- `SCRIBE_EGRESS_ALLOWED_PRIVATE_CIDRS` — comma-separated private-CIDR egress exceptions for provider URLs; default `127.0.0.0/8,::1/128,192.168.1.0/24`. See "Provider egress validation and CSP". Edit and restart the service; narrowing it can break local STT/Qdrant/embedding providers.
+- `SCRIBE_ALLOWED_HOSTS` — comma-separated exact hostnames/IPs accepted by the backend `Host` middleware; provision derives it from `SCRIBE_SITE_ADDRESSES` plus loopback on first env creation. Provision preserves an existing env byte-for-byte (except the exactly-once proxy-token migration), so if site addresses change later, update `SCRIBE_ALLOWED_HOSTS` in `/etc/scribe/.env` (as root, preserving mode `0600`) and restart `scribe.service`; also update `deploy/.env` and redeploy for Caddy.
 - `SCRIBE_ADMIN_USERNAME` — the single configured admin username (canonical lowercase form). Empty means no admin: settings/semantic endpoints fail closed for everyone. The user must exist in the database (created with `scribe user add`); an invalid value warns at startup and is treated as unset. Env changes require a restart. See "Authentication, users, and ownership".
 - `SCRIBE_COOKIE_SECURE` — session cookie `Secure` attribute: `auto` (follow request transport), `always`, or `never`. Invalid values fail startup validation.
 - `SCRIBE_LLM_API_KEY`, `SCRIBE_STT_API_KEY` — optional environment fallbacks. Prefer installing the LLM key into the encrypted DB via stdin; the STT key fallback is read from the environment.
@@ -532,12 +557,19 @@ ssh <server-alias> "sudo -n -u scribe bash -c 'set -euo pipefail; set -a; . /etc
 
 Revision `0010` adds `folders.kind` (`'user'`/`'shared'`; existing rows backfill to `'user'`), the partial unique index `uq_folders_shared_root_per_user` (at most one shared root per user), the `document_shares` and `document_share_blocks` tables, and backfills one «Общие» shared root per existing user. The backfill never reclassifies or renames same-named user folders.
 
-- **Rollout:** take a `pg_dump` backup first, deploy one backend instance, run `alembic upgrade head` (`deploy.sh` does this automatically before restarting), then verify: exactly one shared root per user (shared-root count equals user count), health `{"db":"ok"}`, login, and the folder tree.
+- **Rollout:** take a `pg_dump` backup first, deploy one backend instance, run `alembic upgrade head` (`deploy.sh` does this automatically before restarting), then verify: exactly one shared root per user (shared-root count equals user count), health `{"status":"ok"}`, login, and the folder tree.
 - **Rollback:** stop `scribe.service`, run `alembic downgrade 0009` in the same environment, and only then deploy/start the previous code revision. The downgrade resets document `folder_id` references out of shared subtrees, deletes shared roots and their subtrees, drops the sharing tables and the `kind` column. Documents themselves are never deleted, but sharing placement metadata is lost. This is a data-loss rollback for sharing metadata: restore the backup or accept the loss with explicit operator confirmation. Never use `alembic downgrade base` on production.
 
 ```bash
 ssh <server-alias> "sudo -n -u scribe bash -c 'set -euo pipefail; set -a; . /etc/scribe/.env; set +a; cd /srv/scribe/app/server; exec .venv/bin/alembic downgrade 0009'"
 ```
+
+### Auth security metadata: migrations 0011/0012 rollout and rollback
+
+Revision `0011` adds `auth_sessions.last_seen_at` (backfilled from `created_at`) for the 12-hour idle timeout. Revision `0012` adds the `auth_login_failures` table backing durable login throttling. Both are additive for user data. Local tests cover their upgrade/backfill/downgrade behavior on scratch databases; this does not prove migration execution on any production server — runtime behavior described in this runbook assumes the schema is at head, so verify with `alembic current` after a real deploy.
+
+- **Rollout:** take a `pg_dump` backup first, then run `alembic upgrade head` before restarting the new code (the normal `deploy.sh` order).
+- **Rollback:** rolling back/dropping these revisions loses security metadata: session idle-activity timestamps (`0011`) and the durable login-throttle failure history (`0012`). Restore the backup or explicitly accept that security metadata loss. Never use `alembic downgrade base` on production.
 
 ## Семантический слой (Qdrant)
 
@@ -721,7 +753,7 @@ ssh <server-alias> 'sudo -n journalctl -u scribe.service -n 100 --no-pager'
 ssh <server-alias> 'sudo -n journalctl -u scribe.service -f'
 ```
 
-The unit runs as `User=scribe`, loads `/etc/scribe/.env`, starts `$SCRIBE_DEST/server/.venv/bin/scribe`, restarts on failure, and limits memory to `1G`. At startup the backend acquires the PostgreSQL advisory lock, recovers `collecting`/`processing` utterances to `pending`, and resumes pending work. If another backend instance holds the lock, startup fails with `advisory_lock_unavailable` rather than running a second instance. Logs intentionally avoid transcripts, document text, API keys, and Fernet tokens.
+The unit runs as `User=scribe`, loads `/etc/scribe/.env`, starts `$SCRIBE_DEST/server/.venv/bin/scribe`, restarts on failure, and limits memory to `1G`. It is sandboxed with `NoNewPrivileges=true`, `ProtectSystem=strict`, `ProtectHome=true`, `PrivateTmp=true`, and `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6`. With `ProtectSystem=strict` the filesystem is read-only outside state paths, so PostgreSQL is the supported deployment database. SQLite can work for local/manual installs only if the database file is placed on a path writable by the service and the operator deliberately adjusts sandboxing/writable paths; the reference unit intentionally does not add `ReadWritePaths`. At startup the backend acquires the PostgreSQL advisory lock, recovers `collecting`/`processing` utterances to `pending`, and resumes pending work. If another backend instance holds the lock, startup fails with `advisory_lock_unavailable` rather than running a second instance. Logs intentionally avoid transcripts, document text, API keys, and Fernet tokens.
 
 Health checks:
 
@@ -730,11 +762,11 @@ ssh <server-alias> 'curl -fsS http://127.0.0.1:8765/api/healthz'
 curl --cacert root.crt https://<server-host>/scribe/api/healthz
 ```
 
-`/api/healthz` returns `{"db":"ok"}` (HTTP 200) or `{"db":"error"}` (HTTP 503) if a database query fails.
+`/api/healthz` is public and static: it returns HTTP 200 with exactly `{"status":"ok"}` even when the database is down. It is only a process liveness oracle — never a database health check — and exposes no DB status or topology.
 
 ## Deploying updates
 
-1. Update `deploy/.env` if site addresses, trusted subnets, or runtime fallbacks changed (remember existing `/etc/scribe/.env` is not rewritten by provision/deploy; edit it separately if needed and restart).
+1. Update `deploy/.env` if site addresses, trusted subnets, or runtime fallbacks changed (remember existing `/etc/scribe/.env` is not rewritten by provision/deploy except for the exactly-once proxy-token migration; edit it separately if needed and restart).
 2. Optionally run read-only preflight checks.
 3. Run `./deploy/deploy.sh`.
 
@@ -817,11 +849,11 @@ ssh <server-alias> 'sudo -n rm -rf /etc/scribe /srv/scribe'
 
 ## Troubleshooting and preflight commands
 
-- **Health reports `{"db":"error"}` (503):** PostgreSQL is down, credentials in `/etc/scribe/.env` and role `scribe` disagree, or the DB is unreachable. Check `systemctl is-active postgresql`, `sudo -n -u postgres psql -tAc "SELECT 1"`, `journalctl -u scribe.service`, and verify the URL/role password. On a workstation dev tunnel, verify the SSH tunnel is up; production never uses a tunnel.
+- **Database down or unreachable:** `/api/healthz` stays `{"status":"ok"}` because it is a static process-liveness oracle, so it cannot detect this. Symptoms are failing login/API requests and `session_cleanup_error` or connection errors in `journalctl -u scribe.service`. Check `systemctl is-active postgresql`, `sudo -n -u postgres psql -tAc "SELECT 1"`, and verify the URL/role password in `/etc/scribe/.env`. On a workstation dev tunnel, verify the SSH tunnel is up; production never uses a tunnel.
 - **Recording refuses to start with `recording_unavailable`:**
   - `settings_unavailable` means DB/settings load failed (see health above).
   - `stt_configuration_invalid` or STT probe/batch errors (`stt_failed` / `stt_auth`) mean the STT base URL/model/key is wrong or `<stt-host>` is unreachable from the server. Verify `SCRIBE_STT_BASE_URL`, `SCRIBE_STT_MODEL`, `SCRIBE_STT_API_KEY`, and network access to `http://<stt-host>:8300`.
-- **Recording rejected with `recording_session_limit_reached`:** the document already has 8 active recording sessions. Recording sessions have no TTL and clear only on explicit stop, when the owning WebSocket disconnects/browser closes, when the document is deleted, or on backend restart; stop one on another tab/connection or close/disconnect it before starting a new one.
+- **Recording rejected with `recording_session_limit_reached` / `recording_user_session_limit_reached` / `recording_global_session_limit_reached`:** the per-document (8), per-user (8), or global (12) active-session cap is reached. Recording sessions have no TTL and clear only on explicit stop, when the owning WebSocket disconnects/browser closes, when the document is deleted, or on backend restart; stop one on another tab/connection or close/disconnect it before starting a new one.
 - **Manual save returns 409 `head_moved` / UI shows «⚠ конфликт»:** another connection or worker moved the document head. A direct manual save does not consult edit leases; it either commits or returns its own error/409 `head_moved`. Marker recording is a best-effort post-rollback transaction, so the 409 is authoritative even if the marker row is absent; normally the exact terminal marker (`kind='manual'`, `status='failed'`, `error_code='conflict'`, `error_detail='manual_edit_not_applied'`, `version_id` NULL) is an audit row with no retry. Retryable conflict rows (worker/`manual_trigger`) may also show the «⚠ конфликт» badge but keep the retry button. Reload the document, verify current content, and overwrite explicitly if desired (creates a separate successful row). Edit leases only delay background worker processing/commits (editor propagation, manual triggers, proofreading); if background propagation appears stalled, check that the tab holding the edit lease is alive (leases expire after 30 seconds without heartbeat).
 - **Lease errors 409 `edit_lease_not_active` / `too_many_edit_leases`:** heartbeat/release used an unknown, expired, or malformed token (or a tokenless release), or the document already has 32 active leases. Only an already-active lease controller reacquires once on its next heartbeat after `edit_lease_not_active`; an initial acquisition failure (including `too_many_edit_leases`) does not start the heartbeat timer, so reload/edit again after leases are released or expire.
 - **No microphone access / browser warns about certificate:** Use `https://<server-host>/scribe` with an address listed in `SCRIBE_SITE_ADDRESSES`, install `root.crt` as a trusted root CA, restart the browser, and grant microphone permission. Verify `curl --cacert root.crt https://<server-host>/scribe/api/healthz`; do not use plain HTTP.
